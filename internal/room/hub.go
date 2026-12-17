@@ -5,9 +5,11 @@ package room
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"math/rand/v2"
 	"slices"
 	"sort"
@@ -18,6 +20,7 @@ import (
 
 	"github.com/amuhak/grind/internal/agent"
 	"github.com/amuhak/grind/internal/db"
+	"github.com/amuhak/grind/internal/mastery"
 	"github.com/amuhak/grind/internal/question"
 )
 
@@ -30,6 +33,7 @@ const (
 
 	defaultDirectiveFlushDelay = 5 * time.Second
 	defaultBrainOfflineAfter   = 90 * time.Second
+	defaultGradingTimeout      = 30 * time.Second
 	defaultTickInterval        = 1 * time.Second
 	directiveRateWindow        = 1 * time.Minute
 	directiveRateMax           = 5
@@ -61,9 +65,11 @@ type Config struct {
 	TrustNames          bool
 	DirectiveFlushDelay time.Duration
 	BrainOfflineAfter   time.Duration
+	GradingTimeout      time.Duration
 	TickInterval        time.Duration
 	RNG                 *rand.Rand
 	NowFunc             func() time.Time
+	OnUserActivity      func(roomID string)
 }
 
 // SSEMessage represents a typed event pushed to connected browser SSE clients.
@@ -101,6 +107,7 @@ type SubmissionView struct {
 	DisplayName string   `json:"display_name"`
 	Selected    []string `json:"selected,omitempty"`
 	Value       string   `json:"value,omitempty"`
+	Order       []string `json:"order,omitempty"`
 	IsLockedIn  bool     `json:"is_locked_in"`
 	Score       *float64 `json:"score,omitempty"`
 	Feedback    string   `json:"feedback,omitempty"`
@@ -123,6 +130,7 @@ type HistoryDetail struct {
 	Clarify     []db.ClarifyRow              `json:"clarify"`
 	MyScore     *float64                     `json:"my_score,omitempty"`
 	Submissions []SubmissionView             `json:"submissions,omitempty"`
+	Revisions   []db.QuestionRevisionRow     `json:"revisions,omitempty"`
 }
 
 // DirectiveDTO serializes an active room steering directive cleanly.
@@ -135,11 +143,14 @@ type DirectiveDTO struct {
 }
 
 // PublicRoomState is serialized to browsers via /meta, /snapshot, and SSE.
-// Question uses PublicQuestionDTO while ACTIVE/PAUSED so answers never leak on wire.
+// Question uses PublicQuestionDTO while ACTIVE/GRADING/PAUSED so answers never leak on wire.
 type PublicRoomState struct {
 	RoomID             string           `json:"room_id"`
 	Title              string           `json:"title"`
 	BrainMode          string           `json:"brain_mode"`
+	TargetPolicy       string           `json:"target_policy"`
+	AllowGuests        bool             `json:"allow_guests"`
+	AllowGuestUploads  bool             `json:"allow_guest_uploads"`
 	State              string           `json:"state"`
 	TimerRemaining     *int             `json:"timer_remaining"`
 	BufferCount        int              `json:"buffer_count"`
@@ -147,6 +158,7 @@ type PublicRoomState struct {
 	BrainOnline        bool             `json:"brain_online"`
 	LastAgentHeartbeat int64            `json:"last_agent_heartbeat,omitempty"`
 	ClarifyStreaming   bool             `json:"clarify_streaming"`
+	SelfGradeRequired  bool             `json:"self_grade_required,omitempty"`
 	Me                 *UserView        `json:"me,omitempty"`
 	Question           any              `json:"question,omitempty"`
 	MySubmission       *SubmissionView  `json:"my_submission,omitempty"`
@@ -177,18 +189,52 @@ type ClarifyWaitContext struct {
 	Thread         []UntrustedText `json:"thread,omitempty"`
 }
 
+// GradeSubmissionItem wraps a single learner's short-answer submission for AI/agent grading.
+type GradeSubmissionItem struct {
+	UserID        string `json:"user_id"`
+	DisplayName   string `json:"display_name"`
+	WrappedAnswer string `json:"wrapped_answer"`
+}
+
+// GradeWaitContext packages a short-answer grading request for GET /wait.
+type GradeWaitContext struct {
+	QuestionTitle  string                `json:"question_title"`
+	QuestionPrompt string                `json:"question_prompt"`
+	SampleAnswer   string                `json:"sample_answer"`
+	Rubric         []string              `json:"rubric"`
+	Submissions    []GradeSubmissionItem `json:"submissions"`
+}
+
+// GradeSubmissionInput specifies an individual rubric score and feedback returned by an AI/agent grader.
+type GradeSubmissionInput struct {
+	UserID   string  `json:"user_id"`
+	Score    float64 `json:"score"`
+	Feedback string  `json:"feedback"`
+}
+
+// SourceWaitContext packages an approved library upload notification for GET /wait.
+type SourceWaitContext struct {
+	SourceID        string `json:"source_id"`
+	Filename        string `json:"filename"`
+	Tag             string `json:"tag"`
+	UploadedBy      string `json:"uploaded_by"`
+	DownloadTextURL string `json:"download_text_url"`
+}
+
 // WaitResult is the JSON response returned by GET /api/r/{id}/wait.
 type WaitResult struct {
-	Event              string              `json:"event"` // clarify_request | directives_changed | need_question | noop
-	QuestionID         int64               `json:"question_id,omitempty"`
-	Clarify            *ClarifyWaitContext `json:"clarify,omitempty"`
-	Directives         []UntrustedText     `json:"directives,omitempty"`
-	BufferCount        int                 `json:"buffer_count"`
-	RoomState          string              `json:"room_state"`
-	Mastery            []db.MasteryRow     `json:"mastery,omitempty"`
-	RecentTitles       []string            `json:"recent_titles,omitempty"`
-	SuggestedSkill     string              `json:"suggested_skill,omitempty"`
-	SuggestedDiff      int                 `json:"suggested_difficulty,omitempty"`
+	Event          string              `json:"event"` // clarify_request | grade_request | source_added | directives_changed | need_question | noop
+	QuestionID     int64               `json:"question_id,omitempty"`
+	Clarify        *ClarifyWaitContext `json:"clarify,omitempty"`
+	GradeRequest   *GradeWaitContext   `json:"grade_request,omitempty"`
+	SourceAdded    *SourceWaitContext  `json:"source_added,omitempty"`
+	Directives     []UntrustedText     `json:"directives,omitempty"`
+	BufferCount    int                 `json:"buffer_count"`
+	RoomState      string              `json:"room_state"`
+	Mastery        []db.MasteryRow     `json:"mastery,omitempty"`
+	RecentTitles   []string            `json:"recent_titles,omitempty"`
+	SuggestedSkill string              `json:"suggested_skill,omitempty"`
+	SuggestedDiff  int                 `json:"suggested_difficulty,omitempty"`
 }
 
 // AgentQuestionBrief summarizes the current question for GET /state without full bloat.
@@ -205,12 +251,14 @@ type AgentStateSnapshot struct {
 	RoomID       string              `json:"room_id"`
 	Title        string              `json:"title"`
 	BrainMode    string              `json:"brain_mode"`
+	TargetPolicy string              `json:"target_policy,omitempty"`
 	State        string              `json:"state"`
 	BufferCount  int                 `json:"buffer_count"`
 	SpacedRepDue int                 `json:"spaced_rep_due"`
 	Question     *AgentQuestionBrief `json:"current_question,omitempty"`
 	Players      []PlayerSnapshot    `json:"players"`
 	Mastery      []db.MasteryRow     `json:"mastery"`
+	Skills       []db.RoomSkillRow   `json:"skills,omitempty"`
 	Directives   []UntrustedText     `json:"directives"`
 	RecentTitles []string            `json:"recent_titles"`
 }
@@ -231,6 +279,7 @@ type AnswerInput struct {
 	Choices    []string `json:"choices,omitempty"`
 	Value      string   `json:"value,omitempty"`
 	Text       string   `json:"text,omitempty"`
+	Order      []string `json:"order,omitempty"`
 }
 
 // SSEClient represents a subscribed SSE stream receiver.
@@ -265,24 +314,29 @@ type Hub struct {
 	rng *rand.Rand
 	now func() time.Time
 
-	room         *db.Room
-	currentRow   *db.QuestionRow
-	currentPay   *question.QuestionPayload
-	timerRem     int
-	hasTimer     bool
-	clarifyBusy  bool
-	dirChanged   bool
-	flushTimer   *time.Timer
-	lastAgentHB  time.Time
-	brainOnline  bool
-	closed       bool
+	room               *db.Room
+	currentRow         *db.QuestionRow
+	currentPay         *question.QuestionPayload
+	timerRem           int
+	hasTimer           bool
+	gradingDeadline    time.Time
+	turnCounter        int
+	currentTurnCounted bool
+	clarifyBusy        bool
+	dirChanged         bool
+	flushTimer         *time.Timer
+	lastAgentHB        time.Time
+	brainOnline        bool
+	engineOnline       bool
+	closed             bool
 
-	players   map[string]*playerRuntime
-	dirEdits  map[string][]time.Time
-	sseSubs   map[*SSEClient]struct{}
-	waiters   map[chan struct{}]struct{}
-	stopBgCh  chan struct{}
-	bgDoneCh  chan struct{}
+	players        map[string]*playerRuntime
+	dirEdits       map[string][]time.Time
+	pendingSources []db.SourceRow
+	sseSubs        map[*SSEClient]struct{}
+	waiters        map[chan struct{}]struct{}
+	stopBgCh       chan struct{}
+	bgDoneCh       chan struct{}
 
 	// Cached SQLite-backed read-mostly room snapshot fields (invalidated on DB mutations).
 	dbCacheValid     bool
@@ -311,6 +365,9 @@ func NewHub(database *db.DB, cfg Config) (*Hub, error) {
 	}
 	if cfg.BrainOfflineAfter <= 0 {
 		cfg.BrainOfflineAfter = defaultBrainOfflineAfter
+	}
+	if cfg.GradingTimeout <= 0 {
+		cfg.GradingTimeout = defaultGradingTimeout
 	}
 	if cfg.TickInterval <= 0 {
 		cfg.TickInterval = defaultTickInterval
@@ -401,6 +458,15 @@ func (h *Hub) hydrateLocked() error {
 		h.room.State = StateWaitingForQ
 		_ = h.db.UpdateRoomState(h.room.ID, StateWaitingForQ, nil, nil)
 	}
+	if h.room.State == StateGrading {
+		h.gradingDeadline = h.now().Add(h.cfg.GradingTimeout)
+	}
+	if curSeq, err := h.db.MaxQuestionSeq(h.cfg.RoomID); err == nil {
+		h.turnCounter = int(curSeq)
+	}
+	if h.room.State == StateActive {
+		h.currentTurnCounted = true
+	}
 	return nil
 }
 
@@ -451,10 +517,19 @@ func (h *Hub) onTick() {
 	var msgs []sseDispatch
 	changed := false
 
-	// Brain offline decay check.
+	// Brain offline decay check (external coding-agent heartbeat).
 	if h.brainOnline && !h.lastAgentHB.IsZero() && h.now().Sub(h.lastAgentHB) > h.cfg.BrainOfflineAfter {
 		h.brainOnline = false
-		changed = true
+		if !h.engineOnline {
+			changed = true
+		}
+	}
+
+	// Short-answer GRADING timeout auto-fallback to REVEALED (self-grade).
+	if h.room.State == StateGrading && !h.gradingDeadline.IsZero() && !h.now().Before(h.gradingDeadline) {
+		if err := h.finalizeRevealWithoutAIGradesLocked(); err == nil {
+			changed = true
+		}
 	}
 
 	// Timer tick when ACTIVE.
@@ -512,7 +587,85 @@ func hasAnswerContent(sub question.AnswerSubmission) bool {
 	if strings.TrimSpace(sub.Choice) != "" || strings.TrimSpace(sub.Text) != "" {
 		return true
 	}
-	return len(sub.Choices) > 0
+	return len(sub.Choices) > 0 || len(sub.Order) > 0
+}
+
+func (h *Hub) effectiveBrainOnlineLocked() bool {
+	return h.brainOnline || h.engineOnline
+}
+
+func (h *Hub) emitUserActivity() {
+	if h.cfg.OnUserActivity != nil {
+		h.cfg.OnUserActivity(h.cfg.RoomID)
+	}
+}
+
+// SetBrainEngineOnline updates whether the built-in LLM engine is actively serving this room.
+func (h *Hub) SetBrainEngineOnline(online bool) {
+	h.mu.Lock()
+	wasEffective := h.effectiveBrainOnlineLocked()
+	h.engineOnline = online
+	nowEffective := h.effectiveBrainOnlineLocked()
+	var msgs []sseDispatch
+	if wasEffective != nowEffective {
+		msgs = h.buildPerClientStateLocked()
+	}
+	h.mu.Unlock()
+	deliverSSE(msgs)
+}
+
+// IsEnginePaused reports whether background LLM prefetching should pause because no active
+// (non-idle) players are currently connected or the hub is closed.
+func (h *Hub) IsEnginePaused() bool {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.closed || h.activeConnectedCountLocked() == 0
+}
+
+// HasPlayer reports whether userID is registered as a participant in this room.
+func (h *Hub) HasPlayer(userID string) bool {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	_, ok := h.players[userID]
+	return ok
+}
+
+// RoomMetaSnapshot returns a copy of the room's durable metadata/settings row.
+func (h *Hub) RoomMetaSnapshot() db.Room {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	cp := *h.room
+	if h.room.OwnerID != nil {
+		v := *h.room.OwnerID
+		cp.OwnerID = &v
+	}
+	if h.room.AgentTokenHash != nil {
+		v := *h.room.AgentTokenHash
+		cp.AgentTokenHash = &v
+	}
+	if h.room.LLMConfigJSON != nil {
+		v := *h.room.LLMConfigJSON
+		cp.LLMConfigJSON = &v
+	}
+	if h.room.CurrentQID != nil {
+		v := *h.room.CurrentQID
+		cp.CurrentQID = &v
+	}
+	if h.room.TimerRemaining != nil {
+		v := *h.room.TimerRemaining
+		cp.TimerRemaining = &v
+	}
+	return cp
+}
+
+// TargetRecommendation returns the next recommended skill, difficulty, and focus user
+// under the room's active target_policy.
+func (h *Hub) TargetRecommendation() mastery.TargetRecommendation {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	skills, _ := h.db.ListRoomSkills(h.cfg.RoomID)
+	mRows, _ := h.db.ListRoomMastery(h.cfg.RoomID)
+	return mastery.SelectTarget(h.room.TargetPolicy, h.activeUserIDsLocked(), skills, mRows, h.turnCounter)
 }
 
 func (h *Hub) isEffectivelyIdleLocked(p *playerRuntime) bool {
@@ -613,7 +766,82 @@ func (h *Hub) Join(displayName string) (*UserView, error) {
 	h.mu.Unlock()
 
 	deliverSSE(msgs)
+	h.emitUserActivity()
 	return &UserView{ID: user.ID, DisplayName: user.DisplayName, Role: role}, nil
+}
+
+// JoinAccount joins an authenticated (--hosted) user to the room using their durable user ID
+// and persisted role ("host", "player", or "guest").
+func (h *Hub) JoinAccount(user *db.User, role string) (*UserView, error) {
+	if user == nil || strings.TrimSpace(user.ID) == "" {
+		return nil, fmt.Errorf("%w: user is required", ErrBadInput)
+	}
+	cleanRole := strings.TrimSpace(role)
+
+	h.mu.Lock()
+	if cleanRole == "" {
+		if h.room.OwnerID != nil && *h.room.OwnerID == user.ID {
+			cleanRole = "host"
+		} else if pr, ok := h.players[user.ID]; ok && pr.role != "" {
+			cleanRole = pr.role
+		} else if members, err := h.db.ListRoomMembers(h.cfg.RoomID); err == nil {
+			for _, m := range members {
+				if m.UserID == user.ID && m.Role != "" {
+					cleanRole = m.Role
+					break
+				}
+			}
+		}
+		if cleanRole == "" {
+			if user.IsGuest {
+				cleanRole = "guest"
+			} else {
+				cleanRole = "player"
+			}
+		}
+	}
+	if cleanRole != "host" && cleanRole != "player" && cleanRole != "guest" {
+		h.mu.Unlock()
+		return nil, fmt.Errorf("%w: invalid role %q", ErrBadInput, cleanRole)
+	}
+
+	if err := h.db.UpsertRoomMember(h.cfg.RoomID, user.ID, cleanRole); err != nil {
+		h.mu.Unlock()
+		return nil, err
+	}
+	pr := h.ensurePlayerLocked(user.ID, user.DisplayName, cleanRole)
+	pr.online = true
+	pr.blurred = false
+	h.dbCacheValid = false
+	h.maybeResumeFromPausedLocked()
+	msgs := h.buildPerClientStateLocked()
+	h.mu.Unlock()
+
+	deliverSSE(msgs)
+	h.emitUserActivity()
+	return &UserView{ID: user.ID, DisplayName: user.DisplayName, Role: cleanRole}, nil
+}
+
+// ApplyRoomSettings updates live room settings in memory and broadcasts SSE updates immediately.
+func (h *Hub) ApplyRoomSettings(r *db.Room) {
+	if r == nil {
+		return
+	}
+	h.mu.Lock()
+	h.room.Title = r.Title
+	h.room.BrainMode = r.BrainMode
+	h.room.TargetPolicy = r.TargetPolicy
+	h.room.AllowGuests = r.AllowGuests
+	h.room.AllowGuestUploads = r.AllowGuestUploads
+	h.room.OwnerID = r.OwnerID
+	h.room.AgentTokenHash = r.AgentTokenHash
+	h.room.LLMConfigJSON = r.LLMConfigJSON
+	h.dbCacheValid = false
+	h.notifyWaitersLocked()
+	msgs := h.buildPerClientStateLocked()
+	h.mu.Unlock()
+
+	deliverSSE(msgs)
 }
 
 // RefreshMember ensures an authenticated user (e.g. via pair claim) is loaded in Hub memory as online.
@@ -643,6 +871,7 @@ func (h *Hub) RefreshMember(user *db.User) {
 	h.mu.Unlock()
 
 	deliverSSE(msgs)
+	h.emitUserActivity()
 }
 
 // SubscribeSSE registers a live SSE stream for userID (which may be empty for pre-join lobby)
@@ -670,6 +899,9 @@ func (h *Hub) SubscribeSSE(userID string) (*SSEClient, SSEMessage) {
 
 	// Broadcast updated online/idle state to sibling clients.
 	deliverSSE(excludeClient(msgs, c))
+	if userID != "" {
+		h.emitUserActivity()
+	}
 	return c, initial
 }
 
@@ -757,6 +989,9 @@ func (h *Hub) SetPresence(userID string, focused bool) {
 	h.mu.Unlock()
 
 	deliverSSE(msgs)
+	if focused {
+		h.emitUserActivity()
+	}
 }
 
 func (h *Hub) transitionToPausedLocked() {
@@ -772,9 +1007,14 @@ func (h *Hub) transitionToPausedLocked() {
 func (h *Hub) maybeResumeFromPausedLocked() {
 	if h.room.State == StatePaused && h.activeConnectedCountLocked() >= 1 && h.currentRow != nil {
 		h.room.State = StateActive
+		if !h.currentTurnCounted {
+			h.turnCounter++
+			h.currentTurnCounted = true
+		}
 		rem := h.timerRem
 		h.room.TimerRemaining = &rem
 		_ = h.db.UpdateRoomState(h.room.ID, StateActive, h.room.CurrentQID, &rem)
+		h.notifyWaitersLocked()
 	}
 }
 
@@ -792,6 +1032,9 @@ func parseAnswerInput(in AnswerInput) question.AnswerSubmission {
 		sub.Text = strings.TrimSpace(in.Value)
 	} else if in.Text != "" {
 		sub.Text = in.Text
+	}
+	if len(in.Order) > 0 {
+		sub.Order = append(sub.Order, in.Order...)
 	}
 	return sub
 }
@@ -836,6 +1079,7 @@ func (h *Hub) SaveDraft(userID string, in AnswerInput) error {
 	h.maybeResumeFromPausedLocked()
 	// Intentionally do NOT broadcast group-wide lock-in alerts on draft save.
 	h.mu.Unlock()
+	h.emitUserActivity()
 	return nil
 }
 
@@ -858,8 +1102,9 @@ func (h *Hub) LockIn(userID string, in AnswerInput) error {
 	}
 
 	sub := pr.sub
-	if hasAnswerContent(parseAnswerInput(in)) || len(in.Selected) > 0 || in.Value != "" || in.Text != "" || in.Choice != "" {
-		sub = parseAnswerInput(in)
+	parsed := parseAnswerInput(in)
+	if hasAnswerContent(parsed) || len(in.Selected) > 0 || len(in.Choices) > 0 || len(in.Order) > 0 || in.Value != "" || in.Text != "" || in.Choice != "" {
+		sub = parsed
 	}
 	rawAns, err := json.Marshal(sub)
 	if err != nil {
@@ -894,6 +1139,7 @@ func (h *Hub) LockIn(userID string, in AnswerInput) error {
 	h.mu.Unlock()
 
 	deliverSSE(msgs)
+	h.emitUserActivity()
 	return nil
 }
 
@@ -930,6 +1176,7 @@ func (h *Hub) SubmitAndReveal(userID string) error {
 	h.mu.Unlock()
 
 	deliverSSE(msgs)
+	h.emitUserActivity()
 	return nil
 }
 
@@ -947,12 +1194,53 @@ func (h *Hub) revealCurrentLocked() error {
 	if err != nil {
 		return err
 	}
-	subMap := make(map[string]db.SubmissionRow, len(subs))
-	for _, s := range subs {
-		subMap[s.UserID] = s
+
+	if h.currentPay.Type == "short_answer" {
+		nonEmpty := 0
+		for _, sub := range subs {
+			var ans question.AnswerSubmission
+			_ = json.Unmarshal([]byte(sub.AnswerJSON), &ans)
+			if strings.TrimSpace(ans.Text) == "" {
+				sc := 0.0
+				fb := "No answer submitted"
+				if err := h.db.UpsertSubmission(&db.SubmissionInput{
+					QuestionID: qID,
+					UserID:     sub.UserID,
+					AnswerJSON: sub.AnswerJSON,
+					IsLockedIn: sub.IsLockedIn,
+					Score:      &sc,
+					Feedback:   &fb,
+				}); err != nil {
+					return err
+				}
+				missNote := fmt.Sprintf("missed '%s'", h.currentRow.Title)
+				if err := h.db.UpdateUserSkillMastery(sub.UserID, h.cfg.RoomID, h.currentRow.SkillKey, sc, missNote); err != nil {
+					return err
+				}
+				h.updateReviewScheduleLocked(qID, seq, h.currentRow.IsSpacedReplay, h.currentRow.SourceQuestionID, sc)
+			} else {
+				nonEmpty++
+			}
+		}
+
+		if question.NeedsAsyncGrading(h.currentPay) && nonEmpty > 0 {
+			zero := 0
+			h.timerRem = 0
+			h.room.State = StateGrading
+			h.room.TimerRemaining = &zero
+			h.gradingDeadline = h.now().Add(h.cfg.GradingTimeout)
+			if err := h.db.UpdateRoomState(h.cfg.RoomID, StateGrading, &qID, &zero); err != nil {
+				return err
+			}
+			h.dbCacheValid = false
+			h.notifyWaitersLocked()
+			return nil
+		}
+
+		return h.finalizeRevealLocked(qID)
 	}
 
-	// Grade all submissions + silent drafts for room participants.
+	// Deterministic grading for single, multiple, numeric, and ordering.
 	for _, sub := range subs {
 		score, feedback, gErr := question.Grade(h.currentPay, []byte(sub.AnswerJSON))
 		if gErr != nil {
@@ -979,15 +1267,28 @@ func (h *Hub) revealCurrentLocked() error {
 		if err := h.db.UpdateUserSkillMastery(sub.UserID, h.cfg.RoomID, h.currentRow.SkillKey, score, missNote); err != nil {
 			return err
 		}
-
-		if h.currentRow.IsSpacedReplay && h.currentRow.SourceQuestionID != nil {
-			_ = h.db.AdvanceOrClearReviewSchedule(h.cfg.RoomID, *h.currentRow.SourceQuestionID, score >= 1.0, seq)
-		} else if score < 1.0 {
-			_ = h.db.UpsertReviewSchedule(h.cfg.RoomID, qID, seq)
-		}
+		h.updateReviewScheduleLocked(qID, seq, h.currentRow.IsSpacedReplay, h.currentRow.SourceQuestionID, score)
 	}
 
-	// Reset vote-next flags on fresh reveal.
+	return h.finalizeRevealLocked(qID)
+}
+
+func (h *Hub) updateReviewScheduleLocked(qID, seq int64, isReplay bool, sourceQID *int64, score float64) {
+	if isReplay && sourceQID != nil {
+		_ = h.db.AdvanceOrClearReviewSchedule(h.cfg.RoomID, *sourceQID, score >= 1.0, seq)
+	} else if score < 1.0 {
+		_ = h.db.UpsertReviewSchedule(h.cfg.RoomID, qID, seq)
+	}
+}
+
+func (h *Hub) finalizeRevealWithoutAIGradesLocked() error {
+	if h.currentRow == nil || h.room.State != StateGrading {
+		return ErrInvalidState
+	}
+	return h.finalizeRevealLocked(h.currentRow.ID)
+}
+
+func (h *Hub) finalizeRevealLocked(qID int64) error {
 	for _, pr := range h.players {
 		pr.votedNext = false
 	}
@@ -999,6 +1300,7 @@ func (h *Hub) revealCurrentLocked() error {
 
 	zero := 0
 	h.timerRem = 0
+	h.gradingDeadline = time.Time{}
 	h.room.State = StateRevealed
 	h.room.TimerRemaining = &zero
 	if err := h.db.UpdateRoomState(h.cfg.RoomID, StateRevealed, &qID, &zero); err != nil {
@@ -1007,6 +1309,142 @@ func (h *Hub) revealCurrentLocked() error {
 
 	h.dbCacheValid = false
 	h.notifyWaitersLocked()
+	return nil
+}
+
+// SubmitGrades applies AI/agent rubric scores and feedback for a short_answer question
+// and transitions GRADING -> REVEALED if qID is the currently grading question.
+func (h *Hub) SubmitGrades(qID int64, grades []GradeSubmissionInput) error {
+	if qID <= 0 || len(grades) == 0 {
+		return fmt.Errorf("%w: question_id and non-empty grades are required", ErrBadInput)
+	}
+	for i, g := range grades {
+		if strings.TrimSpace(g.UserID) == "" {
+			return fmt.Errorf("%w: grades[%d].user_id is required", ErrBadInput, i)
+		}
+		if math.IsNaN(g.Score) || math.IsInf(g.Score, 0) || g.Score < 0.0 || g.Score > 1.0 {
+			return fmt.Errorf("%w: grades[%d].score must be between 0.0 and 1.0", ErrBadInput, i)
+		}
+	}
+
+	h.mu.Lock()
+	qRow, err := h.db.GetQuestion(qID)
+	if err != nil || qRow.RoomID != h.cfg.RoomID {
+		h.mu.Unlock()
+		return ErrNotFound
+	}
+	h.touchAgentHeartbeatLocked()
+
+	seq := int64(0)
+	if qRow.SeqNum != nil {
+		seq = *qRow.SeqNum
+	}
+
+	for _, g := range grades {
+		uid := strings.TrimSpace(g.UserID)
+		fb := strings.TrimSpace(g.Feedback)
+		if err := h.db.UpdateSubmissionGrade(qID, uid, g.Score, fb); err != nil {
+			h.mu.Unlock()
+			if errors.Is(err, sql.ErrNoRows) {
+				return fmt.Errorf("%w: submission not found for user %s", ErrNotFound, uid)
+			}
+			return err
+		}
+		missNote := ""
+		if g.Score < 1.0 {
+			missNote = fmt.Sprintf("missed '%s'", qRow.Title)
+		}
+		if err := h.db.UpdateUserSkillMastery(uid, h.cfg.RoomID, qRow.SkillKey, g.Score, missNote); err != nil {
+			h.mu.Unlock()
+			return err
+		}
+		h.updateReviewScheduleLocked(qID, seq, qRow.IsSpacedReplay, qRow.SourceQuestionID, g.Score)
+	}
+
+	if h.room.State == StateGrading && h.currentRow != nil && h.currentRow.ID == qID {
+		if err := h.finalizeRevealLocked(qID); err != nil {
+			h.mu.Unlock()
+			return err
+		}
+	} else {
+		h.dbCacheValid = false
+		h.notifyWaitersLocked()
+	}
+
+	msgs := h.buildPerClientStateLocked()
+	h.mu.Unlock()
+
+	deliverSSE(msgs)
+	return nil
+}
+
+// SubmitSelfGrade records a learner's 0 / 0.5 / 1.0 self-evaluation on a revealed short_answer submission.
+func (h *Hub) SubmitSelfGrade(userID string, qID int64, score float64) error {
+	var normScore float64
+	switch {
+	case math.Abs(score-0.0) <= 1e-6:
+		normScore = 0.0
+	case math.Abs(score-0.5) <= 1e-6:
+		normScore = 0.5
+	case math.Abs(score-1.0) <= 1e-6:
+		normScore = 1.0
+	default:
+		return fmt.Errorf("%w: self-grade score must be 0.0, 0.5, or 1.0", ErrBadInput)
+	}
+
+	h.mu.Lock()
+	if _, ok := h.players[userID]; !ok {
+		h.mu.Unlock()
+		return ErrNotFound
+	}
+	targetQID := qID
+	if targetQID == 0 && h.currentRow != nil {
+		targetQID = h.currentRow.ID
+	}
+	if targetQID <= 0 {
+		h.mu.Unlock()
+		return ErrInvalidState
+	}
+
+	qRow, err := h.db.GetQuestion(targetQID)
+	if err != nil || qRow.RoomID != h.cfg.RoomID {
+		h.mu.Unlock()
+		return ErrNotFound
+	}
+	if qRow.Status != "revealed" {
+		h.mu.Unlock()
+		return ErrInvalidState
+	}
+
+	if err := h.db.UpdateSubmissionGrade(targetQID, userID, normScore, "Self-graded."); err != nil {
+		h.mu.Unlock()
+		if errors.Is(err, sql.ErrNoRows) {
+			return ErrNotFound
+		}
+		return err
+	}
+
+	missNote := ""
+	if normScore < 1.0 {
+		missNote = fmt.Sprintf("missed '%s'", qRow.Title)
+	}
+	if err := h.db.UpdateUserSkillMastery(userID, h.cfg.RoomID, qRow.SkillKey, normScore, missNote); err != nil {
+		h.mu.Unlock()
+		return err
+	}
+
+	seq := int64(0)
+	if qRow.SeqNum != nil {
+		seq = *qRow.SeqNum
+	}
+	h.updateReviewScheduleLocked(targetQID, seq, qRow.IsSpacedReplay, qRow.SourceQuestionID, normScore)
+
+	h.dbCacheValid = false
+	msgs := h.buildPerClientStateLocked()
+	h.mu.Unlock()
+
+	deliverSSE(msgs)
+	h.emitUserActivity()
 	return nil
 }
 
@@ -1052,6 +1490,7 @@ func (h *Hub) VoteOrAdvance(userID string, force bool, spacedRep bool) error {
 	msgs := h.buildPerClientStateLocked()
 	h.mu.Unlock()
 	deliverSSE(msgs)
+	h.emitUserActivity()
 	return nil
 }
 
@@ -1118,6 +1557,8 @@ func (h *Hub) activateQuestionInMemoryLocked(row *db.QuestionRow, pay *question.
 	h.currentPay = pay
 	h.timerRem = pay.TimerSec
 	h.hasTimer = true
+	h.gradingDeadline = time.Time{}
+	h.currentTurnCounted = false
 	rem := h.timerRem
 	qID := row.ID
 	h.room.CurrentQID = &qID
@@ -1126,6 +1567,9 @@ func (h *Hub) activateQuestionInMemoryLocked(row *db.QuestionRow, pay *question.
 	nextState := StateActive
 	if h.activeConnectedCountLocked() == 0 {
 		nextState = StatePaused
+	} else {
+		h.turnCounter++
+		h.currentTurnCounted = true
 	}
 	h.room.State = nextState
 	_ = h.db.UpdateRoomState(h.cfg.RoomID, nextState, &qID, &rem)
@@ -1256,6 +1700,7 @@ func (h *Hub) PostClarify(userID string, qID int64, content string, isDispute bo
 	h.mu.Unlock()
 
 	deliverSSE(dispatches)
+	h.emitUserActivity()
 	return row, nil
 }
 
@@ -1353,6 +1798,7 @@ func (h *Hub) AddDirective(userID, text string, remaining *int) (*db.DirectiveRo
 	h.mu.Unlock()
 
 	deliverSSE(dispatches)
+	h.emitUserActivity()
 	return row, nil
 }
 
@@ -1379,6 +1825,7 @@ func (h *Hub) DeleteDirective(userID string, id int64) error {
 	h.mu.Unlock()
 
 	deliverSSE(dispatches)
+	h.emitUserActivity()
 	return nil
 }
 
@@ -1511,6 +1958,219 @@ func (h *Hub) PushQuestion(rawBody []byte) (*PushResult, error) {
 	}, nil
 }
 
+// ImportPack validates and inserts a batch of question payloads into the room buffer,
+// activating the first valid question if the room is currently WAITING_FOR_Q.
+func (h *Hub) ImportPack(questions []json.RawMessage) (imported int, errs []string, err error) {
+	if len(questions) == 0 {
+		return 0, nil, nil
+	}
+
+	h.mu.Lock()
+	dedupRows, err := h.db.ListRecentDedupInfo(h.cfg.RoomID, 50)
+	if err != nil {
+		h.mu.Unlock()
+		return 0, nil, err
+	}
+	recent := make([]question.DedupRecord, 0, len(dedupRows))
+	for _, r := range dedupRows {
+		recent = append(recent, question.DedupRecord{Title: r.Title, Signature: r.DedupSignature})
+	}
+
+	for i, raw := range questions {
+		norm, verrs := question.ValidateAndNormalize(raw, recent, h.rng)
+		if len(verrs) > 0 {
+			errs = append(errs, fmt.Sprintf("question[%d]: %s", i, verrs[0].Error()))
+			continue
+		}
+		qID, insertErr := h.db.InsertQuestion(&db.QuestionInput{
+			RoomID:         h.cfg.RoomID,
+			Status:         "buffered",
+			SkillKey:       norm.Skill,
+			Difficulty:     norm.Difficulty,
+			QType:          norm.QType,
+			Title:          norm.Title,
+			PayloadJSON:    string(norm.CanonicalJSON),
+			DedupSignature: norm.DedupSignature,
+		})
+		if insertErr != nil {
+			h.mu.Unlock()
+			return imported, errs, insertErr
+		}
+		recent = append(recent, question.DedupRecord{Title: norm.Title, Signature: norm.DedupSignature})
+		imported++
+
+		if h.room.State == StateWaitingForQ {
+			popped, popErr := h.db.PopNextBufferedQuestion(h.cfg.RoomID)
+			if popErr == nil && popped != nil && popped.ID == qID {
+				h.activateQuestionInMemoryLocked(popped, norm.Payload)
+			} else if popErr == nil && popped != nil {
+				var pPay question.QuestionPayload
+				if json.Unmarshal([]byte(popped.PayloadJSON), &pPay) == nil {
+					h.activateQuestionInMemoryLocked(popped, &pPay)
+				}
+			}
+		}
+	}
+
+	if imported > 0 {
+		h.dbCacheValid = false
+		h.notifyWaitersLocked()
+	}
+	msgs := h.buildPerClientStateLocked()
+	h.mu.Unlock()
+
+	deliverSSE(msgs)
+	return imported, errs, nil
+}
+
+// NotifySourceAdded queues an enabled, host-approved library source notification for /wait.
+func (h *Hub) NotifySourceAdded(src db.SourceRow) {
+	if !src.Approved || !src.Enabled {
+		return
+	}
+	if src.RoomID != "" && src.RoomID != h.cfg.RoomID {
+		return
+	}
+
+	h.mu.Lock()
+	alreadyQueued := false
+	for _, existing := range h.pendingSources {
+		if existing.ID == src.ID {
+			alreadyQueued = true
+			break
+		}
+	}
+	if !alreadyQueued {
+		h.pendingSources = append(h.pendingSources, src)
+	}
+	h.dbCacheValid = false
+	h.notifyWaitersLocked()
+	msgs := h.buildPerClientStateLocked()
+	h.mu.Unlock()
+
+	deliverSSE(msgs)
+}
+
+// RegradeQuestion applies an audited payload revision to qID, reloads active memory if current,
+// retroactively recalculates scores and mastery for deterministic question types, and appends a
+// system note to the question's clarify thread.
+func (h *Hub) RegradeQuestion(qID int64, rawPatched []byte, reason, approvedBy string) (*db.QuestionRevisionRow, error) {
+	if qID <= 0 {
+		return nil, fmt.Errorf("%w: question_id is required", ErrBadInput)
+	}
+	cleanReason := strings.TrimSpace(reason)
+	if cleanReason == "" {
+		return nil, fmt.Errorf("%w: reason is required", ErrBadInput)
+	}
+	cleanApprovedBy := strings.TrimSpace(approvedBy)
+	if cleanApprovedBy == "" {
+		cleanApprovedBy = "agent"
+	}
+
+	norm, verrs := question.ValidateRegradePayload(rawPatched)
+	if len(verrs) > 0 {
+		return nil, &ValidationRejectedError{Errors: verrs}
+	}
+
+	h.mu.Lock()
+	existingRow, err := h.db.GetQuestion(qID)
+	if err != nil || existingRow.RoomID != h.cfg.RoomID {
+		h.mu.Unlock()
+		return nil, ErrNotFound
+	}
+	h.touchAgentHeartbeatLocked()
+
+	rev, err := h.db.ApplyQuestionRevision(
+		qID,
+		string(norm.CanonicalJSON),
+		norm.Title,
+		norm.Skill,
+		norm.Difficulty,
+		norm.DedupSignature,
+		cleanReason,
+		cleanApprovedBy,
+	)
+	if err != nil {
+		h.mu.Unlock()
+		return nil, err
+	}
+
+	updatedRow, err := h.db.GetQuestion(qID)
+	if err != nil {
+		h.mu.Unlock()
+		return nil, err
+	}
+	if h.currentRow != nil && h.currentRow.ID == qID {
+		h.currentRow = updatedRow
+		h.currentPay = norm.Payload
+	}
+
+	if updatedRow.Status == "revealed" {
+		switch norm.QType {
+		case "single", "multiple", "numeric", "ordering":
+			subs, listErr := h.db.ListSubmissionsForQuestion(qID)
+			if listErr != nil {
+				h.mu.Unlock()
+				return nil, listErr
+			}
+			seq := int64(0)
+			if updatedRow.SeqNum != nil {
+				seq = *updatedRow.SeqNum
+			}
+			for _, sub := range subs {
+				score, feedback, gErr := question.Grade(norm.Payload, []byte(sub.AnswerJSON))
+				if gErr != nil {
+					continue
+				}
+				if err := h.db.UpdateSubmissionGrade(qID, sub.UserID, score, feedback); err != nil {
+					h.mu.Unlock()
+					return nil, err
+				}
+				missNote := ""
+				if score < 1.0 {
+					missNote = fmt.Sprintf("missed '%s'", norm.Title)
+				}
+				if err := h.db.UpdateUserSkillMastery(sub.UserID, h.cfg.RoomID, norm.Skill, score, missNote); err != nil {
+					h.mu.Unlock()
+					return nil, err
+				}
+				h.updateReviewScheduleLocked(qID, seq, updatedRow.IsSpacedReplay, updatedRow.SourceQuestionID, score)
+			}
+		}
+	}
+
+	_, _ = h.db.InsertClarifyMessage(&db.ClarifyInput{
+		QuestionID: qID,
+		SenderType: "system",
+		SenderName: "SYSTEM",
+		Content:    "Question regraded: " + cleanReason,
+	})
+
+	h.dbCacheValid = false
+	h.notifyWaitersLocked()
+
+	var dispatches []sseDispatch
+	if h.currentRow != nil && h.currentRow.ID == qID && updatedRow.Status == "revealed" {
+		clarifyList, _ := h.db.ListClarifyMessages(qID)
+		clarifyPayload, _ := json.Marshal(map[string]any{
+			"question_id": qID,
+			"messages":    clarifyList,
+			"streaming":   h.clarifyBusy,
+		})
+		for client := range h.sseSubs {
+			dispatches = append(dispatches, sseDispatch{
+				client: client,
+				msg:    SSEMessage{Event: "clarify", Data: clarifyPayload},
+			})
+		}
+	}
+	dispatches = append(dispatches, h.buildPerClientStateLocked()...)
+	h.mu.Unlock()
+
+	deliverSSE(dispatches)
+	return rev, nil
+}
+
 func (h *Hub) touchAgentHeartbeatLocked() bool {
 	wasOnline := h.brainOnline
 	h.lastAgentHB = h.now()
@@ -1526,8 +2186,25 @@ func (h *Hub) notifyWaitersLocked() {
 }
 
 // Wait implements the coding-agent priority long-poll:
-// 1. clarify_request -> 2. directives_changed -> 3. need_question (buffer < 2) -> noop.
+// 1. clarify_request -> 2. grade_request -> 3. source_added -> 4. directives_changed -> 5. need_question (buffer < 2) -> noop.
 func (h *Hub) Wait(ctx context.Context, timeout time.Duration) (*WaitResult, error) {
+	return h.waitInternal(ctx, timeout, true, true, true)
+}
+
+// WaitForEngineWork polls room work for the built-in LLM engine without claiming an external
+// coding-agent heartbeat (only marking the internal engine online). When includeClarifyAndGrade
+// is false (e.g. hybrid mode), clarify_request and grade_request are left for the external agent.
+func (h *Hub) WaitForEngineWork(ctx context.Context, timeout time.Duration, includeClarifyAndGrade bool) (*WaitResult, error) {
+	return h.waitInternal(ctx, timeout, false, includeClarifyAndGrade, false)
+}
+
+func (h *Hub) waitInternal(
+	ctx context.Context,
+	timeout time.Duration,
+	isExternalAgent bool,
+	includeClarifyAndGrade bool,
+	includeSources bool,
+) (*WaitResult, error) {
 	if timeout <= 0 {
 		timeout = 55 * time.Second
 	}
@@ -1538,8 +2215,23 @@ func (h *Hub) Wait(ctx context.Context, timeout time.Duration) (*WaitResult, err
 
 	for {
 		h.mu.Lock()
-		becameOnline := h.touchAgentHeartbeatLocked()
-		res, ready := h.checkPendingWaitWorkLocked()
+		if h.closed {
+			h.mu.Unlock()
+			return nil, context.Canceled
+		}
+
+		var becameOnline bool
+		if isExternalAgent {
+			wasEffective := h.effectiveBrainOnlineLocked()
+			h.touchAgentHeartbeatLocked()
+			becameOnline = !wasEffective && h.effectiveBrainOnlineLocked()
+		} else {
+			wasEffective := h.effectiveBrainOnlineLocked()
+			h.engineOnline = true
+			becameOnline = !wasEffective && h.effectiveBrainOnlineLocked()
+		}
+
+		res, ready := h.checkPendingWaitWorkFilteredLocked(includeClarifyAndGrade, includeSources)
 		if ready {
 			var msgs []sseDispatch
 			if becameOnline {
@@ -1571,7 +2263,7 @@ func (h *Hub) Wait(ctx context.Context, timeout time.Duration) (*WaitResult, err
 				h.mu.Unlock()
 				return nil, context.Canceled
 			}
-			if res2, ready2 := h.checkPendingWaitWorkLocked(); ready2 {
+			if res2, ready2 := h.checkPendingWaitWorkFilteredLocked(includeClarifyAndGrade, includeSources); ready2 {
 				h.mu.Unlock()
 				return res2, nil
 			}
@@ -1595,7 +2287,7 @@ func (h *Hub) Wait(ctx context.Context, timeout time.Duration) (*WaitResult, err
 		case <-timer.C:
 			h.mu.Lock()
 			delete(h.waiters, ch)
-			res, ready := h.checkPendingWaitWorkLocked()
+			res, ready := h.checkPendingWaitWorkFilteredLocked(includeClarifyAndGrade, includeSources)
 			if !ready {
 				res = h.makeNoopWaitLocked()
 			}
@@ -1615,47 +2307,111 @@ func (h *Hub) makeNoopWaitLocked() *WaitResult {
 }
 
 func (h *Hub) checkPendingWaitWorkLocked() (*WaitResult, bool) {
-	buf, _ := h.db.CountBufferedQuestions(h.cfg.RoomID)
-	mastery, _ := h.db.ListRoomMastery(h.cfg.RoomID)
+	return h.checkPendingWaitWorkFilteredLocked(true, true)
+}
 
-	// Priority 1: Pending Ask Why / Dispute message.
-	if pending, err := h.db.GetLatestPendingClarify(h.cfg.RoomID); err == nil && pending != nil {
-		qRow, _ := h.db.GetQuestion(pending.QuestionID)
-		var pay question.QuestionPayload
-		if qRow != nil {
-			_ = json.Unmarshal([]byte(qRow.PayloadJSON), &pay)
+func (h *Hub) checkPendingWaitWorkFilteredLocked(includeClarifyAndGrade, includeSources bool) (*WaitResult, bool) {
+	buf, _ := h.db.CountBufferedQuestions(h.cfg.RoomID)
+	masteryRows, _ := h.db.ListRoomMastery(h.cfg.RoomID)
+
+	if includeClarifyAndGrade {
+		// Priority 1: Pending Ask Why / Dispute message.
+		if pending, err := h.db.GetLatestPendingClarify(h.cfg.RoomID); err == nil && pending != nil {
+			qRow, _ := h.db.GetQuestion(pending.QuestionID)
+			var pay question.QuestionPayload
+			if qRow != nil {
+				_ = json.Unmarshal([]byte(qRow.PayloadJSON), &pay)
+			}
+			msgs, _ := h.db.ListClarifyMessages(pending.QuestionID)
+			thread := make([]UntrustedText, 0, len(msgs))
+			for _, m := range msgs {
+				thread = append(thread, UntrustedText{
+					AuthorName:  m.SenderName,
+					WrappedText: agent.WrapUntrusted(m.SenderType+":"+m.SenderName, m.Content),
+				})
+			}
+			qTitle := pay.Title
+			if qTitle == "" && qRow != nil {
+				qTitle = qRow.Title
+			}
+			return &WaitResult{
+				Event:       "clarify_request",
+				QuestionID:  pending.QuestionID,
+				BufferCount: buf,
+				RoomState:   h.room.State,
+				Clarify: &ClarifyWaitContext{
+					MessageID:      pending.ID,
+					AuthorName:     pending.SenderName,
+					IsDispute:      pending.IsDispute,
+					WrappedText:    agent.WrapUntrusted("clarify:"+pending.SenderName, pending.Content),
+					QuestionTitle:  qTitle,
+					QuestionPrompt: pay.Prompt,
+					Explanation:    pay.Explanation,
+					Thread:         thread,
+				},
+			}, true
 		}
-		msgs, _ := h.db.ListClarifyMessages(pending.QuestionID)
-		thread := make([]UntrustedText, 0, len(msgs))
-		for _, m := range msgs {
-			thread = append(thread, UntrustedText{
-				AuthorName:  m.SenderName,
-				WrappedText: agent.WrapUntrusted(m.SenderType+":"+m.SenderName, m.Content),
-			})
+
+		// Priority 2: Short-answer question awaiting rubric grading.
+		if h.room.State == StateGrading && h.currentRow != nil && h.currentPay != nil {
+			subs, _ := h.db.ListSubmissionsForQuestion(h.currentRow.ID)
+			items := make([]GradeSubmissionItem, 0, len(subs))
+			for _, s := range subs {
+				if s.Score != nil {
+					continue
+				}
+				var ans question.AnswerSubmission
+				_ = json.Unmarshal([]byte(s.AnswerJSON), &ans)
+				if strings.TrimSpace(ans.Text) == "" {
+					continue
+				}
+				items = append(items, GradeSubmissionItem{
+					UserID:        s.UserID,
+					DisplayName:   s.DisplayName,
+					WrappedAnswer: agent.WrapUntrusted("answer:"+s.DisplayName, ans.Text),
+				})
+			}
+			if len(items) > 0 {
+				return &WaitResult{
+					Event:       "grade_request",
+					QuestionID:  h.currentRow.ID,
+					BufferCount: buf,
+					RoomState:   h.room.State,
+					GradeRequest: &GradeWaitContext{
+						QuestionTitle:  h.currentPay.Title,
+						QuestionPrompt: h.currentPay.Prompt,
+						SampleAnswer:   h.currentPay.SampleAnswer,
+						Rubric:         slices.Clone(h.currentPay.Rubric),
+						Submissions:    items,
+					},
+				}, true
+			}
 		}
-		qTitle := pay.Title
-		if qTitle == "" && qRow != nil {
-			qTitle = qRow.Title
+	}
+
+	// Priority 3: Approved uploaded library sources (FIFO).
+	if includeSources && len(h.pendingSources) > 0 {
+		src := h.pendingSources[0]
+		h.pendingSources = h.pendingSources[1:]
+		uploadedBy := src.UploadedByName
+		if uploadedBy == "" && src.UploadedBy != nil {
+			uploadedBy = *src.UploadedBy
 		}
 		return &WaitResult{
-			Event:       "clarify_request",
-			QuestionID:  pending.QuestionID,
+			Event:       "source_added",
 			BufferCount: buf,
 			RoomState:   h.room.State,
-			Clarify: &ClarifyWaitContext{
-				MessageID:      pending.ID,
-				AuthorName:     pending.SenderName,
-				IsDispute:      pending.IsDispute,
-				WrappedText:    agent.WrapUntrusted("clarify:"+pending.SenderName, pending.Content),
-				QuestionTitle:  qTitle,
-				QuestionPrompt: pay.Prompt,
-				Explanation:    pay.Explanation,
-				Thread:         thread,
+			SourceAdded: &SourceWaitContext{
+				SourceID:        src.ID,
+				Filename:        src.Filename,
+				Tag:             src.Tag,
+				UploadedBy:      uploadedBy,
+				DownloadTextURL: "/sources/" + src.ID + "?format=text",
 			},
 		}, true
 	}
 
-	// Priority 2: Debounced directive change & buffer flush.
+	// Priority 4: Debounced directive change & buffer flush.
 	if h.dirChanged {
 		h.dirChanged = false
 		return &WaitResult{
@@ -1663,20 +2419,20 @@ func (h *Hub) checkPendingWaitWorkLocked() (*WaitResult, bool) {
 			BufferCount:  buf,
 			RoomState:    h.room.State,
 			Directives:   h.wrappedDirectivesLocked(),
-			Mastery:      mastery,
+			Mastery:      masteryRows,
 			RecentTitles: h.recentTitlesLocked(10),
 		}, true
 	}
 
-	// Priority 3: Low question buffer (< 2).
+	// Priority 5: Low question buffer (< 2).
 	if buf < 2 {
-		skill, diff := h.suggestTargetLocked(mastery)
+		skill, diff := h.suggestTargetLocked(masteryRows)
 		return &WaitResult{
 			Event:          "need_question",
 			BufferCount:    buf,
 			RoomState:      h.room.State,
 			Directives:     h.wrappedDirectivesLocked(),
-			Mastery:        mastery,
+			Mastery:        masteryRows,
 			RecentTitles:   h.recentTitlesLocked(10),
 			SuggestedSkill: skill,
 			SuggestedDiff:  diff,
@@ -1686,31 +2442,29 @@ func (h *Hub) checkPendingWaitWorkLocked() (*WaitResult, bool) {
 	return nil, false
 }
 
-func (h *Hub) suggestTargetLocked(mastery []db.MasteryRow) (string, int) {
-	if len(mastery) == 0 {
-		return "general", 2
-	}
-	bestSkill := mastery[0].SkillKey
-	bestScore := mastery[0].Mastery
-	bestDiff := mastery[0].Difficulty
-	for _, m := range mastery[1:] {
-		pr := h.players[m.UserID]
-		active := pr != nil && pr.online
-		// Prefer active weaker players under weakest_active policy.
-		adjScore := m.Mastery
-		if !active {
-			adjScore += 0.5
-		}
-		if adjScore < bestScore {
-			bestScore = adjScore
-			bestSkill = m.SkillKey
-			bestDiff = m.Difficulty
+func (h *Hub) activeUserIDsLocked() []string {
+	ids := make([]string, 0, len(h.players))
+	for _, pr := range h.players {
+		if !h.isEffectivelyIdleLocked(pr) {
+			ids = append(ids, pr.userID)
 		}
 	}
-	if bestDiff < 1 || bestDiff > 5 {
-		bestDiff = 2
+	sort.Strings(ids)
+	return ids
+}
+
+func (h *Hub) suggestTargetLocked(masteryRows []db.MasteryRow) (string, int) {
+	skills, _ := h.db.ListRoomSkills(h.cfg.RoomID)
+	rec := mastery.SelectTarget(h.room.TargetPolicy, h.activeUserIDsLocked(), skills, masteryRows, h.turnCounter)
+	diff := rec.Difficulty
+	if diff < 1 || diff > 5 {
+		diff = 2
 	}
-	return bestSkill, bestDiff
+	skill := rec.SkillKey
+	if skill == "" {
+		skill = "general"
+	}
+	return skill, diff
 }
 
 // GetAgentState returns the compact, untrusted-data-wrapped room snapshot for GET /state.
@@ -1722,7 +2476,8 @@ func (h *Hub) GetAgentState() AgentStateSnapshot {
 	buf, _ := h.db.CountBufferedQuestions(h.cfg.RoomID)
 	curSeq, _ := h.db.MaxQuestionSeq(h.cfg.RoomID)
 	due, _ := h.db.CountDueReviews(h.cfg.RoomID, curSeq)
-	mastery, _ := h.db.ListRoomMastery(h.cfg.RoomID)
+	masteryRows, _ := h.db.ListRoomMastery(h.cfg.RoomID)
+	skills, _ := h.db.ListRoomSkills(h.cfg.RoomID)
 
 	var brief *AgentQuestionBrief
 	if h.currentRow != nil {
@@ -1743,12 +2498,14 @@ func (h *Hub) GetAgentState() AgentStateSnapshot {
 		RoomID:       h.cfg.RoomID,
 		Title:        h.room.Title,
 		BrainMode:    h.room.BrainMode,
+		TargetPolicy: h.room.TargetPolicy,
 		State:        h.room.State,
 		BufferCount:  buf,
 		SpacedRepDue: due,
 		Question:     brief,
 		Players:      h.buildPlayersLocked(),
-		Mastery:      mastery,
+		Mastery:      masteryRows,
+		Skills:       skills,
 		Directives:   h.wrappedDirectivesLocked(),
 		RecentTitles: h.recentTitlesLocked(12),
 	}
@@ -1787,6 +2544,7 @@ func (h *Hub) GetHistoryDetail(userID string, qID int64) (*HistoryDetail, error)
 	}
 	clarify, _ := h.db.ListClarifyMessages(qID)
 	subs, _ := h.db.ListSubmissionsForQuestion(qID)
+	revs, _ := h.db.ListQuestionRevisions(qID)
 
 	var myScore *float64
 	views := make([]SubmissionView, 0, len(subs))
@@ -1804,6 +2562,7 @@ func (h *Hub) GetHistoryDetail(userID string, qID int64) (*HistoryDetail, error)
 		Clarify:     clarify,
 		MyScore:     myScore,
 		Submissions: views,
+		Revisions:   revs,
 	}, nil
 }
 
@@ -1888,11 +2647,14 @@ func (h *Hub) buildSharedBaseLocked() sharedStateBase {
 		RoomID:             h.cfg.RoomID,
 		Title:              h.room.Title,
 		BrainMode:          h.room.BrainMode,
+		TargetPolicy:       h.room.TargetPolicy,
+		AllowGuests:        h.room.AllowGuests,
+		AllowGuestUploads:  h.room.AllowGuestUploads,
 		State:              h.room.State,
 		TimerRemaining:     timerRem,
 		BufferCount:        h.cachedBufCount,
 		SpacedRepDue:       h.cachedDueReviews,
-		BrainOnline:        h.brainOnline,
+		BrainOnline:        h.effectiveBrainOnlineLocked(),
 		LastAgentHeartbeat: lastHB,
 		ClarifyStreaming:   h.clarifyBusy,
 		Players:            h.buildPlayersWithScoresLocked(h.cachedScores),
@@ -1916,6 +2678,14 @@ func (h *Hub) buildSharedBaseLocked() sharedStateBase {
 			sb.base.Submissions = h.cachedRevSubs
 			sb.revealedSubsMap = h.cachedRevSubsMap
 			sb.base.Clarify = h.cachedRevClarify
+			if h.currentPay.Type == "short_answer" {
+				for _, sv := range h.cachedRevSubs {
+					if sv.Score == nil {
+						sb.base.SelfGradeRequired = true
+						break
+					}
+				}
+			}
 		} else {
 			sb.base.Question = h.currentPay.ToPublicDTO(h.currentRow.ID, seq, h.currentRow.IsSpacedReplay)
 		}
@@ -1955,6 +2725,7 @@ func (h *Hub) personalizeSharedStateLocked(sb sharedStateBase, userID string) Pu
 					DisplayName: pr.displayName,
 					Selected:    slices.Clone(pr.sub.Choices),
 					Value:       pr.sub.Text,
+					Order:       slices.Clone(pr.sub.Order),
 					IsLockedIn:  pr.isLockedIn,
 				}
 			}
@@ -2002,6 +2773,7 @@ func submissionRowToView(s db.SubmissionRow) SubmissionView {
 		DisplayName: s.DisplayName,
 		Selected:    sel,
 		Value:       ans.Text,
+		Order:       slices.Clone(ans.Order),
 		IsLockedIn:  s.IsLockedIn,
 		Score:       s.Score,
 		Feedback:    derefStr(s.Feedback),

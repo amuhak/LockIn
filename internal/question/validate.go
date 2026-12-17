@@ -104,6 +104,17 @@ var stopwords = map[string]bool{
 // anti-leak rules, cross-reference shuffle guard, visuals, and smart dedup,
 // and returns the canonical normalized question or actionable validation errors.
 func ValidateAndNormalize(raw []byte, recent []DedupRecord, rng *rand.Rand) (*NormalizedQuestion, []ValidationError) {
+	return validateAndNormalizeInternal(raw, recent, rng, true, true)
+}
+
+// ValidateRegradePayload parses, normalizes, and validates a stored question payload
+// without running duplicate detection against history and without re-shuffling options
+// or ordering items, preserving IDs so existing player submissions remain aligned.
+func ValidateRegradePayload(raw []byte) (*NormalizedQuestion, []ValidationError) {
+	return validateAndNormalizeInternal(raw, nil, nil, false, false)
+}
+
+func validateAndNormalizeInternal(raw []byte, recent []DedupRecord, rng *rand.Rand, checkDedup bool, allowShuffle bool) (*NormalizedQuestion, []ValidationError) {
 	var q QuestionPayload
 	if err := json.Unmarshal(raw, &q); err != nil {
 		return nil, []ValidationError{{
@@ -152,12 +163,16 @@ func ValidateAndNormalize(raw []byte, recent []DedupRecord, rng *rand.Rand) (*No
 	case "numeric":
 		errs = append(errs, validateNumeric(&q)...)
 	case "single", "multiple":
-		errs = append(errs, validateChoiceQuestion(&q, rng)...)
+		errs = append(errs, validateChoiceQuestion(&q, rng, allowShuffle)...)
+	case "short_answer":
+		errs = append(errs, validateShortAnswer(&q)...)
+	case "ordering":
+		errs = append(errs, validateOrdering(&q, rng, allowShuffle)...)
 	default:
 		errs = append(errs, ValidationError{
 			Field:   "type",
 			Code:    "invalid_type",
-			Message: fmt.Sprintf("unsupported question type %q; expected single, multiple, or numeric", q.Type),
+			Message: fmt.Sprintf("unsupported question type %q; expected single, multiple, numeric, short_answer, or ordering", q.Type),
 		})
 	}
 
@@ -170,7 +185,7 @@ func ValidateAndNormalize(raw []byte, recent []DedupRecord, rng *rand.Rand) (*No
 	}
 
 	sig := ComputeDedupSignature(&q)
-	if isDuplicate(&q, sig, recent) {
+	if checkDedup && isDuplicate(&q, sig, recent) {
 		return nil, []ValidationError{{
 			Field:   "prompt",
 			Code:    "duplicate_question",
@@ -206,6 +221,8 @@ func normalizeStrings(q *QuestionPayload) {
 	q.Explanation = strings.TrimSpace(q.Explanation)
 	q.SourceRef = strings.TrimSpace(q.SourceRef)
 	q.Scoring = strings.ToLower(strings.TrimSpace(q.Scoring))
+	q.SampleAnswer = strings.TrimSpace(q.SampleAnswer)
+	q.GradingMode = strings.ToLower(strings.TrimSpace(q.GradingMode))
 
 	if q.Visual != nil {
 		q.Visual.Type = strings.ToLower(strings.TrimSpace(q.Visual.Type))
@@ -218,6 +235,16 @@ func normalizeStrings(q *QuestionPayload) {
 	}
 	for i := range q.Correct {
 		q.Correct[i] = strings.ToUpper(strings.TrimSpace(q.Correct[i]))
+	}
+	for i := range q.Rubric {
+		q.Rubric[i] = strings.TrimSpace(q.Rubric[i])
+	}
+	for i := range q.Items {
+		q.Items[i].ID = strings.ToUpper(strings.TrimSpace(q.Items[i].ID))
+		q.Items[i].Text = strings.TrimSpace(q.Items[i].Text)
+	}
+	for i := range q.CorrectOrder {
+		q.CorrectOrder[i] = strings.ToUpper(strings.TrimSpace(q.CorrectOrder[i]))
 	}
 	if q.Answer != nil {
 		q.Answer.Expr = strings.TrimSpace(q.Answer.Expr)
@@ -297,7 +324,7 @@ func validateNumeric(q *QuestionPayload) []ValidationError {
 	return errs
 }
 
-func validateChoiceQuestion(q *QuestionPayload, rng *rand.Rand) []ValidationError {
+func validateChoiceQuestion(q *QuestionPayload, rng *rand.Rand, allowShuffle bool) []ValidationError {
 	var errs []ValidationError
 	if q.Answer != nil {
 		errs = append(errs, ValidationError{
@@ -449,6 +476,9 @@ func validateChoiceQuestion(q *QuestionPayload, rng *rand.Rand) []ValidationErro
 			break
 		}
 	}
+	if !allowShuffle {
+		return nil
+	}
 	if hasCrossRef {
 		f := false
 		q.Shuffle = &f
@@ -461,6 +491,246 @@ func validateChoiceQuestion(q *QuestionPayload, rng *rand.Rand) []ValidationErro
 		q.Shuffle = &t
 	}
 	return nil
+}
+
+func validateShortAnswer(q *QuestionPayload) []ValidationError {
+	var errs []ValidationError
+	if len(q.Options) > 0 {
+		errs = append(errs, ValidationError{
+			Field:   "options",
+			Code:    "unexpected_options",
+			Message: "short_answer questions must not define options",
+		})
+	}
+	if len(q.Correct) > 0 {
+		errs = append(errs, ValidationError{
+			Field:   "correct",
+			Code:    "unexpected_correct",
+			Message: "short_answer questions must not define correct option IDs",
+		})
+	}
+	if q.Answer != nil {
+		errs = append(errs, ValidationError{
+			Field:   "answer",
+			Code:    "unexpected_answer",
+			Message: "short_answer questions must not define numeric answer",
+		})
+	}
+	if len(q.Items) > 0 {
+		errs = append(errs, ValidationError{
+			Field:   "items",
+			Code:    "unexpected_items",
+			Message: "short_answer questions must not define ordering items",
+		})
+	}
+	if len(q.CorrectOrder) > 0 {
+		errs = append(errs, ValidationError{
+			Field:   "correct_order",
+			Code:    "unexpected_correct_order",
+			Message: "short_answer questions must not define correct_order",
+		})
+	}
+
+	if q.SampleAnswer == "" {
+		errs = append(errs, ValidationError{
+			Field:   "sample_answer",
+			Code:    "required",
+			Message: "sample_answer is required for short_answer questions",
+		})
+	}
+	if len(q.Rubric) < 1 || len(q.Rubric) > 10 {
+		errs = append(errs, ValidationError{
+			Field:   "rubric",
+			Code:    "invalid_rubric_count",
+			Message: fmt.Sprintf("expected between 1 and 10 rubric entries, got %d", len(q.Rubric)),
+		})
+	} else {
+		for i, entry := range q.Rubric {
+			if entry == "" {
+				errs = append(errs, ValidationError{
+					Field:   fmt.Sprintf("rubric[%d]", i),
+					Code:    "required",
+					Message: "rubric entry cannot be empty",
+				})
+			}
+		}
+	}
+
+	if q.GradingMode == "" {
+		q.GradingMode = "ai"
+	} else if q.GradingMode != "ai" && q.GradingMode != "self" {
+		errs = append(errs, ValidationError{
+			Field:   "grading_mode",
+			Code:    "invalid_grading_mode",
+			Message: fmt.Sprintf("unsupported grading_mode %q; expected ai or self", q.GradingMode),
+		})
+	}
+	return errs
+}
+
+func validateOrdering(q *QuestionPayload, rng *rand.Rand, allowShuffle bool) []ValidationError {
+	var errs []ValidationError
+	if len(q.Options) > 0 {
+		errs = append(errs, ValidationError{
+			Field:   "options",
+			Code:    "unexpected_options",
+			Message: "ordering questions must not define options",
+		})
+	}
+	if len(q.Correct) > 0 {
+		errs = append(errs, ValidationError{
+			Field:   "correct",
+			Code:    "unexpected_correct",
+			Message: "ordering questions must not define correct option IDs",
+		})
+	}
+	if q.Answer != nil {
+		errs = append(errs, ValidationError{
+			Field:   "answer",
+			Code:    "unexpected_answer",
+			Message: "ordering questions must not define numeric answer",
+		})
+	}
+	if len(q.Rubric) > 0 {
+		errs = append(errs, ValidationError{
+			Field:   "rubric",
+			Code:    "unexpected_rubric",
+			Message: "ordering questions must not define rubric",
+		})
+	}
+	if q.SampleAnswer != "" {
+		errs = append(errs, ValidationError{
+			Field:   "sample_answer",
+			Code:    "unexpected_sample_answer",
+			Message: "ordering questions must not define sample_answer",
+		})
+	}
+
+	if q.Scoring == "" {
+		q.Scoring = "kendall"
+	} else if q.Scoring != "kendall" && q.Scoring != "exact" {
+		errs = append(errs, ValidationError{
+			Field:   "scoring",
+			Code:    "invalid_scoring",
+			Message: fmt.Sprintf("unsupported scoring %q; expected kendall or exact", q.Scoring),
+		})
+	}
+
+	if len(q.Items) < 2 || len(q.Items) > 8 {
+		errs = append(errs, ValidationError{
+			Field:   "items",
+			Code:    "invalid_item_count",
+			Message: fmt.Sprintf("expected between 2 and 8 items, got %d", len(q.Items)),
+		})
+		return errs
+	}
+
+	itemSet := make(map[string]bool, len(q.Items))
+	for i, item := range q.Items {
+		if item.ID == "" {
+			errs = append(errs, ValidationError{
+				Field:   fmt.Sprintf("items[%d].id", i),
+				Code:    "required",
+				Message: "item id is required",
+			})
+		} else if !isValidItemID(item.ID) {
+			errs = append(errs, ValidationError{
+				Field:   fmt.Sprintf("items[%d].id", i),
+				Code:    "invalid_item_id",
+				Message: fmt.Sprintf("item id %q must be 1..16 printable non-whitespace characters", item.ID),
+			})
+		} else if itemSet[item.ID] {
+			errs = append(errs, ValidationError{
+				Field:   fmt.Sprintf("items[%d].id", i),
+				Code:    "duplicate_item_id",
+				Message: fmt.Sprintf("duplicate item id %q", item.ID),
+			})
+		} else {
+			itemSet[item.ID] = true
+		}
+
+		if item.Text == "" {
+			errs = append(errs, ValidationError{
+				Field:   fmt.Sprintf("items[%d].text", i),
+				Code:    "required",
+				Message: "item text is required",
+			})
+		}
+	}
+
+	if len(q.CorrectOrder) != len(q.Items) {
+		errs = append(errs, ValidationError{
+			Field:   "correct_order",
+			Code:    "invalid_correct_order",
+			Message: fmt.Sprintf("correct_order length (%d) must match items length (%d)", len(q.CorrectOrder), len(q.Items)),
+		})
+	}
+
+	seenOrder := make(map[string]bool, len(q.CorrectOrder))
+	for i, cid := range q.CorrectOrder {
+		if cid == "" {
+			errs = append(errs, ValidationError{
+				Field:   fmt.Sprintf("correct_order[%d]", i),
+				Code:    "required",
+				Message: "correct_order entry cannot be empty",
+			})
+			continue
+		}
+		if len(itemSet) > 0 && !itemSet[cid] {
+			errs = append(errs, ValidationError{
+				Field:   fmt.Sprintf("correct_order[%d]", i),
+				Code:    "unknown_item_id",
+				Message: fmt.Sprintf("correct_order id %q does not match any item", cid),
+			})
+			continue
+		}
+		if seenOrder[cid] {
+			errs = append(errs, ValidationError{
+				Field:   fmt.Sprintf("correct_order[%d]", i),
+				Code:    "duplicate_item_id",
+				Message: fmt.Sprintf("duplicate id %q in correct_order", cid),
+			})
+			continue
+		}
+		seenOrder[cid] = true
+	}
+	if len(errs) == 0 && len(seenOrder) != len(itemSet) {
+		errs = append(errs, ValidationError{
+			Field:   "correct_order",
+			Code:    "invalid_correct_order",
+			Message: "correct_order must be an exact permutation of items",
+		})
+	}
+
+	if len(errs) > 0 {
+		return errs
+	}
+
+	if allowShuffle && (q.Shuffle == nil || *q.Shuffle) {
+		swap := func(i, j int) {
+			q.Items[i], q.Items[j] = q.Items[j], q.Items[i]
+		}
+		if rng != nil {
+			rng.Shuffle(len(q.Items), swap)
+		} else {
+			rand.Shuffle(len(q.Items), swap)
+		}
+		t := true
+		q.Shuffle = &t
+	}
+	return nil
+}
+
+func isValidItemID(id string) bool {
+	if len(id) == 0 || len(id) > 16 {
+		return false
+	}
+	for _, r := range id {
+		if !unicode.IsPrint(r) || unicode.IsSpace(r) {
+			return false
+		}
+	}
+	return true
 }
 
 func shuffleOptionsAndRemap(q *QuestionPayload, rng *rand.Rand) {
@@ -675,6 +945,15 @@ func stripWhitespaceAndControl(s string) string {
 // fresh-number numeric drills on the same formula are not falsely rejected.
 func ComputeDedupSignature(q *QuestionPayload) string {
 	combined := q.Title + " " + q.Prompt
+	if q.Type == "ordering" && len(q.Items) > 0 {
+		var b strings.Builder
+		b.WriteString(combined)
+		for _, item := range q.Items {
+			b.WriteByte(' ')
+			b.WriteString(item.Text)
+		}
+		combined = b.String()
+	}
 	if q.Type == "numeric" {
 		vals := make([]string, 0)
 		skelText := replaceNumericLiterals(combined, func(num float64) {

@@ -5,17 +5,22 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"crypto/subtle"
+	"database/sql"
 	"encoding/base64"
 	"encoding/hex"
 	"errors"
 	"fmt"
 	"math/big"
 	"net/http"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/amuhak/grind/internal/db"
+	"golang.org/x/crypto/argon2"
 )
 
 const (
@@ -26,6 +31,12 @@ const (
 	PairCodeTTL = 5 * time.Minute
 
 	roomTokenPrefix = "gr_live_"
+
+	argon2Time    uint32 = 2
+	argon2Memory  uint32 = 64 * 1024
+	argon2Threads uint8  = 2
+	argon2KeyLen  uint32 = 32
+	argon2SaltLen        = 16
 )
 
 var (
@@ -34,6 +45,18 @@ var (
 
 	// ErrInvalidPairCode indicates an unknown, wrong-room, already-used, or expired pair code.
 	ErrInvalidPairCode = errors.New("auth: invalid or expired pair code")
+
+	// ErrInvalidCredentials indicates an unknown username, missing password hash, or wrong password.
+	ErrInvalidCredentials = errors.New("auth: invalid username or password")
+
+	// ErrInvalidInviteCode indicates a missing or mismatched registration invite code.
+	ErrInvalidInviteCode = errors.New("auth: invalid invite code")
+
+	// ErrUsernameTaken indicates an attempt to register a username that already exists.
+	ErrUsernameTaken = errors.New("auth: username already exists")
+
+	// ErrWeakAuthInput indicates a username, display name, or password failed validation rules.
+	ErrWeakAuthInput = errors.New("auth: username or password validation failed")
 )
 
 type pairEntry struct {
@@ -118,6 +141,211 @@ func (m *Manager) IssueDeviceCookie(w http.ResponseWriter, r *http.Request, user
 		Secure:   isSecureRequest(r),
 	})
 	return nil
+}
+
+// ClearDeviceCookie best-effort deletes the active session from SQLite and overwrites
+// the grind_sid cookie with an immediately expired cookie.
+func (m *Manager) ClearDeviceCookie(w http.ResponseWriter, r *http.Request) {
+	if r != nil {
+		if c, err := r.Cookie(DeviceCookieName); err == nil {
+			if raw, _, ok := strings.Cut(c.Value, "."); ok && raw != "" && m != nil && m.db != nil {
+				_ = m.db.DeleteSession(HashToken(raw))
+			}
+		}
+	}
+	if w == nil {
+		return
+	}
+	http.SetCookie(w, &http.Cookie{
+		Name:     DeviceCookieName,
+		Value:    "",
+		Path:     "/",
+		Expires:  time.Unix(0, 0),
+		MaxAge:   -1,
+		HttpOnly: true,
+		SameSite: http.SameSiteLaxMode,
+		Secure:   isSecureRequest(r),
+	})
+}
+
+type argon2Params struct {
+	memory  uint32
+	time    uint32
+	threads uint8
+}
+
+// HashPassword hashes password using Argon2id (16-byte salt, t=2, m=65536 KiB, p=2, keyLen=32)
+// and formats it as `$argon2id$v=19$m=65536,t=2,p=2$<b64salt>$<b64hash>`.
+func HashPassword(password string) (string, error) {
+	salt := make([]byte, argon2SaltLen)
+	if _, err := rand.Read(salt); err != nil {
+		return "", fmt.Errorf("auth.HashPassword: rand: %w", err)
+	}
+	hash := argon2.IDKey([]byte(password), salt, argon2Time, argon2Memory, argon2Threads, argon2KeyLen)
+	b64Salt := base64.RawStdEncoding.EncodeToString(salt)
+	b64Hash := base64.RawStdEncoding.EncodeToString(hash)
+	return fmt.Sprintf("$argon2id$v=%d$m=%d,t=%d,p=%d$%s$%s",
+		argon2.Version, argon2Memory, argon2Time, argon2Threads, b64Salt, b64Hash), nil
+}
+
+// VerifyPassword verifies password against an encoded Argon2id PHC hash using constant-time comparison.
+func VerifyPassword(password, encodedHash string) (bool, error) {
+	params, salt, expectedHash, err := parseArgon2idHash(encodedHash)
+	if err != nil {
+		return false, err
+	}
+	computed := argon2.IDKey([]byte(password), salt, params.time, params.memory, params.threads, uint32(len(expectedHash)))
+	if len(computed) != len(expectedHash) {
+		return false, nil
+	}
+	return subtle.ConstantTimeCompare(computed, expectedHash) == 1, nil
+}
+
+func parseArgon2idHash(encodedHash string) (argon2Params, []byte, []byte, error) {
+	parts := strings.Split(encodedHash, "$")
+	if len(parts) != 6 || parts[0] != "" || parts[1] != "argon2id" {
+		return argon2Params{}, nil, nil, errors.New("auth.VerifyPassword: malformed argon2id hash")
+	}
+
+	verStr, ok := strings.CutPrefix(parts[2], "v=")
+	if !ok {
+		return argon2Params{}, nil, nil, errors.New("auth.VerifyPassword: missing version")
+	}
+	ver, err := strconv.Atoi(verStr)
+	if err != nil || ver != argon2.Version {
+		return argon2Params{}, nil, nil, errors.New("auth.VerifyPassword: unsupported argon2 version")
+	}
+
+	paramParts := strings.Split(parts[3], ",")
+	if len(paramParts) != 3 {
+		return argon2Params{}, nil, nil, errors.New("auth.VerifyPassword: malformed parameters")
+	}
+	memStr, okM := strings.CutPrefix(paramParts[0], "m=")
+	timeStr, okT := strings.CutPrefix(paramParts[1], "t=")
+	threadStr, okP := strings.CutPrefix(paramParts[2], "p=")
+	if !okM || !okT || !okP {
+		return argon2Params{}, nil, nil, errors.New("auth.VerifyPassword: malformed parameter keys")
+	}
+
+	mem64, errM := strconv.ParseUint(memStr, 10, 32)
+	time64, errT := strconv.ParseUint(timeStr, 10, 32)
+	thread64, errP := strconv.ParseUint(threadStr, 10, 8)
+	if errM != nil || errT != nil || errP != nil || mem64 == 0 || time64 == 0 || thread64 == 0 {
+		return argon2Params{}, nil, nil, errors.New("auth.VerifyPassword: invalid parameter values")
+	}
+	if mem64 > 1024*1024 || time64 > 64 {
+		return argon2Params{}, nil, nil, errors.New("auth.VerifyPassword: parameter out of bounds")
+	}
+
+	salt, err := base64.RawStdEncoding.Strict().DecodeString(parts[4])
+	if err != nil || len(salt) == 0 {
+		return argon2Params{}, nil, nil, errors.New("auth.VerifyPassword: invalid salt encoding")
+	}
+	hash, err := base64.RawStdEncoding.Strict().DecodeString(parts[5])
+	if err != nil || len(hash) == 0 || len(hash) > 1024 {
+		return argon2Params{}, nil, nil, errors.New("auth.VerifyPassword: invalid hash encoding")
+	}
+
+	return argon2Params{
+		memory:  uint32(mem64),
+		time:    uint32(time64),
+		threads: uint8(thread64),
+	}, salt, hash, nil
+}
+
+// ValidateCredentialsInput normalizes and validates account registration fields.
+func ValidateCredentialsInput(username, displayName, password string) (normUser, cleanDisplay string, err error) {
+	trimmedUser := strings.TrimSpace(username)
+	normUser = strings.ToLower(trimmedUser)
+	if len(normUser) < 3 || len(normUser) > 32 {
+		return "", "", fmt.Errorf("%w: username must be 3 to 32 characters", ErrWeakAuthInput)
+	}
+	for i := 0; i < len(normUser); i++ {
+		c := normUser[i]
+		isValid := (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_' || c == '.' || c == '-'
+		if !isValid {
+			return "", "", fmt.Errorf("%w: username contains invalid characters", ErrWeakAuthInput)
+		}
+	}
+
+	cleanDisplay = strings.TrimSpace(displayName)
+	if cleanDisplay == "" {
+		cleanDisplay = trimmedUser
+	}
+	if !utf8.ValidString(cleanDisplay) {
+		return "", "", fmt.Errorf("%w: display name must be valid UTF-8", ErrWeakAuthInput)
+	}
+	runeCount := utf8.RuneCountInString(cleanDisplay)
+	if runeCount < 1 || runeCount > 40 {
+		return "", "", fmt.Errorf("%w: display name must be 1 to 40 characters", ErrWeakAuthInput)
+	}
+	for _, r := range cleanDisplay {
+		if unicode.IsControl(r) || r == '<' || r == '>' {
+			return "", "", fmt.Errorf("%w: display name contains disallowed characters", ErrWeakAuthInput)
+		}
+	}
+
+	if len(password) < 8 || len(password) > 128 {
+		return "", "", fmt.Errorf("%w: password must be 8 to 128 bytes", ErrWeakAuthInput)
+	}
+
+	return normUser, cleanDisplay, nil
+}
+
+// RegisterAccount verifies an optional invite code, validates inputs, hashes the password
+// with Argon2id, and creates a durable non-guest user account.
+func (m *Manager) RegisterAccount(username, displayName, password, inviteCode, requiredInviteCode string) (*db.User, error) {
+	if requiredInviteCode != "" {
+		gotSum := sha256.Sum256([]byte(strings.TrimSpace(inviteCode)))
+		wantSum := sha256.Sum256([]byte(requiredInviteCode))
+		if subtle.ConstantTimeCompare(gotSum[:], wantSum[:]) != 1 {
+			return nil, ErrInvalidInviteCode
+		}
+	}
+
+	normUser, cleanDisplay, err := ValidateCredentialsInput(username, displayName, password)
+	if err != nil {
+		return nil, err
+	}
+
+	hash, err := HashPassword(password)
+	if err != nil {
+		return nil, err
+	}
+
+	user, err := m.db.CreateAccountUser(normUser, cleanDisplay, hash)
+	if err != nil {
+		if errors.Is(err, db.ErrConflict) {
+			return nil, ErrUsernameTaken
+		}
+		return nil, fmt.Errorf("auth.RegisterAccount: %w", err)
+	}
+	return user, nil
+}
+
+// AuthenticatePassword verifies a registered user's username and password.
+func (m *Manager) AuthenticatePassword(username, password string) (*db.User, error) {
+	normUser := strings.ToLower(strings.TrimSpace(username))
+	if normUser == "" || password == "" {
+		return nil, ErrInvalidCredentials
+	}
+
+	user, err := m.db.GetUserByUsername(normUser)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil, ErrInvalidCredentials
+		}
+		return nil, fmt.Errorf("auth.AuthenticatePassword: %w", err)
+	}
+	if user.PasswordHash == nil {
+		return nil, ErrInvalidCredentials
+	}
+
+	ok, err := VerifyPassword(password, *user.PasswordHash)
+	if err != nil || !ok {
+		return nil, ErrInvalidCredentials
+	}
+	return user, nil
 }
 
 // AuthenticateRequest validates the grind_sid cookie HMAC in constant time and resolves

@@ -2,7 +2,10 @@ package question
 
 import (
 	"encoding/json"
+	"errors"
+	"math"
 	"math/rand/v2"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -534,5 +537,323 @@ func TestGrade_SingleMultipleNumeric(t *testing.T) {
 	}
 	if s, _, err := Grade(qFrac, []byte(`{"text":"3/8"}`)); err != nil || s != 1.0 {
 		t.Fatalf("numeric fraction 3/8: got (%v, %v), want (1.0, nil)", s, err)
+	}
+}
+
+func TestShortAnswer_ValidationDTOAndGrading(t *testing.T) {
+	raw := []byte(`{
+		"title": "TCP Congestion Collapse",
+		"skill": "tcp_congestion_control",
+		"type": "short_answer",
+		"prompt": "Explain why packet loss in a congested router triggers throughput collapse without congestion control.",
+		"rubric": [
+			"  Mentions queue overflow and packet drops  ",
+			"Explains sender retransmissions amplifying offered load"
+		],
+		"sample_answer": "  When buffers overflow, packets are dropped and senders retransmit, increasing offered load while goodput drops.  ",
+		"explanation": "Retransmissions consume bottleneck bandwidth while dropping useful delivery."
+	}`)
+
+	nq, errs := ValidateAndNormalize(raw, nil, testRNG())
+	if len(errs) > 0 {
+		t.Fatalf("unexpected validation errors: %v", errs)
+	}
+	if nq.Payload.GradingMode != "ai" {
+		t.Fatalf("expected default grading_mode=ai, got %q", nq.Payload.GradingMode)
+	}
+	if !NeedsAsyncGrading(nq.Payload) {
+		t.Fatalf("expected NeedsAsyncGrading=true for ai short_answer")
+	}
+
+	pub := nq.Payload.ToPublicDTO(21, 3, false)
+	pubBytes, err := json.Marshal(pub)
+	if err != nil {
+		t.Fatalf("marshal PublicQuestionDTO: %v", err)
+	}
+	pubJSON := string(pubBytes)
+	for _, needle := range []string{`"rubric"`, `"sample_answer"`, `"correct_order"`, `"explanation"`, "When buffers overflow", "Mentions queue overflow"} {
+		if strings.Contains(pubJSON, needle) {
+			t.Fatalf("PublicQuestionDTO leaked %q: %s", needle, pubJSON)
+		}
+	}
+	if pub.GradingMode != "ai" {
+		t.Fatalf("expected PublicQuestionDTO.GradingMode=ai, got %q", pub.GradingMode)
+	}
+
+	rev := nq.Payload.ToRevealedDTO(21, 3, false)
+	if len(rev.Rubric) != 2 || rev.SampleAnswer == "" || rev.Explanation == "" {
+		t.Fatalf("expected RevealedQuestionDTO to expose rubric, sample_answer, explanation; got %+v", rev)
+	}
+
+	if _, _, err := Grade(nq.Payload, []byte(`{"text":"Buffers overflow and retransmissions waste capacity."}`)); !errors.Is(err, ErrManualGradingRequired) {
+		t.Fatalf("expected ErrManualGradingRequired, got %v", err)
+	}
+
+	// Self-grading mode
+	rawSelf := []byte(`{
+		"title": "Self Graded",
+		"type": "short_answer",
+		"prompt": "Define RTT.",
+		"grading_mode": " SELF ",
+		"rubric": ["Defines round-trip time"],
+		"sample_answer": "Time for a small packet to travel from client to server and back.",
+		"explanation": "RTT measures two-way propagation plus queueing."
+	}`)
+	nqSelf, errs := ValidateAndNormalize(rawSelf, nil, testRNG())
+	if len(errs) > 0 {
+		t.Fatalf("unexpected validation errors for self mode: %v", errs)
+	}
+	if nqSelf.Payload.GradingMode != "self" || NeedsAsyncGrading(nqSelf.Payload) {
+		t.Fatalf("expected grading_mode=self and NeedsAsyncGrading=false, got mode=%q", nqSelf.Payload.GradingMode)
+	}
+
+	// Invalid short_answer cases
+	badCases := []struct {
+		name     string
+		payload  string
+		wantCode string
+	}{
+		{
+			name:     "missing sample_answer",
+			payload:  `{"title":"T","type":"short_answer","prompt":"P","rubric":["R1"],"explanation":"E"}`,
+			wantCode: "required",
+		},
+		{
+			name:     "empty rubric",
+			payload:  `{"title":"T","type":"short_answer","prompt":"P","rubric":[],"sample_answer":"S","explanation":"E"}`,
+			wantCode: "invalid_rubric_count",
+		},
+		{
+			name:     "blank rubric item",
+			payload:  `{"title":"T","type":"short_answer","prompt":"P","rubric":["ok","   "],"sample_answer":"S","explanation":"E"}`,
+			wantCode: "required",
+		},
+		{
+			name:     "invalid grading_mode",
+			payload:  `{"title":"T","type":"short_answer","prompt":"P","rubric":["R1"],"sample_answer":"S","grading_mode":"magic","explanation":"E"}`,
+			wantCode: "invalid_grading_mode",
+		},
+		{
+			name:     "unexpected options",
+			payload:  `{"title":"T","type":"short_answer","prompt":"P","rubric":["R1"],"sample_answer":"S","options":[{"id":"A","text":"X"}],"explanation":"E"}`,
+			wantCode: "unexpected_options",
+		},
+		{
+			name:     "unexpected items",
+			payload:  `{"title":"T","type":"short_answer","prompt":"P","rubric":["R1"],"sample_answer":"S","items":[{"id":"1","text":"X"}],"explanation":"E"}`,
+			wantCode: "unexpected_items",
+		},
+	}
+	for _, tc := range badCases {
+		t.Run(tc.name, func(t *testing.T) {
+			_, errs := ValidateAndNormalize([]byte(tc.payload), nil, testRNG())
+			if len(errs) == 0 || errs[0].Code != tc.wantCode {
+				t.Fatalf("got %v, want first code %q", errs, tc.wantCode)
+			}
+		})
+	}
+}
+
+func TestOrdering_ValidationShuffleDTOAndGrading(t *testing.T) {
+	raw := []byte(`{
+		"title": "TCP 3-Way Handshake",
+		"skill": "tcp_handshake",
+		"type": "ordering",
+		"prompt": "Order the steps of a TCP connection establishment from first to last.",
+		"items": [
+			{"id": "step1", "text": "Client sends SYN"},
+			{"key": "step2", "text": "Server sends SYN-ACK"},
+			{"id": "step3", "text": "Client sends ACK"},
+			{"id": "step4", "text": "Application data flows"}
+		],
+		"correct_order": ["step1", "step2", "step3", "step4"],
+		"explanation": "SYN -> SYN-ACK -> ACK precedes data transfer."
+	}`)
+
+	nq, errs := ValidateAndNormalize(raw, nil, testRNG())
+	if len(errs) > 0 {
+		t.Fatalf("unexpected validation errors: %v", errs)
+	}
+	if nq.Payload.Scoring != "kendall" {
+		t.Fatalf("expected default scoring=kendall, got %q", nq.Payload.Scoring)
+	}
+	if nq.Payload.Shuffle == nil || !*nq.Payload.Shuffle {
+		t.Fatalf("expected shuffle=true by default")
+	}
+
+	// Verify IDs were uppercased and preserved across shuffle (CorrectOrder remains valid).
+	wantOrder := []string{"STEP1", "STEP2", "STEP3", "STEP4"}
+	if !slices.Equal(nq.Payload.CorrectOrder, wantOrder) {
+		t.Fatalf("CorrectOrder mutated unexpectedly: got %v, want %v", nq.Payload.CorrectOrder, wantOrder)
+	}
+	itemTextByID := map[string]string{}
+	for _, it := range nq.Payload.Items {
+		itemTextByID[it.ID] = it.Text
+	}
+	if itemTextByID["STEP1"] != "Client sends SYN" || itemTextByID["STEP4"] != "Application data flows" {
+		t.Fatalf("item IDs/texts mismatched after shuffle: %+v", nq.Payload.Items)
+	}
+
+	pub := nq.Payload.ToPublicDTO(33, 4, false)
+	pubBytes, err := json.Marshal(pub)
+	if err != nil {
+		t.Fatalf("marshal PublicQuestionDTO: %v", err)
+	}
+	pubJSON := string(pubBytes)
+	for _, needle := range []string{`"correct_order"`, `"explanation"`, `"rubric"`, `"sample_answer"`} {
+		if strings.Contains(pubJSON, needle) {
+			t.Fatalf("PublicQuestionDTO leaked %s: %s", needle, pubJSON)
+		}
+	}
+	if len(pub.Items) != 4 {
+		t.Fatalf("expected 4 items in PublicQuestionDTO, got %d", len(pub.Items))
+	}
+
+	rev := nq.Payload.ToRevealedDTO(33, 4, false)
+	if !slices.Equal(rev.CorrectOrder, wantOrder) || rev.Explanation == "" {
+		t.Fatalf("unexpected RevealedQuestionDTO: %+v", rev)
+	}
+
+	// Grading: kendall concordance
+	if s, _, err := Grade(nq.Payload, []byte(`{"order":["step1","step2","step3","step4"]}`)); err != nil || s != 1.0 {
+		t.Fatalf("ordering exact match: got (%v, %v), want (1.0, nil)", s, err)
+	}
+	// [STEP1, STEP2, STEP4, STEP3] -> 5/6 concordant pairs
+	if s, fb, err := Grade(nq.Payload, []byte(`{"order":["STEP1","STEP2","STEP4","STEP3"]}`)); err != nil || math.Abs(s-5.0/6.0) > 1e-9 {
+		t.Fatalf("ordering partial match: got (%v, %q, %v), want (%v, nil)", s, fb, err, 5.0/6.0)
+	}
+	// Completely reversed -> 0.0
+	if s, _, err := Grade(nq.Payload, []byte(`{"order":["STEP4","STEP3","STEP2","STEP1"]}`)); err != nil || s != 0.0 {
+		t.Fatalf("ordering reversed: got (%v, %v), want (0.0, nil)", s, err)
+	}
+	// Incomplete / duplicate / unknown -> 0.0
+	for _, badSub := range []string{
+		`{}`,
+		`{"order":["STEP1","STEP2"]}`,
+		`{"order":["STEP1","STEP1","STEP3","STEP4"]}`,
+		`{"order":["STEP1","STEP2","STEP3","UNKNOWN"]}`,
+	} {
+		if s, _, err := Grade(nq.Payload, []byte(badSub)); err != nil || s != 0.0 {
+			t.Fatalf("ordering invalid submission %s: got (%v, %v), want (0.0, nil)", badSub, s, err)
+		}
+	}
+
+	// Exact scoring mode
+	qExact := &QuestionPayload{
+		Type:         "ordering",
+		Scoring:      "exact",
+		CorrectOrder: []string{"A", "B", "C"},
+	}
+	if s, _, err := Grade(qExact, []byte(`{"order":["A","C","B"]}`)); err != nil || s != 0.0 {
+		t.Fatalf("ordering exact partial: got (%v, %v), want (0.0, nil)", s, err)
+	}
+	if s, _, err := Grade(qExact, []byte(`{"order":["A","B","C"]}`)); err != nil || s != 1.0 {
+		t.Fatalf("ordering exact match: got (%v, %v), want (1.0, nil)", s, err)
+	}
+
+	// Validation error cases for ordering
+	badOrdering := []struct {
+		name     string
+		payload  string
+		wantCode string
+	}{
+		{
+			name:     "too few items",
+			payload:  `{"title":"T","type":"ordering","prompt":"P","items":[{"id":"1","text":"One"}],"correct_order":["1"],"explanation":"E"}`,
+			wantCode: "invalid_item_count",
+		},
+		{
+			name:     "invalid item id whitespace",
+			payload:  `{"title":"T","type":"ordering","prompt":"P","items":[{"id":"A B","text":"One"},{"id":"2","text":"Two"}],"correct_order":["A B","2"],"explanation":"E"}`,
+			wantCode: "invalid_item_id",
+		},
+		{
+			name:     "non permutation correct_order",
+			payload:  `{"title":"T","type":"ordering","prompt":"P","items":[{"id":"1","text":"One"},{"id":"2","text":"Two"}],"correct_order":["1","3"],"explanation":"E"}`,
+			wantCode: "unknown_item_id",
+		},
+		{
+			name:     "invalid scoring",
+			payload:  `{"title":"T","type":"ordering","prompt":"P","scoring":"partial_half","items":[{"id":"1","text":"One"},{"id":"2","text":"Two"}],"correct_order":["1","2"],"explanation":"E"}`,
+			wantCode: "invalid_scoring",
+		},
+		{
+			name:     "unexpected rubric",
+			payload:  `{"title":"T","type":"ordering","prompt":"P","rubric":["R"],"items":[{"id":"1","text":"One"},{"id":"2","text":"Two"}],"correct_order":["1","2"],"explanation":"E"}`,
+			wantCode: "unexpected_rubric",
+		},
+	}
+	for _, tc := range badOrdering {
+		t.Run(tc.name, func(t *testing.T) {
+			_, errs := ValidateAndNormalize([]byte(tc.payload), nil, testRNG())
+			if len(errs) == 0 || errs[0].Code != tc.wantCode {
+				t.Fatalf("got %v, want first code %q", errs, tc.wantCode)
+			}
+		})
+	}
+}
+
+func TestValidateRegradePayload_PreservesIDsAndSkipsDedup(t *testing.T) {
+	// Stored MCQ with specific option order and IDs (already shuffled in DB).
+	rawMCQ := []byte(`{
+		"title": "Stored MCQ",
+		"type": "single",
+		"prompt": "Which port is HTTPS?",
+		"options": [
+			{"id": "A", "text": "80"},
+			{"id": "B", "text": "443"},
+			{"id": "C", "text": "22"},
+			{"id": "D", "text": "53"}
+		],
+		"correct": ["B"],
+		"shuffle": true,
+		"explanation": "HTTPS uses TCP port 443."
+	}`)
+
+	// ValidateAndNormalize with matching DedupRecord would reject as duplicate,
+	// whereas ValidateRegradePayload must succeed and preserve exact option order & IDs.
+	nq, errs := ValidateRegradePayload(rawMCQ)
+	if len(errs) > 0 {
+		t.Fatalf("unexpected ValidateRegradePayload errors for MCQ: %v", errs)
+	}
+	if nq.Payload.Options[0].ID != "A" || nq.Payload.Options[0].Text != "80" ||
+		nq.Payload.Options[1].ID != "B" || nq.Payload.Options[1].Text != "443" ||
+		!slices.Equal(nq.Payload.Correct, []string{"B"}) {
+		t.Fatalf("ValidateRegradePayload altered options or correct IDs: options=%+v correct=%v", nq.Payload.Options, nq.Payload.Correct)
+	}
+
+	// Stored ordering question must preserve exact item slice order and IDs.
+	rawOrder := []byte(`{
+		"title": "Stored Ordering",
+		"type": "ordering",
+		"prompt": "Order layers.",
+		"items": [
+			{"id": "L4", "text": "Transport"},
+			{"id": "L2", "text": "Link"},
+			{"id": "L3", "text": "Network"}
+		],
+		"correct_order": ["L2", "L3", "L4"],
+		"shuffle": true,
+		"explanation": "Link -> Network -> Transport."
+	}`)
+	nqOrd, errs := ValidateRegradePayload(rawOrder)
+	if len(errs) > 0 {
+		t.Fatalf("unexpected ValidateRegradePayload errors for ordering: %v", errs)
+	}
+	gotIDs := []string{nqOrd.Payload.Items[0].ID, nqOrd.Payload.Items[1].ID, nqOrd.Payload.Items[2].ID}
+	if !slices.Equal(gotIDs, []string{"L4", "L2", "L3"}) {
+		t.Fatalf("ValidateRegradePayload re-shuffled ordering items: got %v, want [L4 L2 L3]", gotIDs)
+	}
+
+	// Still enforces schema/expr/anti-leak validation.
+	badExpr := []byte(`{
+		"title": "Bad Regrade",
+		"type": "numeric",
+		"prompt": "Compute X.",
+		"answer": {"value": 100, "expr": "10 + 10", "tolerance": 0.1},
+		"explanation": "20."
+	}`)
+	if _, errs := ValidateRegradePayload(badExpr); len(errs) == 0 || errs[0].Code != "expr_mismatch" {
+		t.Fatalf("expected expr_mismatch on invalid regrade payload, got %v", errs)
 	}
 }

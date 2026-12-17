@@ -1,10 +1,22 @@
-# Grind Coding Agent Quickstart
+# Grind Contributor & Coding-Agent Guide
 
-If you are a coding agent modifying or operating inside this repository:
+If you are modifying or operating inside this repository:
 
-- Architecture, state machine, database schema, security invariants, and design language live in [DESIGN.md](./DESIGN.md).
-- Pure-Go (`CGO_ENABLED=0`) static build: `go build -trimpath -ldflags="-s -w" -o grind ./cmd/grind` (uses `modernc.org/sqlite`).
-- Frontend assets under `ui/`:
-  - Source files (`index.html`, `tokens.css`, `style.css`, `app.js`) must strictly preserve the **Braun / Dieter Rams** design language and **Forbidden List** (`DESIGN.md` §12: zero pill badges, zero nested cards, zero shadows/gradients, zero emojis, zero inline `<script>` or `on*=` attributes, SVGs only via `<img src="data:image/svg+xml;base64,...">`).
-  - Run `npm run build:ui` (or `go generate ./ui`) after editing files in `ui/` to rebuild compacted, tree-shaken assets under `ui/dist/` before committing or compiling.
-- Run the full Go test suite with `go test -v -count=1 ./...`.
+- **Architecture & Spec:** State machine, SQLite schema, API contracts, security invariants, and visual rules live in [DESIGN.md](./DESIGN.md).
+- **Package Layout:**
+  - `cmd/grind` — Single-binary CLI (`serve`, `eject-ui`, `state`, `wait`, `push`, `reply`, `grade`, `regrade`, `mcp`, `bench`, `export`, `import`, `version`) and `GRIND_*` env/flag wiring.
+  - `internal/db` — Pure-Go SQLite (`modernc.org/sqlite`, WAL + `foreign_keys = ON`), FTS5 source chunks, rooms, questions, submissions, mastery, and revisions.
+  - `internal/auth` — Scoped room bearer tokens, Argon2id user passwords, and HMAC-signed session cookies.
+  - `internal/question` — Validation, canonicalization, `answer.expr` math evaluator, option shuffling, structural dedup, grading (`single`, `multiple`, `numeric`, `short_answer`, `ordering`), and `PublicQuestionDTO` stripping.
+  - `internal/mastery` — Per-skill EMA mastery updates, SM-2-style spaced repetition, and targeting policies (`weakest_active`, `rotating_focus`, `group_average`).
+  - `internal/room` — In-memory `Hub` state machine, adaptive timers, idle/disconnect handling, vote-to-next, clarify locks, and multi-room `Manager`.
+  - `internal/llm` — Fair per-room round-robin OpenAI-compatible client, JSON/LaTeX repair, background Mastery Engine (`api`/`hybrid`), blind verifier, and `RunBench`.
+  - `internal/library` — Path-traversal-safe upload store, text/code/`docx`/`pptx` extraction with zip-bomb caps, `pdf.js` page parsing, and chunking.
+  - `internal/export` — `misses-md`, two-column `misses-tex`, and `.grind.json` replay pack serialization/parsing.
+  - `internal/agent` — `/agent.md` spec, `<untrusted_room_data>` prompt framing, and stdio JSON-RPC 2.0 MCP server (`ServeMCP`).
+  - `internal/server` — HTTP/SSE router, strict CSP/security headers, gzip/ETag static caching, and hosted/local API handlers.
+- **Pure-Go Static Build:** `CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o grind ./cmd/grind` (keep `go.mod` at `go 1.26.0`).
+- **Frontend (`ui/`):**
+  - Strictly preserve the **Braun / Dieter Rams** design language and **Forbidden List** (`DESIGN.md` §12: zero pill badges, zero nested cards, zero shadows/gradients, zero emojis, zero inline `<script>` or `on*=` attributes, SVGs only via `<img src="data:image/svg+xml;base64,...">`).
+  - After editing `ui/index.html`, `ui/tokens.css`, `ui/style.css`, or `ui/app.js`, run `npm run build:ui` before committing or compiling.
+- **Verification:** Always run `go vet ./...` and `go test -count=1 ./...` before reporting completion.

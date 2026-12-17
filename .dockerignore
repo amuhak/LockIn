@@ -1,0 +1,16 @@
+.git
+.github
+node_modules
+*.db
+*.db-wal
+*.db-shm
+*.exe
+*.test
+*.prof
+grind
+uploads
+data
+ejected-ui
+tmp-ejected
+coverage.out
+.env

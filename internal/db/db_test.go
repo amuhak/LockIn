@@ -599,3 +599,460 @@ func TestSpacedRepetitionSchedule(t *testing.T) {
 		t.Fatalf("expected review cleared after box 3, got due=%d", due)
 	}
 }
+
+func TestAccountsSessionsAndCrossRoomMastery(t *testing.T) {
+	d := openTestDB(t)
+
+	u1, err := d.CreateAccountUser("Alice", "Alice Smith", "argon2id$hash1")
+	if err != nil {
+		t.Fatalf("CreateAccountUser: %v", err)
+	}
+	if u1.IsGuest || u1.Username == nil || *u1.Username != "Alice" {
+		t.Fatalf("unexpected user: %+v", u1)
+	}
+
+	if _, err := d.CreateAccountUser("alice", "Alice Clone", "argon2id$hash2"); !errors.Is(err, ErrConflict) {
+		t.Fatalf("expected ErrConflict on case-insensitive duplicate username, got %v", err)
+	}
+
+	got, err := d.GetUserByUsername("ALICE")
+	if err != nil || got.ID != u1.ID || got.DisplayName != "Alice Smith" {
+		t.Fatalf("GetUserByUsername(ALICE) = (%+v, %v)", got, err)
+	}
+	if _, err := d.GetUserByUsername("nobody"); !errors.Is(err, sql.ErrNoRows) {
+		t.Fatalf("expected sql.ErrNoRows for unknown username, got %v", err)
+	}
+
+	now := time.Now().Unix()
+	if err := d.CreateSession("tok_hash_1", u1.ID, now+3600); err != nil {
+		t.Fatalf("CreateSession: %v", err)
+	}
+	if err := d.DeleteSession("tok_hash_1"); err != nil {
+		t.Fatalf("DeleteSession: %v", err)
+	}
+	if _, err := d.GetUserBySessionHash("tok_hash_1", now); !errors.Is(err, sql.ErrNoRows) {
+		t.Fatalf("expected sql.ErrNoRows after DeleteSession, got %v", err)
+	}
+	// Idempotent delete
+	if err := d.DeleteSession("tok_hash_1"); err != nil {
+		t.Fatalf("DeleteSession idempotent: %v", err)
+	}
+
+	if _, err := d.EnsureDefaultRoom("r1", "Room 1", "api", ""); err != nil {
+		t.Fatalf("EnsureDefaultRoom r1: %v", err)
+	}
+	if _, err := d.EnsureDefaultRoom("r2", "Room 2", "api", ""); err != nil {
+		t.Fatalf("EnsureDefaultRoom r2: %v", err)
+	}
+	if err := d.UpdateUserSkillMastery(u1.ID, "r1", "tcp", 1.0, ""); err != nil {
+		t.Fatalf("UpdateUserSkillMastery r1: %v", err)
+	}
+	if err := d.UpdateUserSkillMastery(u1.ID, "r2", "dns", 0.0, "glue record"); err != nil {
+		t.Fatalf("UpdateUserSkillMastery r2: %v", err)
+	}
+
+	cross, err := d.ListUserCrossRoomMastery(u1.ID)
+	if err != nil || len(cross) != 2 {
+		t.Fatalf("ListUserCrossRoomMastery = (%+v, %v), want 2", cross, err)
+	}
+}
+
+func TestMultiRoomCRUD(t *testing.T) {
+	d := openTestDB(t)
+
+	owner, err := d.CreateAccountUser("host1", "Host One", "pw1")
+	if err != nil {
+		t.Fatalf("CreateAccountUser owner: %v", err)
+	}
+	member, err := d.CreateAccountUser("player1", "Player One", "pw2")
+	if err != nil {
+		t.Fatalf("CreateAccountUser member: %v", err)
+	}
+
+	r1, err := d.CreateRoom(&Room{
+		ID:        "r-first",
+		OwnerID:   &owner.ID,
+		Title:     "First Room",
+		CreatedAt: 100,
+	})
+	if err != nil {
+		t.Fatalf("CreateRoom r1: %v", err)
+	}
+	if r1.TargetPolicy != "weakest_active" || r1.BrainMode != "agent" || r1.State != "WAITING_FOR_Q" {
+		t.Fatalf("unexpected CreateRoom defaults: %+v", r1)
+	}
+	if _, err := d.CreateRoom(&Room{ID: "r-first", Title: "Dup"}); !errors.Is(err, ErrConflict) {
+		t.Fatalf("expected ErrConflict on duplicate room ID, got %v", err)
+	}
+
+	r2, err := d.CreateRoom(&Room{
+		ID:        "r-second",
+		Title:     "Second Room",
+		BrainMode: "hybrid",
+		CreatedAt: 200,
+	})
+	if err != nil {
+		t.Fatalf("CreateRoom r2: %v", err)
+	}
+	r3, err := d.CreateRoom(&Room{
+		ID:        "r-third",
+		Title:     "Third Room",
+		CreatedAt: 300,
+	})
+	if err != nil {
+		t.Fatalf("CreateRoom r3: %v", err)
+	}
+
+	if err := d.UpsertRoomMember(r2.ID, member.ID, "player"); err != nil {
+		t.Fatalf("UpsertRoomMember: %v", err)
+	}
+	if err := d.UpsertRoomMember(r2.ID, owner.ID, "player"); err != nil {
+		t.Fatalf("UpsertRoomMember owner in r2: %v", err)
+	}
+
+	allRooms, err := d.ListRooms()
+	if err != nil || len(allRooms) != 3 {
+		t.Fatalf("ListRooms = (%+v, %v)", allRooms, err)
+	}
+	if allRooms[0].ID != r3.ID || allRooms[1].ID != r2.ID || allRooms[2].ID != r1.ID {
+		t.Fatalf("expected created_at DESC order, got %+v", allRooms)
+	}
+
+	ownerRooms, err := d.ListRoomsForUser(owner.ID)
+	if err != nil || len(ownerRooms) != 2 || ownerRooms[0].ID != r2.ID || ownerRooms[1].ID != r1.ID {
+		t.Fatalf("ListRoomsForUser(owner) = (%+v, %v)", ownerRooms, err)
+	}
+	memberRooms, err := d.ListRoomsForUser(member.ID)
+	if err != nil || len(memberRooms) != 1 || memberRooms[0].ID != r2.ID {
+		t.Fatalf("ListRoomsForUser(member) = (%+v, %v)", memberRooms, err)
+	}
+
+	newTitle := "Updated Title"
+	newPolicy := "rotating_focus"
+	allowGuests := false
+	allowUploads := true
+	llmCfg := `{"model":"gpt-4o-mini"}`
+	updated, err := d.UpdateRoomSettings(r1.ID, &newTitle, nil, &newPolicy, &allowGuests, &allowUploads, nil, &llmCfg)
+	if err != nil {
+		t.Fatalf("UpdateRoomSettings: %v", err)
+	}
+	if updated.Title != newTitle || updated.TargetPolicy != newPolicy || updated.BrainMode != "agent" ||
+		updated.AllowGuests || !updated.AllowGuestUploads || updated.LLMConfigJSON == nil || *updated.LLMConfigJSON != llmCfg {
+		t.Fatalf("unexpected updated room: %+v", updated)
+	}
+
+	emptyCfg := ""
+	cleared, err := d.UpdateRoomSettings(r1.ID, nil, nil, nil, nil, nil, nil, &emptyCfg)
+	if err != nil || cleared.LLMConfigJSON != nil {
+		t.Fatalf("expected cleared LLMConfigJSON, got (%+v, %v)", cleared, err)
+	}
+	if _, err := d.UpdateRoomSettings("missing-room", &newTitle, nil, nil, nil, nil, nil, nil); !errors.Is(err, sql.ErrNoRows) {
+		t.Fatalf("expected sql.ErrNoRows for missing room, got %v", err)
+	}
+
+	if err := d.DeleteRoom(r3.ID); err != nil {
+		t.Fatalf("DeleteRoom: %v", err)
+	}
+	if err := d.DeleteRoom(r3.ID); !errors.Is(err, sql.ErrNoRows) {
+		t.Fatalf("expected sql.ErrNoRows deleting missing room, got %v", err)
+	}
+}
+
+func TestSourcesFTS5AndMergeOnlySkills(t *testing.T) {
+	d := openTestDB(t)
+	if _, err := d.EnsureDefaultRoom("r1", "Room 1", "api", ""); err != nil {
+		t.Fatalf("EnsureDefaultRoom r1: %v", err)
+	}
+	if _, err := d.EnsureDefaultRoom("r2", "Room 2", "api", ""); err != nil {
+		t.Fatalf("EnsureDefaultRoom r2: %v", err)
+	}
+	uploader, err := d.CreateAccountUser("bob", "Bob Builder", "pw")
+	if err != nil {
+		t.Fatalf("CreateAccountUser: %v", err)
+	}
+
+	src1 := &SourceRow{
+		ID:          "src1",
+		RoomID:      "r1",
+		Filename:    "tcp.pdf",
+		Tag:         "notes",
+		SHA256:      "deadbeef01",
+		ByteSize:    2048,
+		StoragePath: "/data/src1.pdf",
+		Enabled:     true,
+		Approved:    true,
+		UploadedBy:  &uploader.ID,
+		CreatedAt:   100,
+	}
+	err = d.CreateSourceWithChunks(src1, []SourceChunkInput{
+		{SkillKey: "tcp", PageRef: "p.1", Heading: "TCP Reno", Content: "AIMD window scaling with fast retransmit."},
+		{SkillKey: "", PageRef: "p.2", Heading: "BBR", Content: "BBR paces packets via bottleneck bandwidth."},
+	})
+	if err != nil {
+		t.Fatalf("CreateSourceWithChunks src1: %v", err)
+	}
+
+	src2 := &SourceRow{
+		ID:          "src2",
+		RoomID:      "r1",
+		Filename:    "midterm.pdf",
+		Tag:         "practice_exam",
+		SHA256:      "deadbeef02",
+		ByteSize:    1024,
+		StoragePath: "/data/src2.pdf",
+		Enabled:     true,
+		Approved:    false, // pending host approval
+		CreatedAt:   200,
+	}
+	if err := d.CreateSourceWithChunks(src2, []SourceChunkInput{
+		{SkillKey: "tcp", PageRef: "q.1", Heading: "Exam Q1", Content: "Compute TCP Reno throughput."},
+	}); err != nil {
+		t.Fatalf("CreateSourceWithChunks src2: %v", err)
+	}
+
+	// Other room source should never leak into r1 queries.
+	srcR2 := &SourceRow{
+		ID:          "src_r2",
+		RoomID:      "r2",
+		Filename:    "other.pdf",
+		Tag:         "notes",
+		SHA256:      "deadbeef03",
+		ByteSize:    512,
+		StoragePath: "/data/src_r2.pdf",
+		Enabled:     true,
+		Approved:    true,
+		CreatedAt:   300,
+	}
+	if err := d.CreateSourceWithChunks(srcR2, []SourceChunkInput{
+		{SkillKey: "tcp", PageRef: "p.1", Heading: "Other", Content: "TCP Reno in room 2."},
+	}); err != nil {
+		t.Fatalf("CreateSourceWithChunks srcR2: %v", err)
+	}
+
+	sources, err := d.ListRoomSources("r1")
+	if err != nil || len(sources) != 2 {
+		t.Fatalf("ListRoomSources = (%+v, %v)", sources, err)
+	}
+	if sources[0].ID != "src2" || sources[1].ID != "src1" || sources[1].UploadedByName != "Bob Builder" {
+		t.Fatalf("unexpected ListRoomSources result: %+v", sources)
+	}
+
+	gotSrc, err := d.GetSource("r1", "src1")
+	if err != nil || gotSrc.UploadedByName != "Bob Builder" {
+		t.Fatalf("GetSource = (%+v, %v)", gotSrc, err)
+	}
+	bySHA, err := d.GetSourceBySHA256("r1", "deadbeef01")
+	if err != nil || bySHA.ID != "src1" {
+		t.Fatalf("GetSourceBySHA256 = (%+v, %v)", bySHA, err)
+	}
+	bytesTotal, err := d.RoomStorageBytes("r1")
+	if err != nil || bytesTotal != 3072 {
+		t.Fatalf("RoomStorageBytes = (%d, %v), want 3072", bytesTotal, err)
+	}
+
+	chunks, err := d.GetSourceChunks("src1")
+	if err != nil || len(chunks) != 2 {
+		t.Fatalf("GetSourceChunks = (%+v, %v)", chunks, err)
+	}
+
+	// Only src1 is enabled & approved right now.
+	skillChunks, err := d.ListChunksBySkill("r1", "tcp", 10)
+	if err != nil || len(skillChunks) != 1 || skillChunks[0].SourceID != "src1" {
+		t.Fatalf("ListChunksBySkill = (%+v, %v)", skillChunks, err)
+	}
+	examChunks, err := d.ListChunksByTag("r1", "practice_exam", 10)
+	if err != nil || len(examChunks) != 0 {
+		t.Fatalf("expected 0 unapproved practice_exam chunks, got (%+v, %v)", examChunks, err)
+	}
+
+	// Assign skill to second chunk in src1.
+	if err := d.AssignChunkSkill(chunks[1].ID, "tcp"); err != nil {
+		t.Fatalf("AssignChunkSkill: %v", err)
+	}
+	skillChunks, err = d.ListChunksBySkill("r1", "tcp", 10)
+	if err != nil || len(skillChunks) != 2 {
+		t.Fatalf("expected 2 tcp chunks after AssignChunkSkill, got (%+v, %v)", skillChunks, err)
+	}
+
+	// Approve src2 -> now visible in tag & FTS queries.
+	approvedTrue := true
+	if _, err := d.UpdateSourceFlags("r1", "src2", nil, &approvedTrue); err != nil {
+		t.Fatalf("UpdateSourceFlags approve: %v", err)
+	}
+	examChunks, err = d.ListChunksByTag("r1", "practice_exam", 10)
+	if err != nil || len(examChunks) != 1 || examChunks[0].SourceID != "src2" {
+		t.Fatalf("ListChunksByTag after approve = (%+v, %v)", examChunks, err)
+	}
+
+	// FTS search with adversarial punctuation and FTS5 operators must never syntax-error.
+	ftsHits, err := d.SearchChunksFTS("r1", `TCP: (Reno) * "AND" OR NOT NEAR/2 ???!!!`, 10)
+	if err != nil {
+		t.Fatalf("SearchChunksFTS adversarial query failed: %v", err)
+	}
+	if len(ftsHits) != 2 {
+		t.Fatalf("expected 2 FTS hits in r1, got %d: %+v", len(ftsHits), ftsHits)
+	}
+	for _, h := range ftsHits {
+		if h.RoomID != "r1" {
+			t.Fatalf("FTS leaked chunk from another room: %+v", h)
+		}
+	}
+
+	// Punctuation-only or empty query should safely return no hits and nil error.
+	if emptyHits, err := d.SearchChunksFTS("r1", "??? --- () \"\"", 10); err != nil || len(emptyHits) != 0 {
+		t.Fatalf("expected (nil, nil) for punctuation-only query, got (%+v, %v)", emptyHits, err)
+	}
+
+	// Disable src1 -> excluded from FTS & skill queries.
+	enabledFalse := false
+	if _, err := d.UpdateSourceFlags("r1", "src1", &enabledFalse, nil); err != nil {
+		t.Fatalf("UpdateSourceFlags disable: %v", err)
+	}
+	ftsHits, err = d.SearchChunksFTS("r1", "BBR", 10)
+	if err != nil || len(ftsHits) != 0 {
+		t.Fatalf("expected disabled src1 excluded from FTS, got (%+v, %v)", ftsHits, err)
+	}
+
+	// Merge-only room skills.
+	if err := d.UpsertRoomSkillsMergeOnly("r1", []RoomSkillRow{
+		{SkillKey: "tcp", DisplayName: "tcp"},
+		{SkillKey: "dns", DisplayName: "DNS Resolution"},
+	}); err != nil {
+		t.Fatalf("UpsertRoomSkillsMergeOnly 1: %v", err)
+	}
+	// Second merge upgrades tcp's placeholder display name, leaves dns intact when DisplayName is empty, and adds bgp.
+	if err := d.UpsertRoomSkillsMergeOnly("r1", []RoomSkillRow{
+		{SkillKey: "tcp", DisplayName: "TCP Congestion Control"},
+		{SkillKey: "dns", DisplayName: ""},
+		{SkillKey: "bgp", DisplayName: ""},
+	}); err != nil {
+		t.Fatalf("UpsertRoomSkillsMergeOnly 2: %v", err)
+	}
+	roomSkills, err := d.ListRoomSkills("r1")
+	if err != nil || len(roomSkills) != 3 {
+		t.Fatalf("ListRoomSkills = (%+v, %v)", roomSkills, err)
+	}
+	skillNames := make(map[string]string, len(roomSkills))
+	for _, s := range roomSkills {
+		skillNames[s.SkillKey] = s.DisplayName
+	}
+	if skillNames["tcp"] != "TCP Congestion Control" || skillNames["dns"] != "DNS Resolution" || skillNames["bgp"] != "bgp" {
+		t.Fatalf("unexpected merge-only skill names: %+v", skillNames)
+	}
+
+	// DeleteSource cascades chunks and FTS.
+	if err := d.DeleteSource("r1", "src2"); err != nil {
+		t.Fatalf("DeleteSource: %v", err)
+	}
+	if err := d.DeleteSource("r1", "src2"); !errors.Is(err, sql.ErrNoRows) {
+		t.Fatalf("expected sql.ErrNoRows deleting missing source, got %v", err)
+	}
+	if remChunks, err := d.GetSourceChunks("src2"); err != nil || len(remChunks) != 0 {
+		t.Fatalf("expected 0 chunks after DeleteSource, got (%+v, %v)", remChunks, err)
+	}
+}
+
+func TestRegradeRevisionsAndExport(t *testing.T) {
+	d := openTestDB(t)
+	if _, err := d.EnsureDefaultRoom("r1", "Room 1", "hybrid", ""); err != nil {
+		t.Fatalf("EnsureDefaultRoom: %v", err)
+	}
+	u1, err := d.CreateUser("Alice", false)
+	if err != nil {
+		t.Fatalf("CreateUser u1: %v", err)
+	}
+	u2, err := d.CreateUser("Bob", false)
+	if err != nil {
+		t.Fatalf("CreateUser u2: %v", err)
+	}
+
+	q1ID, err := d.InsertQuestion(&QuestionInput{
+		RoomID: "r1", SkillKey: "tcp", Difficulty: 2, QType: "numeric",
+		Title: "Old Title", PayloadJSON: `{"answer":10}`, DedupSignature: "old sig",
+	})
+	if err != nil {
+		t.Fatalf("InsertQuestion q1: %v", err)
+	}
+	q2ID, err := d.InsertQuestion(&QuestionInput{
+		RoomID: "r1", SkillKey: "dns", Difficulty: 3, QType: "single",
+		Title: "DNS Q2", PayloadJSON: `{"answer":"A"}`, DedupSignature: "dns q2",
+	})
+	if err != nil {
+		t.Fatalf("InsertQuestion q2: %v", err)
+	}
+
+	// Reveal q1 then q2 so seq_num is 1, 2.
+	if _, err := d.PopNextBufferedQuestion("r1"); err != nil {
+		t.Fatalf("PopNext q1: %v", err)
+	}
+	if err := d.MarkQuestionRevealed(q1ID); err != nil {
+		t.Fatalf("Reveal q1: %v", err)
+	}
+	if _, err := d.PopNextBufferedQuestion("r1"); err != nil {
+		t.Fatalf("PopNext q2: %v", err)
+	}
+	if err := d.MarkQuestionRevealed(q2ID); err != nil {
+		t.Fatalf("Reveal q2: %v", err)
+	}
+
+	// Submissions: Alice missed q1 (0.0) and got q2 right (1.0); Bob got q1 right (1.0) and missed q2 (0.5).
+	zero, half, one := 0.0, 0.5, 1.0
+	if err := d.UpsertSubmission(&SubmissionInput{QuestionID: q1ID, UserID: u1.ID, AnswerJSON: `{"v":9}`, IsLockedIn: true, Score: &zero}); err != nil {
+		t.Fatalf("UpsertSubmission u1 q1: %v", err)
+	}
+	if err := d.UpsertSubmission(&SubmissionInput{QuestionID: q1ID, UserID: u2.ID, AnswerJSON: `{"v":10}`, IsLockedIn: true, Score: &one}); err != nil {
+		t.Fatalf("UpsertSubmission u2 q1: %v", err)
+	}
+	if err := d.UpsertSubmission(&SubmissionInput{QuestionID: q2ID, UserID: u1.ID, AnswerJSON: `{"c":"A"}`, IsLockedIn: true, Score: &one}); err != nil {
+		t.Fatalf("UpsertSubmission u1 q2: %v", err)
+	}
+	if err := d.UpsertSubmission(&SubmissionInput{QuestionID: q2ID, UserID: u2.ID, AnswerJSON: `{"c":"B"}`, IsLockedIn: true, Score: &half}); err != nil {
+		t.Fatalf("UpsertSubmission u2 q2: %v", err)
+	}
+
+	// Audited revision on q1 + regrade Alice to 1.0.
+	rev, err := d.ApplyQuestionRevision(q1ID, `{"answer":9}`, "Fixed Title", "tcp_reno", 3, "new sig", "dispute upheld", "agent")
+	if err != nil {
+		t.Fatalf("ApplyQuestionRevision: %v", err)
+	}
+	if rev.OriginalPayloadJSON != `{"answer":10}` || rev.PatchedPayloadJSON != `{"answer":9}` || rev.ApprovedBy != "agent" {
+		t.Fatalf("unexpected revision: %+v", rev)
+	}
+	revs, err := d.ListQuestionRevisions(q1ID)
+	if err != nil || len(revs) != 1 || revs[0].ID != rev.ID {
+		t.Fatalf("ListQuestionRevisions = (%+v, %v)", revs, err)
+	}
+	q1Updated, err := d.GetQuestion(q1ID)
+	if err != nil || q1Updated.Title != "Fixed Title" || q1Updated.SkillKey != "tcp_reno" || q1Updated.Difficulty != 3 {
+		t.Fatalf("unexpected updated question: %+v", q1Updated)
+	}
+
+	if err := d.UpdateSubmissionGrade(q1ID, u1.ID, 1.0, "Regraded after key fix"); err != nil {
+		t.Fatalf("UpdateSubmissionGrade: %v", err)
+	}
+	if err := d.UpdateSubmissionGrade(q1ID, "nonexistent", 1.0, ""); !errors.Is(err, sql.ErrNoRows) {
+		t.Fatalf("expected sql.ErrNoRows on missing submission, got %v", err)
+	}
+
+	// Export all revealed ordered seq_num ASC, id ASC -> [q1, q2].
+	allExp, err := d.ListRoomQuestionsForExport("r1", false, "")
+	if err != nil || len(allExp) != 2 || allExp[0].ID != q1ID || allExp[1].ID != q2ID {
+		t.Fatalf("ListRoomQuestionsForExport(all) = (%+v, %v)", allExp, err)
+	}
+
+	// Misses for any user -> only q2 (since Alice q1 was regraded to 1.0, Bob missed q2 at 0.5).
+	anyMisses, err := d.ListRoomQuestionsForExport("r1", true, "")
+	if err != nil || len(anyMisses) != 1 || anyMisses[0].ID != q2ID {
+		t.Fatalf("ListRoomQuestionsForExport(misses, all) = (%+v, %v)", anyMisses, err)
+	}
+
+	// Misses for Alice -> 0, misses for Bob -> q2.
+	aliceMisses, err := d.ListRoomQuestionsForExport("r1", true, u1.ID)
+	if err != nil || len(aliceMisses) != 0 {
+		t.Fatalf("expected 0 misses for Alice, got (%+v, %v)", aliceMisses, err)
+	}
+	bobMisses, err := d.ListRoomQuestionsForExport("r1", true, u2.ID)
+	if err != nil || len(bobMisses) != 1 || bobMisses[0].ID != q2ID {
+		t.Fatalf("expected q2 miss for Bob, got (%+v, %v)", bobMisses, err)
+	}
+}

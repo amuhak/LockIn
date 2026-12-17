@@ -1,7 +1,8 @@
 /* ============================================================================
-   GRIND // BRAUN / DIETER RAMS — CLIENT RUNTIME
-   Strict CSP, BroadcastChannel SSE leader election, safe SVG <img> + KaTeX
-   rendering, keyboard shortcuts, and full room state synchronization.
+   GRIND // BRAUN / DIETER RAMS — CLIENT RUNTIME (v0.1 – v0.4 + HOSTED)
+   Strict CSP, BroadcastChannel SSE leader election, safe SVG/Mermaid <img> +
+   KaTeX rendering, lazy pdf.js extraction, ordering/short-answer/self-grade,
+   hosted dashboard/auth, exports/imports, and full room state synchronization.
    ============================================================================ */
 
 (function () {
@@ -15,25 +16,50 @@
   };
 
   // --------------------------------------------------------------------------
-  // Room ID & Relative API Helpers
+  // Path Prefix & Room Routing (works at /, /r/{id}, /sub/r/{id}, or ?room=...)
   // --------------------------------------------------------------------------
-  function resolveRoomId() {
+  function resolveRoute() {
+    const pathname = window.location.pathname || '/';
+    const match = pathname.match(/^(.*?)\/r\/([^/]+)\/?$/);
+    if (match && match[2]) {
+      return {
+        roomId: decodeURIComponent(match[2]),
+        rootPrefix: match[1].replace(/\/+$/, ''),
+        isRoomRoute: true
+      };
+    }
+
+    let prefix = pathname.replace(/\/+$/, '');
+    if (prefix.endsWith('/index.html')) {
+      prefix = prefix.slice(0, -'/index.html'.length);
+    }
+
     const params = new URLSearchParams(window.location.search);
     const qRoom = params.get('room');
     if (qRoom && qRoom.trim()) {
-      return qRoom.trim();
+      return {
+        roomId: qRoom.trim(),
+        rootPrefix: prefix,
+        isRoomRoute: true
+      };
     }
-    const pathMatch = window.location.pathname.match(/\/r\/([^/]+)/);
-    if (pathMatch && pathMatch[1]) {
-      return decodeURIComponent(pathMatch[1]);
-    }
-    return 'default';
+
+    return {
+      roomId: 'default',
+      rootPrefix: prefix,
+      isRoomRoute: false
+    };
   }
 
-  const ROOM_ID = resolveRoomId();
-  const API_BASE = './api/r/' + encodeURIComponent(ROOM_ID);
+  const ROUTE = resolveRoute();
+  const ROOT_PREFIX = ROUTE.rootPrefix;
+  const ROOM_ID = ROUTE.roomId;
+  const IS_ROOM_ROUTE = ROUTE.isRoomRoute;
+  const API_BASE = ROOT_PREFIX + '/api/r/' + encodeURIComponent(ROOM_ID);
+  const GLOBAL_API = ROOT_PREFIX + '/api';
+  const VENDOR_BASE = ROOT_PREFIX + '/vendor';
 
-  async function apiRequest(path, opts) {
+  async function requestJSON(base, path, opts) {
     const options = Object.assign(
       {
         credentials: 'same-origin',
@@ -45,7 +71,7 @@
       options.headers['Content-Type'] = 'application/json';
       options.body = JSON.stringify(options.body);
     }
-    const res = await fetch(API_BASE + path, options);
+    const res = await fetch(base + path, options);
     const contentType = res.headers.get('content-type') || '';
     let data = null;
     if (contentType.includes('application/json')) {
@@ -64,15 +90,27 @@
     return data;
   }
 
+  function apiRequest(path, opts) {
+    return requestJSON(API_BASE, path, opts);
+  }
+
+  function apiGlobal(path, opts) {
+    return requestJSON(GLOBAL_API, path, opts);
+  }
+
   // --------------------------------------------------------------------------
   // Application State
   // --------------------------------------------------------------------------
   const app = {
     roomId: ROOM_ID,
+    globalMeta: null,
+    authTab: 'login',
     meta: null,
     roomState: null,
     activeQuestionId: null,
     selectedKeys: [],
+    orderingIDs: [],
+    dragSourceIdx: null,
     numericDraft: '',
     shortDraft: '',
     lockedIn: false,
@@ -87,7 +125,12 @@
     blurTimerId: null,
     lastPresenceFocused: true,
     pairExpiryTimerId: null,
-    sseConnected: false
+    sseConnected: false,
+    activeVisual: null,
+    historyVisual: null,
+    mermaidSeq: 0,
+    selectedSourceFile: null,
+    sourcesData: null
   };
 
   // --------------------------------------------------------------------------
@@ -96,9 +139,12 @@
   const $ = (id) => document.getElementById(id);
 
   const dom = {
+    appGrid: $('app-grid'),
     mobRailToggle: $('mob-rail-toggle'),
     mobRailArrow: $('mob-rail-arrow'),
     mobSquadCount: $('mob-squad-count'),
+    mobDashboardBtn: $('mob-dashboard-btn'),
+    mobSourcesBtn: $('mob-sources-btn'),
     mobHistoryBtn: $('mob-history-btn'),
     mobPairBtn: $('mob-pair-btn'),
     mobAgentBtn: $('mob-agent-btn'),
@@ -108,26 +154,64 @@
     stripSession: $('strip-session'),
     stripTopic: $('strip-topic'),
     stripConstraint: $('strip-constraint'),
+    stripTimerCell: $('strip-timer-cell'),
     stripTimerLabel: $('strip-timer-label'),
     stripPausedTag: $('strip-paused-tag'),
     stripClock: $('strip-clock'),
     polarityGroup: $('polarity-group'),
 
+    btnOpenDashboard: $('btn-open-dashboard'),
+    btnOpenSources: $('btn-open-sources'),
     btnOpenPair: $('btn-open-pair'),
     btnOpenAgent: $('btn-open-agent'),
     btnOpenHistory: $('btn-open-history'),
+    stripAccountCell: $('strip-account-cell'),
+    stripUserLabel: $('strip-user-label'),
+    btnLogout: $('btn-logout'),
 
     toastBar: $('toast-bar'),
     toastMsg: $('toast-msg'),
     toastClose: $('toast-close'),
 
+    hostedView: $('hosted-view'),
+    authPanel: $('auth-panel'),
+    authTabLogin: $('auth-tab-login'),
+    authTabRegister: $('auth-tab-register'),
+    loginForm: $('login-form'),
+    loginUsername: $('login-username'),
+    loginPassword: $('login-password'),
+    registerForm: $('register-form'),
+    regUsername: $('reg-username'),
+    regPassword: $('reg-password'),
+    regDisplayName: $('reg-display-name'),
+    regInviteWrap: $('reg-invite-wrap'),
+    regInviteCode: $('reg-invite-code'),
+
+    dashboardPanel: $('dashboard-panel'),
+    dashUserBadge: $('dash-user-badge'),
+    createRoomForm: $('create-room-form'),
+    createRoomTitle: $('create-room-title'),
+    createRoomBrain: $('create-room-brain'),
+    createRoomPolicy: $('create-room-policy'),
+    createRoomAllowGuests: $('create-room-allow-guests'),
+    createRoomAllowGuestUploads: $('create-room-allow-guest-uploads'),
+    btnRefreshRooms: $('btn-refresh-rooms'),
+    roomsList: $('rooms-list'),
+    masteryRollupWrap: $('mastery-rollup-wrap'),
+    masteryRollupBody: $('mastery-rollup-body'),
+
     joinGate: $('join-gate'),
     joinRoomTitle: $('join-room-title'),
     joinRoomDesc: $('join-room-desc'),
+    joinGuestWrap: $('join-guest-wrap'),
     joinForm: $('join-form'),
     joinNameInput: $('join-name-input'),
     joinPairForm: $('join-pair-form'),
     joinPairInput: $('join-pair-input'),
+    joinHostedHint: $('join-hosted-hint'),
+    btnJoinSigninLink: $('btn-join-signin-link'),
+    joinAuthRequired: $('join-auth-required'),
+    btnGotoDashboardAuth: $('btn-goto-dashboard-auth'),
 
     waitingStage: $('waiting-stage'),
     waitingKicker: $('waiting-kicker'),
@@ -158,15 +242,24 @@
     shortInput: $('short-input'),
     shortDraftStatus: $('short-draft-status'),
 
+    orderingScope: $('ordering-scope'),
+    orderingList: $('ordering-list'),
+
+    gradingBanner: $('grading-banner'),
+
     revealPanel: $('reveal-panel'),
     revVerdict: $('rev-verdict'),
     revLed: $('rev-led'),
     revVerdictText: $('rev-verdict-text'),
     btnDisputeKey: $('btn-dispute-key'),
+    selfGradeBar: $('self-grade-bar'),
+    selfGradeGroup: $('self-grade-group'),
     revCanonical: $('rev-canonical'),
     revAnswerLine: $('rev-answer-line'),
     revConvNote: $('rev-conv-note'),
+    revRubric: $('rev-rubric'),
     revExplanation: $('rev-explanation'),
+    revFeedback: $('rev-feedback'),
     revSourceRef: $('rev-source-ref'),
 
     clarifyStreaming: $('clarify-streaming'),
@@ -194,6 +287,7 @@
     brainOfflineWarn: $('brain-offline-warn'),
     brainOfflineMsg: $('brain-offline-msg'),
     btnPlaySpacedRep: $('btn-play-spaced-rep'),
+    btnFallbackApi: $('btn-fallback-api'),
 
     squadLockedCount: $('squad-locked-count'),
     squadList: $('squad-list'),
@@ -202,6 +296,9 @@
     directiveInput: $('directive-input'),
     directivePinBtn: $('directive-pin-btn'),
     directiveList: $('directive-list'),
+
+    railSourcesCount: $('rail-sources-count'),
+    btnRailOpenSources: $('btn-rail-open-sources'),
 
     recentCount: $('recent-count'),
     recentList: $('recent-list'),
@@ -227,11 +324,33 @@
     agentPromptPreview: $('agent-prompt-preview'),
     btnCopyAgentPrompt: $('btn-copy-agent-prompt'),
 
+    panelSources: $('panel-sources'),
+    closeSourcesBtn: $('close-sources-btn'),
+    sourcesQuotaText: $('sources-quota-text'),
+    sourcesQuotaFill: $('sources-quota-fill'),
+    sourcesGuestNote: $('sources-guest-note'),
+    sourcesUploadWrap: $('sources-upload-wrap'),
+    sourcesDropzone: $('sources-dropzone'),
+    sourcesFileInput: $('sources-file-input'),
+    sourcesSelectedFile: $('sources-selected-file'),
+    btnSourcesBrowse: $('btn-sources-browse'),
+    sourcesTagSelect: $('sources-tag-select'),
+    btnSourceUpload: $('btn-source-upload'),
+    sourcesUploadStatus: $('sources-upload-status'),
+    btnRefreshSources: $('btn-refresh-sources'),
+    sourcesList: $('sources-list'),
+
     panelHistory: $('panel-history'),
     historyPanelTitle: $('history-panel-title'),
     btnHistoryBack: $('btn-history-back'),
     closeHistoryBtn: $('close-history-btn'),
     historyListView: $('history-list-view'),
+    historyItemsList: $('history-items-list'),
+    btnExportMd: $('btn-export-md'),
+    btnExportTex: $('btn-export-tex'),
+    btnExportPack: $('btn-export-pack'),
+    btnImportPack: $('btn-import-pack'),
+    importPackInput: $('import-pack-input'),
     historyDetailView: $('history-detail-view'),
     histDetailKicker: $('hist-detail-kicker'),
     histDetailScore: $('hist-detail-score'),
@@ -241,11 +360,12 @@
     histDetailAnswer: $('hist-detail-answer'),
     histDetailExplanation: $('hist-detail-explanation'),
     histDetailSource: $('hist-detail-source'),
+    histDetailRevisions: $('hist-detail-revisions'),
     histDetailClarify: $('hist-detail-clarify')
   };
 
   // --------------------------------------------------------------------------
-  // Polarity Persistence
+  // Polarity Persistence & Live Diagram Theme Sync
   // --------------------------------------------------------------------------
   function applyPolarity(pol) {
     const valid = POLARITIES.includes(pol) ? pol : 'anodized';
@@ -260,6 +380,17 @@
     });
     if (dom.mobPolBtn) {
       dom.mobPolBtn.textContent = POLARITY_LABELS[valid] || '2AM';
+    }
+    if (app.activeVisual && String(app.activeVisual.type || '').toLowerCase() === 'mermaid' && !dom.questionStage.hidden) {
+      renderVisual(dom.qVisualScope, app.activeVisual);
+    }
+    if (
+      app.historyVisual &&
+      String(app.historyVisual.type || '').toLowerCase() === 'mermaid' &&
+      !dom.panelHistory.hidden &&
+      !dom.historyDetailView.hidden
+    ) {
+      renderVisual(dom.histDetailVisual, app.historyVisual);
     }
   }
 
@@ -406,22 +537,209 @@
     return true;
   }
 
+  // --------------------------------------------------------------------------
+  // Lazy Offline Vendor Loaders (Mermaid strict + pdf.js)
+  // --------------------------------------------------------------------------
+  let mermaidLoaderPromise = null;
+  function loadMermaid() {
+    if (window.mermaid && typeof window.mermaid.render === 'function') {
+      return Promise.resolve(window.mermaid);
+    }
+    if (!mermaidLoaderPromise) {
+      mermaidLoaderPromise = new Promise((resolve, reject) => {
+        const script = document.createElement('script');
+        script.src = VENDOR_BASE + '/mermaid/mermaid.min.js';
+        script.async = true;
+        script.addEventListener('load', () => {
+          if (window.mermaid && typeof window.mermaid.render === 'function') {
+            resolve(window.mermaid);
+          } else {
+            mermaidLoaderPromise = null;
+            reject(new Error('Mermaid runtime unavailable'));
+          }
+        });
+        script.addEventListener('error', () => {
+          mermaidLoaderPromise = null;
+          reject(new Error('Failed to load mermaid.min.js'));
+        });
+        document.head.appendChild(script);
+      });
+    }
+    return mermaidLoaderPromise;
+  }
+
+  function getMermaidThemeConfig() {
+    const cs = getComputedStyle(document.documentElement);
+    const tok = (name, fb) => (cs.getPropertyValue(name) || '').trim() || fb;
+    const bg = tok('--bg', '#141413');
+    const bgRecess = tok('--bg-recess', '#10100f');
+    const fg = tok('--fg', '#d4d2c8');
+    const fgDim = tok('--fg-dim', '#8c8a80');
+    const ruleHeavy = tok('--rule-heavy', '#3c3b36');
+    const accent = tok('--accent', '#d4602c');
+    const pol = document.documentElement.getAttribute('data-polarity') || 'anodized';
+
+    return {
+      startOnLoad: false,
+      securityLevel: 'strict',
+      theme: 'base',
+      htmlLabels: false,
+      flowchart: { htmlLabels: false },
+      themeVariables: {
+        darkMode: pol !== 'light',
+        background: 'transparent',
+        primaryColor: bgRecess,
+        primaryTextColor: fg,
+        primaryBorderColor: ruleHeavy,
+        lineColor: fgDim,
+        secondaryColor: bg,
+        tertiaryColor: bgRecess,
+        textColor: fg,
+        mainBkg: bgRecess,
+        nodeBorder: ruleHeavy,
+        clusterBkg: bg,
+        clusterBorder: ruleHeavy,
+        edgeLabelBackground: bg,
+        accentColor: accent,
+        fontFamily: '"IBM Plex Mono", ui-monospace, monospace'
+      }
+    };
+  }
+
+  function createPreScope(labelText, codeText) {
+    const wrap = document.createElement('div');
+    wrap.className = 'rams-mermaid-scope';
+    const lbl = document.createElement('div');
+    lbl.className = 'micro rams-mermaid-label';
+    lbl.textContent = labelText;
+    const pre = document.createElement('pre');
+    pre.className = 'rams-mermaid-pre';
+    pre.textContent = codeText;
+    wrap.appendChild(lbl);
+    wrap.appendChild(pre);
+    return wrap;
+  }
+
+  async function renderMermaidAsync(container, content, altText, renderKey) {
+    try {
+      const mmd = await loadMermaid();
+      if (container.dataset.visualKey !== renderKey) return;
+
+      mmd.initialize(getMermaidThemeConfig());
+      const uid = 'grind-mmd-' + (++app.mermaidSeq);
+      const result = await mmd.render(uid, content);
+      if (container.dataset.visualKey !== renderKey) return;
+
+      let svgStr = String((result && result.svg) || '').trim();
+      if (!svgStr || /<script[\s>]/i.test(svgStr) || /\son[a-z]+\s*=/i.test(svgStr)) {
+        throw new Error('Unsafe Mermaid SVG output');
+      }
+      if (!/\sxmlns=/.test(svgStr)) {
+        svgStr = svgStr.replace(/^<svg\b/i, '<svg xmlns="http://www.w3.org/2000/svg"');
+      }
+
+      const img = document.createElement('img');
+      img.className = 'rams-svg-img';
+      img.alt = altText ? String(altText) : 'Mermaid diagram';
+      img.src = 'data:image/svg+xml;base64,' + utf8ToBase64(svgStr);
+      img.addEventListener('error', () => {
+        if (container.dataset.visualKey === renderKey) {
+          const fallback = createPreScope('MERMAID DIAGRAM SOURCE', content);
+          img.replaceWith(fallback);
+        }
+      });
+
+      const slot = container.querySelector('.rams-mermaid-slot');
+      if (slot) {
+        slot.textContent = '';
+        slot.appendChild(img);
+      }
+    } catch (_) {
+      if (container.dataset.visualKey === renderKey) {
+        const slot = container.querySelector('.rams-mermaid-slot');
+        if (slot) {
+          slot.textContent = '';
+          slot.appendChild(createPreScope('MERMAID DIAGRAM SOURCE', content));
+        }
+      }
+    }
+  }
+
+  let pdfjsLoaderPromise = null;
+  function loadPdfJs() {
+    if (!pdfjsLoaderPromise) {
+      const url = VENDOR_BASE + '/pdfjs/pdf.min.mjs';
+      pdfjsLoaderPromise = import(url).then((mod) => {
+        const pdfjs = mod && mod.GlobalWorkerOptions ? mod : (mod && mod.default ? mod.default : mod);
+        if (!pdfjs || typeof pdfjs.getDocument !== 'function') {
+          throw new Error('pdf.js module failed to initialize');
+        }
+        pdfjs.GlobalWorkerOptions.workerSrc = VENDOR_BASE + '/pdfjs/pdf.worker.min.mjs';
+        return pdfjs;
+      }).catch((err) => {
+        pdfjsLoaderPromise = null;
+        throw err;
+      });
+    }
+    return pdfjsLoaderPromise;
+  }
+
+  async function extractPdfPages(file, onProgress) {
+    const pdfjs = await loadPdfJs();
+    const buf = await file.arrayBuffer();
+    const loadingTask = pdfjs.getDocument({ data: buf, isEvalSupported: false });
+    const doc = await loadingTask.promise;
+    const pages = [];
+    for (let p = 1; p <= doc.numPages; p++) {
+      if (onProgress) onProgress(p, doc.numPages);
+      const page = await doc.getPage(p);
+      const tc = await page.getTextContent();
+      let text = '';
+      for (let i = 0; i < tc.items.length; i++) {
+        const item = tc.items[i];
+        const str = item && typeof item.str === 'string' ? item.str : '';
+        if (str) {
+          if (text && !text.endsWith('\n') && !text.endsWith(' ')) {
+            text += ' ';
+          }
+          text += str;
+        }
+        if (item && item.hasEOL) {
+          text += '\n';
+        }
+      }
+      const cleanText = text.replace(/\n{3,}/g, '\n\n').trim();
+      const firstLine = (cleanText.split('\n')[0] || '').trim();
+      const heading = firstLine && firstLine.length <= 90 ? firstLine : ('Page ' + p);
+      pages.push({
+        page_ref: 'p.' + p,
+        heading: heading,
+        text: cleanText
+      });
+    }
+    return pages;
+  }
+
   /**
    * Renders question visuals cleanly inside a recessed scope:
    * - svg: validated and encoded to <img src="data:image/svg+xml;base64,...">
    * - latex: KaTeX displayMode with trust: false
-   * - mermaid: clean framed <pre> source block with alt caption
+   * - mermaid: lazy-loaded strict Mermaid rendered to safe <img> with <pre> fallback
    */
   function renderVisual(container, visual) {
     if (!container) return;
     container.textContent = '';
     if (!visual || !visual.content) {
       container.hidden = true;
+      container.dataset.visualKey = '';
       return;
     }
     container.hidden = false;
     const vType = String(visual.type || '').toLowerCase();
     const content = String(visual.content);
+    const pol = document.documentElement.getAttribute('data-polarity') || 'anodized';
+    const renderKey = vType + ':' + pol + ':' + content.length + ':' + content.slice(0, 64);
+    container.dataset.visualKey = renderKey;
 
     if (vType === 'svg') {
       if (isSafeSvgString(content)) {
@@ -456,18 +774,14 @@
         div.appendChild(pre);
       }
       container.appendChild(div);
+    } else if (vType === 'mermaid') {
+      const slot = document.createElement('div');
+      slot.className = 'rams-mermaid-slot';
+      slot.appendChild(createPreScope('MERMAID DIAGRAM (RENDERING...)', content));
+      container.appendChild(slot);
+      renderMermaidAsync(container, content, visual.alt, renderKey);
     } else {
-      const wrap = document.createElement('div');
-      wrap.className = 'rams-mermaid-scope';
-      const lbl = document.createElement('div');
-      lbl.className = 'micro rams-mermaid-label';
-      lbl.textContent = vType === 'mermaid' ? 'MERMAID DIAGRAM SOURCE' : 'DIAGRAM SOURCE';
-      const pre = document.createElement('pre');
-      pre.className = 'rams-mermaid-pre';
-      pre.textContent = content;
-      wrap.appendChild(lbl);
-      wrap.appendChild(pre);
-      container.appendChild(wrap);
+      container.appendChild(createPreScope('DIAGRAM SOURCE', content));
     }
 
     if (visual.alt) {
@@ -499,6 +813,13 @@
     return Number.isInteger(num) ? String(num) + '.0' : num.toFixed(1);
   }
 
+  function formatBytes(bytes) {
+    const b = Number(bytes || 0);
+    if (b >= 1024 * 1024) return (b / (1024 * 1024)).toFixed(1) + ' MB';
+    if (b >= 1024) return (b / 1024).toFixed(1) + ' KB';
+    return b + ' B';
+  }
+
   function getMe() {
     if (app.roomState && app.roomState.me && app.roomState.me.id) {
       return app.roomState.me;
@@ -507,6 +828,13 @@
       return app.meta.me;
     }
     return null;
+  }
+
+  function isRoomHost() {
+    const me = getMe();
+    if (me && String(me.role || '').toLowerCase() === 'host') return true;
+    if (app.meta && app.meta.is_host) return true;
+    return false;
   }
 
   function getQuestion(state) {
@@ -518,6 +846,13 @@
     if (Array.isArray(sub.selected)) return sub.selected.map(String);
     if (sub.answer && Array.isArray(sub.answer.selected)) return sub.answer.selected.map(String);
     if (Array.isArray(sub.answer)) return sub.answer.map(String);
+    return [];
+  }
+
+  function getSubmissionOrder(sub) {
+    if (!sub) return [];
+    if (Array.isArray(sub.order)) return sub.order.map(String);
+    if (sub.answer && Array.isArray(sub.answer.order)) return sub.answer.order.map(String);
     return [];
   }
 
@@ -546,6 +881,22 @@
     return null;
   }
 
+  function initOrderingIDs(q, mySub) {
+    const items = Array.isArray(q && q.items) ? q.items : [];
+    const validIDs = items.map((it) => String(it.id));
+    const validSet = new Set(validIDs);
+    const saved = getSubmissionOrder(mySub).filter((id) => validSet.has(id));
+    const seen = new Set(saved);
+    const merged = saved.slice();
+    validIDs.forEach((id) => {
+      if (!seen.has(id)) {
+        seen.add(id);
+        merged.push(id);
+      }
+    });
+    return merged;
+  }
+
   function getConstraintLabel(q, roomPhase) {
     if (!q) return roomPhase || 'STANDBY';
     const qType = String(q.type || q.q_type || 'single').toLowerCase();
@@ -572,6 +923,9 @@
     if (qType === 'short_answer') {
       return { question_id: q.id, text: dom.shortInput.value };
     }
+    if (qType === 'ordering') {
+      return { question_id: q.id, order: app.orderingIDs.slice() };
+    }
     return { question_id: q.id, selected: app.selectedKeys.slice() };
   }
 
@@ -590,6 +944,9 @@
       const len = dom.shortInput.value.trim().length;
       dom.shortDraftStatus.textContent = (len ? 'DRAFT: ' + len + ' CHARS' : 'DRAFT: EMPTY') + lockTag;
       dom.actDraftMeta.textContent = (len ? 'DRAFT: ' + len + ' CHARS' : 'DRAFT: EMPTY') + lockTag;
+    } else if (qType === 'ordering') {
+      const joined = app.orderingIDs.length ? app.orderingIDs.join(' -> ') : '--';
+      dom.actDraftMeta.textContent = 'ORDER: ' + joined + lockTag;
     } else {
       const joined = app.selectedKeys.length ? app.selectedKeys.join(', ') : 'NONE';
       dom.actDraftMeta.textContent = 'DRAFT: ' + joined + lockTag + ' // KEYS 1-5';
@@ -621,9 +978,273 @@
   }
 
   // --------------------------------------------------------------------------
+  // Hosted Chrome, Dashboard & Auth
+  // --------------------------------------------------------------------------
+  function isHostedMode() {
+    return Boolean(app.globalMeta && app.globalMeta.hosted === true);
+  }
+
+  function renderHostedChrome() {
+    const hosted = isHostedMode();
+    const user = hosted && app.globalMeta.user ? app.globalMeta.user : null;
+
+    dom.btnOpenDashboard.hidden = !hosted;
+    dom.mobDashboardBtn.hidden = !hosted;
+
+    if (hosted && user) {
+      dom.stripAccountCell.hidden = false;
+      const uname = user.display_name || user.username || user.id || 'USER';
+      dom.stripUserLabel.textContent = 'USER: ' + String(uname).toUpperCase();
+    } else {
+      dom.stripAccountCell.hidden = true;
+    }
+
+    const onHostedHome = hosted && !IS_ROOM_ROUTE;
+    dom.appGrid.classList.toggle('is-hosted-home', onHostedHome);
+    dom.btnOpenSources.hidden = onHostedHome;
+    dom.btnOpenPair.hidden = onHostedHome;
+    dom.btnOpenAgent.hidden = onHostedHome;
+    dom.btnOpenHistory.hidden = onHostedHome;
+    dom.mobSourcesBtn.hidden = onHostedHome;
+    dom.mobHistoryBtn.hidden = onHostedHome;
+    dom.mobPairBtn.hidden = onHostedHome;
+    dom.mobAgentBtn.hidden = onHostedHome;
+    dom.mobRailToggle.hidden = onHostedHome;
+    dom.stripTimerCell.hidden = onHostedHome;
+  }
+
+  function setAuthTab(tab) {
+    app.authTab = tab === 'register' ? 'register' : 'login';
+    const isReg = app.authTab === 'register';
+    dom.authTabLogin.classList.toggle('active', !isReg);
+    dom.authTabRegister.classList.toggle('active', isReg);
+    dom.loginForm.hidden = isReg;
+    dom.registerForm.hidden = !isReg;
+  }
+
+  function renderHostedRooms(rooms) {
+    dom.roomsList.textContent = '';
+    const list = Array.isArray(rooms) ? rooms : [];
+    if (list.length === 0) {
+      const empty = document.createElement('div');
+      empty.className = 'rams-empty-note';
+      empty.textContent = 'NO ROOMS CREATED YET. USE THE FORM ABOVE TO PROVISION A STUDY ROOM.';
+      dom.roomsList.appendChild(empty);
+      return;
+    }
+
+    const myUser = app.globalMeta && app.globalMeta.user;
+    const myUID = myUser ? String(myUser.id || '') : '';
+
+    list.forEach((rm) => {
+      const row = document.createElement('div');
+      row.className = 'rams-room-row';
+
+      const info = document.createElement('div');
+      info.className = 'rams-room-info';
+
+      const title = document.createElement('div');
+      title.className = 'rams-room-title';
+      title.textContent = rm.title || rm.id;
+
+      const meta = document.createElement('div');
+      meta.className = 'rams-room-meta';
+      const parts = [
+        'ID: ' + rm.id,
+        'BRAIN: ' + String(rm.brain_mode || 'agent').toUpperCase(),
+        'POLICY: ' + String(rm.target_policy || 'weakest_active').toUpperCase(),
+        rm.allow_guests === false ? 'AUTH ONLY' : 'GUESTS OK'
+      ];
+      if (rm.state) parts.push('STATE: ' + String(rm.state).toUpperCase());
+      meta.textContent = parts.join(' // ');
+
+      info.appendChild(title);
+      info.appendChild(meta);
+
+      const actions = document.createElement('div');
+      actions.className = 'rams-room-actions';
+
+      const openBtn = document.createElement('button');
+      openBtn.type = 'button';
+      openBtn.className = 'rams-mini-btn';
+      openBtn.dataset.openRoomId = String(rm.id);
+      openBtn.textContent = 'OPEN ROOM';
+
+      const copyBtn = document.createElement('button');
+      copyBtn.type = 'button';
+      copyBtn.className = 'rams-mini-btn';
+      copyBtn.dataset.copyRoomId = String(rm.id);
+      copyBtn.textContent = 'COPY GUEST LINK';
+
+      actions.appendChild(openBtn);
+      actions.appendChild(copyBtn);
+
+      const isOwner = Boolean(rm.is_owner) || (myUID && rm.owner_id && String(rm.owner_id) === myUID);
+      if (isOwner) {
+        const delBtn = document.createElement('button');
+        delBtn.type = 'button';
+        delBtn.className = 'rams-mini-btn';
+        delBtn.dataset.deleteRoomId = String(rm.id);
+        delBtn.textContent = 'DELETE';
+        actions.appendChild(delBtn);
+      }
+
+      row.appendChild(info);
+      row.appendChild(actions);
+      dom.roomsList.appendChild(row);
+    });
+  }
+
+  function renderMasteryRollup(rows) {
+    dom.masteryRollupBody.textContent = '';
+    const rawList = Array.isArray(rows) ? rows : [];
+    if (rawList.length === 0) {
+      const tr = document.createElement('tr');
+      const td = document.createElement('td');
+      td.colSpan = 6;
+      td.className = 'rams-empty-note';
+      td.textContent = 'NO MASTERY HISTORY RECORDED YET.';
+      tr.appendChild(td);
+      dom.masteryRollupBody.appendChild(tr);
+      return;
+    }
+
+    // Group raw per-(user, room, skill) MasteryRow items into per-skill rollup rows if needed
+    const bySkill = new Map();
+    rawList.forEach((row) => {
+      const skill = String(row.skill_key || row.skill || 'general');
+      if (!bySkill.has(skill)) {
+        bySkill.set(skill, {
+          skill_key: skill,
+          masterySum: 0,
+          count: 0,
+          difficulty: 0,
+          attempts: 0,
+          rooms: new Set(),
+          roomLabel: row.rooms ? String(row.rooms) : '',
+          lastMiss: '',
+          updatedAt: 0
+        });
+      }
+      const acc = bySkill.get(skill);
+      const att = Number(row.attempts || 0);
+      const weight = att > 0 ? att : 1;
+      acc.masterySum += Number(row.mastery || 0) * weight;
+      acc.count += weight;
+      acc.difficulty = Math.max(acc.difficulty, Number(row.difficulty || 1));
+      acc.attempts += att;
+      if (row.room_id) acc.rooms.add(String(row.room_id));
+      if (Array.isArray(row.room_ids)) {
+        row.room_ids.forEach((id) => acc.rooms.add(String(id)));
+      }
+      const upd = Number(row.updated_at || 0);
+      if (row.last_miss_note && upd >= acc.updatedAt) {
+        acc.lastMiss = String(row.last_miss_note);
+        acc.updatedAt = upd;
+      }
+    });
+
+    const summary = Array.from(bySkill.values()).sort((a, b) => {
+      const ma = a.count ? a.masterySum / a.count : 0;
+      const mb = b.count ? b.masterySum / b.count : 0;
+      return ma - mb;
+    });
+
+    summary.forEach((item) => {
+      const tr = document.createElement('tr');
+      const m = item.count ? (item.masterySum / item.count) : 0;
+      const roomsStr = item.roomLabel || (item.rooms.size ? Array.from(item.rooms).join(', ') : '--');
+      const cells = [
+        item.skill_key.toUpperCase(),
+        Math.round(m * 100) + '%',
+        'L' + item.difficulty,
+        String(item.attempts),
+        roomsStr,
+        item.lastMiss || '--'
+      ];
+      cells.forEach((val, idx) => {
+        const td = document.createElement('td');
+        if (idx >= 1 && idx <= 3) td.className = 'tabnum';
+        td.textContent = val;
+        tr.appendChild(td);
+      });
+      dom.masteryRollupBody.appendChild(tr);
+    });
+  }
+
+  async function loadHostedDashboard() {
+    if (!app.globalMeta || !app.globalMeta.user) return;
+    try {
+      const res = await apiGlobal('/rooms');
+      const rooms = Array.isArray(res) ? res : ((res && (res.rooms || res.items)) || []);
+      renderHostedRooms(rooms);
+    } catch (err) {
+      showToast('ROOMS LOAD ERROR: ' + err.message, 'err');
+    }
+
+    let masteryRows = app.globalMeta.mastery || null;
+    if (!masteryRows) {
+      try {
+        const mRes = await apiGlobal('/me/mastery');
+        masteryRows = Array.isArray(mRes) ? mRes : ((mRes && (mRes.mastery || mRes.items)) || []);
+      } catch (_) {
+        masteryRows = [];
+      }
+    }
+    renderMasteryRollup(masteryRows);
+  }
+
+  function renderHostedView() {
+    renderHostedChrome();
+    dom.hostedView.hidden = false;
+    dom.joinGate.hidden = true;
+    dom.waitingStage.hidden = true;
+    dom.questionStage.hidden = true;
+    dom.optionsList.hidden = true;
+    dom.numericScope.hidden = true;
+    dom.shortScope.hidden = true;
+    dom.orderingScope.hidden = true;
+    dom.gradingBanner.hidden = true;
+    dom.revealPanel.hidden = true;
+    dom.actionsActive.hidden = true;
+    dom.actionsRevealed.hidden = true;
+
+    const user = app.globalMeta && app.globalMeta.user;
+    dom.stripSession.textContent = 'GRIND HOSTED // CONTROL SURFACE';
+    dom.stripConstraint.textContent = 'HOSTED MODE';
+
+    if (!user) {
+      dom.stripTopic.textContent = 'ACCOUNT AUTHENTICATION';
+      dom.authPanel.hidden = false;
+      dom.dashboardPanel.hidden = true;
+      dom.regInviteWrap.hidden = !Boolean(app.globalMeta && app.globalMeta.invite_required);
+      setAuthTab(app.authTab);
+    } else {
+      dom.stripTopic.textContent = 'ROOMS & MASTERY DASHBOARD';
+      dom.authPanel.hidden = true;
+      dom.dashboardPanel.hidden = false;
+      dom.dashUserBadge.textContent = 'SIGNED IN AS ' + String(user.display_name || user.username || user.id).toUpperCase();
+      loadHostedDashboard();
+    }
+  }
+
+  function maybeRedirectNextAfterAuth() {
+    const params = new URLSearchParams(window.location.search);
+    const nextUrl = params.get('next');
+    if (nextUrl && nextUrl.startsWith('/') && !nextUrl.startsWith('//')) {
+      window.location.href = nextUrl;
+      return true;
+    }
+    return false;
+  }
+
+  // --------------------------------------------------------------------------
   // UI Rendering
   // --------------------------------------------------------------------------
   function renderTopStrip(state, q) {
+    renderHostedChrome();
+    if (isHostedMode() && !IS_ROOM_ROUTE) return;
+
     const meta = app.meta || {};
     const title = (state && state.title) || meta.title || ('ROOM ' + ROOM_ID.toUpperCase());
     const phase = (state && state.state) ? String(state.state).toUpperCase() : 'CONNECTING';
@@ -665,7 +1286,6 @@
     const correctSet = new Set(Array.isArray(q.correct) ? q.correct.map(String) : []);
     const selectedSet = new Set(app.selectedKeys.map(String));
 
-    // Map option id -> list of player names + correctness when revealed
     const picksByOpt = new Map();
     const subs = (q && q.submissions) || (state && state.submissions) || [];
     if (isRevealed && Array.isArray(subs)) {
@@ -737,6 +1357,96 @@
     });
   }
 
+  function renderOrdering(q, phase) {
+    const items = Array.isArray(q.items) ? q.items : [];
+    const byId = new Map();
+    items.forEach((it) => byId.set(String(it.id), it));
+
+    const isRevealed = phase === 'REVEALED';
+    const isLockedPhase = isRevealed || phase === 'GRADING';
+    const correctOrder = Array.isArray(q.correct_order) ? q.correct_order.map(String) : [];
+
+    dom.orderingList.textContent = '';
+    app.orderingIDs.forEach((id, idx) => {
+      const item = byId.get(String(id)) || { id: id, text: '' };
+      const row = document.createElement('div');
+      row.className = 'rams-order-row';
+      row.dataset.orderIdx = String(idx);
+      row.dataset.itemId = String(id);
+      if (!isLockedPhase) {
+        row.setAttribute('draggable', 'true');
+      }
+
+      if (isRevealed && correctOrder.length > idx) {
+        if (String(id) === correctOrder[idx]) {
+          row.classList.add('rev-ok');
+        } else {
+          row.classList.add('rev-err');
+        }
+      }
+
+      const rankCol = document.createElement('span');
+      rankCol.className = 'rams-opt-key tabnum';
+      rankCol.textContent = pad2(idx + 1);
+
+      const textCol = document.createElement('span');
+      textCol.className = 'rams-opt-text';
+
+      const idPrefix = document.createElement('span');
+      idPrefix.className = 'micro';
+      idPrefix.textContent = '[' + String(item.id) + '] ';
+      textCol.appendChild(idPrefix);
+
+      const bodySpan = document.createElement('span');
+      renderMathAndText(bodySpan, item.text || '');
+      textCol.appendChild(bodySpan);
+
+      const controls = document.createElement('span');
+      controls.className = 'rams-order-controls';
+
+      const upBtn = document.createElement('button');
+      upBtn.type = 'button';
+      upBtn.className = 'rams-order-btn';
+      upBtn.dataset.orderMove = '-1';
+      upBtn.dataset.orderIdx = String(idx);
+      upBtn.disabled = isLockedPhase || idx === 0;
+      upBtn.setAttribute('aria-label', 'Move item up');
+      upBtn.textContent = '\u2191';
+
+      const downBtn = document.createElement('button');
+      downBtn.type = 'button';
+      downBtn.className = 'rams-order-btn';
+      downBtn.dataset.orderMove = '1';
+      downBtn.dataset.orderIdx = String(idx);
+      downBtn.disabled = isLockedPhase || idx === app.orderingIDs.length - 1;
+      downBtn.setAttribute('aria-label', 'Move item down');
+      downBtn.textContent = '\u2193';
+
+      controls.appendChild(upBtn);
+      controls.appendChild(downBtn);
+
+      row.appendChild(rankCol);
+      row.appendChild(textCol);
+      row.appendChild(controls);
+      dom.orderingList.appendChild(row);
+    });
+  }
+
+  function moveOrderingItem(fromIdx, toIdx) {
+    const q = getQuestion(app.roomState);
+    if (!q) return;
+    if (fromIdx < 0 || toIdx < 0 || fromIdx >= app.orderingIDs.length || toIdx >= app.orderingIDs.length) return;
+    if (fromIdx === toIdx) return;
+
+    const [moved] = app.orderingIDs.splice(fromIdx, 1);
+    app.orderingIDs.splice(toIdx, 0, moved);
+
+    const phase = app.roomState && app.roomState.state ? String(app.roomState.state).toUpperCase() : 'ACTIVE';
+    renderOrdering(q, phase);
+    updateDraftStatusUI(q);
+    saveDraft(q);
+  }
+
   function renderClarifyList(container, messages) {
     container.textContent = '';
     const list = Array.isArray(messages) ? messages : [];
@@ -793,7 +1503,6 @@
       }
     }
 
-    // Append squad summary scores if available
     const subs = (q && q.submissions) || (state && state.submissions) || [];
     if (Array.isArray(subs) && subs.length > 0) {
       const summary = subs
@@ -809,11 +1518,22 @@
     dom.revLed.className = ledClass;
     dom.revVerdictText.textContent = verdictText;
 
-    // Canonical answer & convention note
     const qType = String(q.type || q.q_type || 'single').toLowerCase();
+
+    // Self-grade bar for ungraded short_answer or when backend signals self_grade_required
+    const needsSelfGrade = Boolean(
+      (state && state.self_grade_required) ||
+      (qType === 'short_answer' && mySub && (mySub.score === null || mySub.score === undefined))
+    );
+    dom.selfGradeBar.hidden = !needsSelfGrade;
+    dom.selfGradeGroup.querySelectorAll('button').forEach((b) => { b.disabled = false; });
+
+    // Canonical answer, convention note & rubric
     let answerLine = '';
     if (Array.isArray(q.correct) && q.correct.length) {
       answerLine = 'CANONICAL KEY: ' + q.correct.join(' & ');
+    } else if (Array.isArray(q.correct_order) && q.correct_order.length) {
+      answerLine = 'CANONICAL ORDER: ' + q.correct_order.join(' -> ');
     } else if (q.answer && q.answer.value !== undefined && q.answer.value !== null) {
       const unit = q.answer.unit ? (' ' + q.answer.unit) : '';
       answerLine = 'CANONICAL ANSWER: ' + q.answer.value + unit;
@@ -825,7 +1545,21 @@
     }
 
     const convNote = q.answer && q.answer.convention_note ? String(q.answer.convention_note) : '';
-    if (answerLine || convNote) {
+    const rubric = Array.isArray(q.rubric) ? q.rubric : [];
+
+    dom.revRubric.textContent = '';
+    if (rubric.length > 0) {
+      dom.revRubric.hidden = false;
+      rubric.forEach((item) => {
+        const li = document.createElement('li');
+        renderMathAndText(li, item);
+        dom.revRubric.appendChild(li);
+      });
+    } else {
+      dom.revRubric.hidden = true;
+    }
+
+    if (answerLine || convNote || rubric.length > 0) {
       dom.revCanonical.hidden = false;
       dom.revAnswerLine.textContent = answerLine;
       if (convNote) {
@@ -844,6 +1578,13 @@
       renderMathAndText(dom.revExplanation, mySub.feedback);
     } else {
       dom.revExplanation.textContent = 'No explanation provided.';
+    }
+
+    if (mySub && mySub.feedback && q.explanation) {
+      dom.revFeedback.hidden = false;
+      renderMathAndText(dom.revFeedback, '**Grader Feedback:** ' + mySub.feedback);
+    } else {
+      dom.revFeedback.hidden = true;
     }
 
     if (q.source_ref) {
@@ -881,14 +1622,24 @@
     dom.brainStatusText.textContent = (brainOnline ? 'ONLINE' : 'OFFLINE') + ' // BUF ' + pad2(bufCount);
     dom.brainMetaLine.textContent = 'MODE: ' + brainMode.toUpperCase() + ' · /r/' + ROOM_ID;
 
+    const hasFallback = Boolean((meta && meta.has_fallback_llm) || (state && state.has_fallback_llm));
     if (!brainOnline) {
       dom.brainOfflineWarn.hidden = false;
       dom.brainOfflineMsg.textContent = spacedDue > 0
         ? ('BRAIN OFFLINE — ' + spacedDue + ' SPACED-REP ITEM(S) DUE FOR ZERO-COST REPLAY.')
         : 'BRAIN OFFLINE — NO RECENT HEARTBEAT. SPACED-REP REPLAY AVAILABLE WHEN ITEMS ARE DUE.';
       dom.btnPlaySpacedRep.hidden = false;
+      dom.btnFallbackApi.hidden = !hasFallback;
     } else {
       dom.brainOfflineWarn.hidden = true;
+      dom.btnFallbackApi.hidden = true;
+    }
+
+    // Room Library count in Rail
+    if (state && state.source_count !== undefined) {
+      dom.railSourcesCount.textContent = state.source_count + ' SOURCES';
+    } else if (Array.isArray(state && state.sources)) {
+      dom.railSourcesCount.textContent = state.sources.length + ' SOURCES';
     }
 
     // Squad telemetry
@@ -1030,6 +1781,8 @@
   }
 
   function renderState(state) {
+    if (isHostedMode() && !IS_ROOM_ROUTE) return;
+
     app.roomState = state;
     if (state) {
       const tr = state.timer_remaining !== undefined ? state.timer_remaining : state.timer_remaining_sec;
@@ -1037,6 +1790,7 @@
       app.timerSyncedAt = Date.now();
     }
 
+    dom.hostedView.hidden = true;
     const me = getMe();
     const q = getQuestion(state);
     const phase = state && state.state ? String(state.state).toUpperCase() : 'WAITING_FOR_Q';
@@ -1046,13 +1800,31 @@
 
     // Show Join Gate if no identity cookie / user yet
     if (!me) {
+      app.activeVisual = null;
       dom.joinGate.hidden = false;
-      dom.joinRoomTitle.textContent = ((app.meta && app.meta.title) || ROOM_ID).toUpperCase();
+      dom.joinRoomTitle.textContent = ((state && state.title) || (app.meta && app.meta.title) || ROOM_ID).toUpperCase();
+
+      const allowGuests = (state && typeof state.allow_guests === 'boolean')
+        ? state.allow_guests
+        : ((app.meta && typeof app.meta.allow_guests === 'boolean') ? app.meta.allow_guests : true);
+
+      if (isHostedMode() && !allowGuests) {
+        dom.joinGuestWrap.hidden = true;
+        dom.joinAuthRequired.hidden = false;
+        dom.joinHostedHint.hidden = true;
+      } else {
+        dom.joinGuestWrap.hidden = false;
+        dom.joinAuthRequired.hidden = true;
+        dom.joinHostedHint.hidden = !(isHostedMode() && !(app.globalMeta && app.globalMeta.user));
+      }
+
       dom.waitingStage.hidden = true;
       dom.questionStage.hidden = true;
       dom.optionsList.hidden = true;
       dom.numericScope.hidden = true;
       dom.shortScope.hidden = true;
+      dom.orderingScope.hidden = true;
+      dom.gradingBanner.hidden = true;
       dom.revealPanel.hidden = true;
       dom.actionsActive.hidden = true;
       dom.actionsRevealed.hidden = true;
@@ -1063,13 +1835,17 @@
     // Waiting state when no active question
     if (!q || phase === 'WAITING_FOR_Q') {
       app.activeQuestionId = null;
+      app.activeVisual = null;
       app.selectedKeys = [];
+      app.orderingIDs = [];
       app.lockedIn = false;
       dom.waitingStage.hidden = false;
       dom.questionStage.hidden = true;
       dom.optionsList.hidden = true;
       dom.numericScope.hidden = true;
       dom.shortScope.hidden = true;
+      dom.orderingScope.hidden = true;
+      dom.gradingBanner.hidden = true;
       dom.revealPanel.hidden = true;
       dom.actionsActive.hidden = true;
       dom.actionsRevealed.hidden = true;
@@ -1088,6 +1864,7 @@
       app.activeQuestionId = q.id;
       app.disputePending = false;
       app.selectedKeys = getSubmissionSelected(mySub);
+      app.orderingIDs = initOrderingIDs(q, mySub);
       app.numericDraft = getSubmissionValue(mySub);
       app.shortDraft = getSubmissionValue(mySub);
       app.lockedIn = Boolean(mySub && mySub.is_locked_in);
@@ -1096,6 +1873,8 @@
       if (phase === 'REVEALED') {
         const srvSel = getSubmissionSelected(mySub);
         if (srvSel.length) app.selectedKeys = srvSel;
+        const srvOrd = getSubmissionOrder(mySub);
+        if (srvOrd.length) app.orderingIDs = initOrderingIDs(q, mySub);
       }
     }
 
@@ -1107,12 +1886,15 @@
     dom.qGradingTag.hidden = phase !== 'GRADING';
     dom.qTitle.textContent = q.title || '';
     renderMathAndText(dom.qPrompt, q.prompt || '');
+
+    app.activeVisual = q.visual || null;
     renderVisual(dom.qVisualScope, q.visual);
 
     // Answer input area by question type
     if (qType === 'numeric') {
       dom.optionsList.hidden = true;
       dom.shortScope.hidden = true;
+      dom.orderingScope.hidden = true;
       dom.numericScope.hidden = false;
 
       if (isNewQuestion) {
@@ -1137,18 +1919,30 @@
     } else if (qType === 'short_answer') {
       dom.optionsList.hidden = true;
       dom.numericScope.hidden = true;
+      dom.orderingScope.hidden = true;
       dom.shortScope.hidden = false;
       if (isNewQuestion) {
         dom.shortInput.value = app.shortDraft;
       }
       dom.shortInput.disabled = phase === 'REVEALED' || phase === 'GRADING';
+    } else if (qType === 'ordering') {
+      dom.optionsList.hidden = true;
+      dom.numericScope.hidden = true;
+      dom.shortScope.hidden = true;
+      dom.orderingScope.hidden = false;
+      if (!app.orderingIDs.length) {
+        app.orderingIDs = initOrderingIDs(q, mySub);
+      }
+      renderOrdering(q, phase);
     } else {
       dom.numericScope.hidden = true;
       dom.shortScope.hidden = true;
+      dom.orderingScope.hidden = true;
       dom.optionsList.hidden = false;
       renderOptions(state, q, phase);
     }
 
+    dom.gradingBanner.hidden = phase !== 'GRADING';
     updateDraftStatusUI(q);
 
     // Revealed vs Active bars
@@ -1177,12 +1971,13 @@
   }
 
   // --------------------------------------------------------------------------
-  // Modals / Drawers (Pair, Agent Prompt, History)
+  // Modals / Drawers (Pair, Agent Prompt, Sources, History)
   // --------------------------------------------------------------------------
   function closeAllPanels() {
     dom.panelBackdrop.hidden = true;
     dom.panelPair.hidden = true;
     dom.panelAgent.hidden = true;
+    dom.panelSources.hidden = true;
     dom.panelHistory.hidden = true;
   }
 
@@ -1195,8 +1990,8 @@
   function buildAgentPromptText() {
     const meta = app.meta || {};
     const origin = window.location.origin;
-    const agentMdUrl = meta.agent_md_url || (origin + '/agent.md');
-    const roomUrl = meta.room_url || (origin + '/api/r/' + encodeURIComponent(ROOM_ID));
+    const agentMdUrl = meta.agent_md_url || (origin + ROOT_PREFIX + '/agent.md');
+    const roomUrl = meta.room_url || (origin + API_BASE);
     const token = meta.agent_token || meta.token || '<ROOM_TOKEN>';
 
     if (meta.agent_prompt_template) {
@@ -1220,8 +2015,8 @@
   function openAgentPanel() {
     const meta = app.meta || {};
     const origin = window.location.origin;
-    const agentMdUrl = meta.agent_md_url || (origin + '/agent.md');
-    const roomUrl = meta.room_url || (origin + '/api/r/' + encodeURIComponent(ROOM_ID));
+    const agentMdUrl = meta.agent_md_url || (origin + ROOT_PREFIX + '/agent.md');
+    const roomUrl = meta.room_url || (origin + API_BASE);
     const rawToken = meta.agent_token || meta.token || '';
 
     dom.agentMdUrl.textContent = agentMdUrl;
@@ -1240,6 +2035,197 @@
     openPanel(dom.panelAgent);
   }
 
+  // --------------------------------------------------------------------------
+  // Room Library (Sources) Panel
+  // --------------------------------------------------------------------------
+  function renderSourcesList(res) {
+    const items = Array.isArray(res) ? res : ((res && (res.sources || res.items)) || []);
+    const usedBytes = (res && res.used_bytes !== undefined)
+      ? Number(res.used_bytes)
+      : items.reduce((acc, s) => acc + Number(s.byte_size || 0), 0);
+    const quotaBytes = (res && res.quota_bytes) ? Number(res.quota_bytes) : (100 * 1024 * 1024);
+
+    dom.railSourcesCount.textContent = items.length + ' SOURCES';
+    dom.sourcesQuotaText.textContent = 'USED ' + formatBytes(usedBytes) + ' / ' + formatBytes(quotaBytes);
+    const pct = Math.min(100, Math.max(0, quotaBytes > 0 ? (usedBytes / quotaBytes) * 100 : 0));
+    dom.sourcesQuotaFill.style.width = pct.toFixed(1) + '%';
+
+    const me = getMe();
+    const allowGuestUploads = app.roomState && typeof app.roomState.allow_guest_uploads === 'boolean'
+      ? app.roomState.allow_guest_uploads
+      : false;
+    const isGuestBlocked = Boolean(me && String(me.role || '').toLowerCase() === 'guest' && !allowGuestUploads);
+    dom.sourcesGuestNote.hidden = !isGuestBlocked;
+    dom.sourcesUploadWrap.hidden = isGuestBlocked;
+
+    dom.sourcesList.textContent = '';
+    if (items.length === 0) {
+      const empty = document.createElement('div');
+      empty.className = 'rams-empty-note';
+      empty.textContent = 'NO SOURCES UPLOADED TO THIS ROOM YET.';
+      dom.sourcesList.appendChild(empty);
+      return;
+    }
+
+    const host = isRoomHost();
+    items.forEach((src) => {
+      const row = document.createElement('div');
+      row.className = 'rams-source-row';
+
+      const meta = document.createElement('div');
+      meta.className = 'rams-source-meta';
+
+      const name = document.createElement('div');
+      name.className = 'rams-source-name';
+      name.textContent = src.filename || src.id;
+
+      const sub = document.createElement('div');
+      sub.className = 'rams-source-sub';
+
+      const tagSpan = document.createElement('span');
+      tagSpan.textContent = String(src.tag || 'notes').replace(/_/g, ' ').toUpperCase();
+      sub.appendChild(tagSpan);
+
+      const bySpan = document.createElement('span');
+      const uploader = src.uploaded_by_name || src.uploaded_by || 'HOST';
+      bySpan.textContent = 'UPLOADED BY ' + String(uploader).toUpperCase();
+      sub.appendChild(bySpan);
+
+      const chunkCount = src.chunk_count !== undefined ? src.chunk_count : src.chunks;
+      if (chunkCount !== undefined) {
+        const chSpan = document.createElement('span');
+        chSpan.textContent = chunkCount + ' CHUNKS';
+        sub.appendChild(chSpan);
+      }
+
+      if (src.byte_size !== undefined) {
+        const szSpan = document.createElement('span');
+        szSpan.textContent = formatBytes(src.byte_size);
+        sub.appendChild(szSpan);
+      }
+
+      const enabledTag = document.createElement('span');
+      enabledTag.className = 'rams-status-tag ' + (src.enabled === false ? 'err' : 'ok');
+      enabledTag.textContent = src.enabled === false ? 'DISABLED' : 'ENABLED';
+      sub.appendChild(enabledTag);
+
+      if (src.approved === false) {
+        const appTag = document.createElement('span');
+        appTag.className = 'rams-status-tag warn';
+        appTag.textContent = 'PENDING APPROVAL';
+        sub.appendChild(appTag);
+      }
+
+      meta.appendChild(name);
+      meta.appendChild(sub);
+
+      const actions = document.createElement('div');
+      actions.className = 'rams-source-actions';
+
+      const toggleBtn = document.createElement('button');
+      toggleBtn.type = 'button';
+      toggleBtn.className = 'rams-mini-btn';
+      toggleBtn.dataset.toggleSourceId = String(src.id);
+      toggleBtn.dataset.nextEnabled = src.enabled === false ? '1' : '0';
+      toggleBtn.textContent = src.enabled === false ? 'ENABLE' : 'DISABLE';
+      actions.appendChild(toggleBtn);
+
+      if (host && src.approved === false) {
+        const approveBtn = document.createElement('button');
+        approveBtn.type = 'button';
+        approveBtn.className = 'rams-mini-btn';
+        approveBtn.dataset.approveSourceId = String(src.id);
+        approveBtn.textContent = 'APPROVE';
+        actions.appendChild(approveBtn);
+      }
+
+      const delBtn = document.createElement('button');
+      delBtn.type = 'button';
+      delBtn.className = 'rams-mini-btn';
+      delBtn.dataset.deleteSourceId = String(src.id);
+      delBtn.textContent = 'DELETE';
+      actions.appendChild(delBtn);
+
+      row.appendChild(meta);
+      row.appendChild(actions);
+      dom.sourcesList.appendChild(row);
+    });
+  }
+
+  async function refreshSourcesList() {
+    try {
+      const res = await apiRequest('/sources');
+      app.sourcesData = res;
+      renderSourcesList(res);
+    } catch (err) {
+      dom.sourcesList.textContent = '';
+      const note = document.createElement('div');
+      note.className = 'rams-empty-note';
+      note.textContent = 'UNABLE TO LOAD SOURCES: ' + err.message;
+      dom.sourcesList.appendChild(note);
+    }
+  }
+
+  async function openSourcesPanel() {
+    openPanel(dom.panelSources);
+    await refreshSourcesList();
+  }
+
+  function setSelectedSourceFile(file) {
+    app.selectedSourceFile = file || null;
+    if (file) {
+      dom.sourcesSelectedFile.textContent = file.name + ' (' + formatBytes(file.size) + ')';
+    } else {
+      dom.sourcesSelectedFile.textContent = 'NO FILE SELECTED (.PDF, .PPTX, .DOCX, .MD, .TXT, CODE)';
+    }
+  }
+
+  async function uploadSelectedSource() {
+    const file = app.selectedSourceFile;
+    if (!file) {
+      showToast('SELECT A FILE FIRST', 'warn');
+      return;
+    }
+
+    const tag = dom.sourcesTagSelect.value || 'notes';
+    dom.btnSourceUpload.disabled = true;
+    dom.sourcesUploadStatus.hidden = false;
+
+    try {
+      const fd = new FormData();
+      fd.append('file', file);
+      fd.append('tag', tag);
+
+      if (file.name.toLowerCase().endsWith('.pdf')) {
+        dom.sourcesUploadStatus.textContent = 'LOADING PDF.JS EXTRACTOR...';
+        const pages = await extractPdfPages(file, (p, total) => {
+          dom.sourcesUploadStatus.textContent = 'EXTRACTING PDF PAGE ' + p + ' / ' + total + '...';
+        });
+        fd.append('extracted_pages', JSON.stringify(pages));
+      }
+
+      dom.sourcesUploadStatus.textContent = 'UPLOADING & INDEXING IN FTS5...';
+      await apiRequest('/sources', {
+        method: 'POST',
+        body: fd
+      });
+
+      setSelectedSourceFile(null);
+      dom.sourcesFileInput.value = '';
+      dom.sourcesUploadStatus.hidden = true;
+      showToast('SOURCE UPLOADED & INDEXED', 'ok');
+      await refreshSourcesList();
+    } catch (err) {
+      dom.sourcesUploadStatus.textContent = 'UPLOAD FAILED: ' + err.message;
+      showToast('SOURCE UPLOAD FAILED: ' + err.message, 'err');
+    } finally {
+      dom.btnSourceUpload.disabled = false;
+    }
+  }
+
+  // --------------------------------------------------------------------------
+  // History, Exports, Replay Pack Import & Revision Log
+  // --------------------------------------------------------------------------
   async function openHistoryPanel(itemId) {
     openPanel(dom.panelHistory);
     if (itemId) {
@@ -1250,11 +2236,12 @@
   }
 
   async function showHistoryList() {
+    app.historyVisual = null;
     dom.historyPanelTitle.textContent = 'SESSION HISTORY // PAST QUESTIONS';
     dom.btnHistoryBack.hidden = true;
     dom.historyDetailView.hidden = true;
     dom.historyListView.hidden = false;
-    dom.historyListView.textContent = '';
+    dom.historyItemsList.textContent = '';
 
     let items = (app.roomState && (app.roomState.history || app.roomState.recent_log)) || [];
     try {
@@ -1270,7 +2257,7 @@
       const empty = document.createElement('div');
       empty.className = 'rams-empty-note';
       empty.textContent = 'NO PAST QUESTIONS RECORDED IN THIS SESSION.';
-      dom.historyListView.appendChild(empty);
+      dom.historyItemsList.appendChild(empty);
       return;
     }
 
@@ -1290,7 +2277,40 @@
 
       btn.appendChild(left);
       btn.appendChild(right);
-      dom.historyListView.appendChild(btn);
+      dom.historyItemsList.appendChild(btn);
+    });
+  }
+
+  function renderRevisions(revisions) {
+    dom.histDetailRevisions.textContent = '';
+    const list = Array.isArray(revisions) ? revisions : [];
+    if (list.length === 0) {
+      dom.histDetailRevisions.hidden = true;
+      return;
+    }
+
+    dom.histDetailRevisions.hidden = false;
+    const head = document.createElement('div');
+    head.className = 'micro';
+    head.textContent = 'REGRADE AUDIT LOG (' + list.length + ')';
+    dom.histDetailRevisions.appendChild(head);
+
+    list.forEach((rev, idx) => {
+      const row = document.createElement('div');
+      row.className = 'rams-rev-item';
+
+      const meta = document.createElement('div');
+      const ts = rev.created_at ? new Date(Number(rev.created_at) * 1000).toLocaleString() : '';
+      meta.textContent = 'REV #' + (rev.id || (idx + 1)) +
+        ' · APPROVED BY ' + String(rev.approved_by || 'SYSTEM').toUpperCase() +
+        (ts ? (' · ' + ts) : '');
+
+      const reason = document.createElement('div');
+      reason.textContent = 'REASON: ' + (rev.reason || 'Key updated');
+
+      row.appendChild(meta);
+      row.appendChild(reason);
+      dom.histDetailRevisions.appendChild(row);
     });
   }
 
@@ -1303,11 +2323,13 @@
     dom.histDetailPrompt.textContent = '';
     dom.histDetailExplanation.textContent = '';
     dom.histDetailClarify.textContent = '';
+    dom.histDetailRevisions.hidden = true;
 
     try {
       const data = await apiRequest('/history/' + encodeURIComponent(id));
       const q = (data && data.question) || data || {};
       const clarify = (data && (data.clarify || data.clarify_messages)) || q.clarify || [];
+      const revisions = (data && data.revisions) || [];
 
       dom.histDetailKicker.textContent = (q.seq_num ? ('Q' + pad2(q.seq_num)) : ('Q#' + id)) +
         (q.skill ? (' · ' + String(q.skill).toUpperCase()) : '');
@@ -1315,14 +2337,21 @@
       dom.histDetailScore.textContent = sc !== undefined && sc !== null ? ('YOUR SCORE: ' + formatScore(sc)) : '';
       dom.histDetailTitle.textContent = q.title || 'Archived Question';
       renderMathAndText(dom.histDetailPrompt, q.prompt || '');
+
+      app.historyVisual = q.visual || null;
       renderVisual(dom.histDetailVisual, q.visual);
 
       let ansText = '';
       if (Array.isArray(q.correct) && q.correct.length) {
         ansText = 'CANONICAL KEY: ' + q.correct.join(' & ');
+      } else if (Array.isArray(q.correct_order) && q.correct_order.length) {
+        ansText = 'CANONICAL ORDER: ' + q.correct_order.join(' -> ');
       } else if (q.answer && q.answer.value !== undefined) {
         ansText = 'CANONICAL ANSWER: ' + q.answer.value + (q.answer.unit ? (' ' + q.answer.unit) : '');
+      } else if (q.sample_answer) {
+        ansText = 'SAMPLE ANSWER: ' + q.sample_answer;
       }
+
       if (ansText) {
         dom.histDetailAnswer.hidden = false;
         dom.histDetailAnswer.textContent = ansText;
@@ -1338,10 +2367,58 @@
         dom.histDetailSource.hidden = true;
       }
 
+      renderRevisions(revisions);
       renderClarifyList(dom.histDetailClarify, clarify);
     } catch (err) {
       dom.histDetailTitle.textContent = 'UNABLE TO LOAD HISTORY ITEM';
       dom.histDetailPrompt.textContent = err.message;
+    }
+  }
+
+  async function downloadExport(format, fallbackFilename) {
+    try {
+      const res = await fetch(API_BASE + '/export?format=' + encodeURIComponent(format), {
+        credentials: 'same-origin'
+      });
+      if (!res.ok) {
+        const txt = await res.text().catch(() => '');
+        throw new Error(txt || ('HTTP ' + res.status));
+      }
+      const disp = res.headers.get('content-disposition') || '';
+      const fnMatch = disp.match(/filename="?([^"]+)"?/i);
+      const filename = fnMatch && fnMatch[1] ? fnMatch[1] : fallbackFilename;
+
+      const blob = await res.blob();
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = filename;
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
+      showToast('EXPORTED ' + filename.toUpperCase(), 'ok');
+    } catch (err) {
+      showToast('EXPORT FAILED: ' + err.message, 'err');
+    }
+  }
+
+  async function handleImportPackFile(file) {
+    if (!file) return;
+    try {
+      const txt = await file.text();
+      const parsed = JSON.parse(txt);
+      await apiRequest('/import', {
+        method: 'POST',
+        body: parsed
+      });
+      showToast('REPLAY PACK IMPORTED TO ROOM BUFFER', 'ok');
+      await bootstrapRoomState();
+      await showHistoryList();
+    } catch (err) {
+      showToast('IMPORT PACK FAILED: ' + err.message, 'err');
+    } finally {
+      dom.importPackInput.value = '';
     }
   }
 
@@ -1433,6 +2510,40 @@
     }
   }
 
+  async function switchToFallbackApi() {
+    try {
+      await apiRequest('/fallback-api', {
+        method: 'POST',
+        body: {}
+      });
+      showToast('SWITCHED ROOM TO API FALLBACK', 'ok');
+      await bootstrapRoomState();
+    } catch (err) {
+      showToast('FALLBACK SWITCH FAILED: ' + err.message, 'err');
+    }
+  }
+
+  async function submitSelfGrade(scoreVal) {
+    const q = getQuestion(app.roomState);
+    if (!q) return;
+    const btns = dom.selfGradeGroup.querySelectorAll('button');
+    btns.forEach((b) => { b.disabled = true; });
+    try {
+      await apiRequest('/self-grade', {
+        method: 'POST',
+        body: {
+          question_id: q.id,
+          score: Number(scoreVal)
+        }
+      });
+      showToast('SELF-GRADE RECORDED (' + formatScore(scoreVal) + ')', 'ok');
+      await bootstrapRoomState();
+    } catch (err) {
+      btns.forEach((b) => { b.disabled = false; });
+      showToast('SELF-GRADE FAILED: ' + err.message, 'err');
+    }
+  }
+
   async function addDirective(text, remaining) {
     const clean = String(text || '').trim();
     if (!clean) return;
@@ -1497,6 +2608,8 @@
       const list = Array.isArray(payload) ? payload : (payload.directives || []);
       if (app.roomState) app.roomState.directives = list;
       renderDirectives(list);
+    } else if (eventName === 'sources') {
+      if (!dom.panelSources.hidden) refreshSourcesList();
     } else if (eventName === 'toast' && payload) {
       showToast(payload.message || payload.text || String(rawData), payload.kind || payload.level || '');
     }
@@ -1518,7 +2631,7 @@
       es.onopen = () => {
         app.sseConnected = true;
       };
-      ['state', 'clarify', 'directives', 'toast'].forEach((evName) => {
+      ['state', 'clarify', 'directives', 'sources', 'toast'].forEach((evName) => {
         es.addEventListener(evName, (ev) => {
           handleSseEvent(evName, ev.data);
           if (onEventRelay) onEventRelay(evName, ev.data);
@@ -1615,7 +2728,6 @@
         }
       } else if (data.type === 'LEADER_ACK' || data.type === 'LEADER_HEARTBEAT') {
         if (isLeader && data.tabId < tabId) {
-          // Deterministic tie-break if two tabs elected simultaneously
           stepDownLeader();
         }
         lastLeaderSeen = Date.now();
@@ -1706,12 +2818,146 @@
       dom.toastBar.hidden = true;
     });
 
+    // Dashboard & Auth navigation
+    function gotoDashboard(withReturn) {
+      const baseHome = (ROOT_PREFIX || '') + '/';
+      if (withReturn) {
+        const ret = window.location.pathname + window.location.search;
+        window.location.href = baseHome + '?next=' + encodeURIComponent(ret);
+      } else {
+        window.location.href = baseHome;
+      }
+    }
+
+    dom.btnOpenDashboard.addEventListener('click', () => gotoDashboard(false));
+    dom.mobDashboardBtn.addEventListener('click', () => gotoDashboard(false));
+    dom.btnGotoDashboardAuth.addEventListener('click', () => gotoDashboard(true));
+    dom.btnJoinSigninLink.addEventListener('click', () => gotoDashboard(true));
+
+    dom.btnLogout.addEventListener('click', async () => {
+      try {
+        await apiGlobal('/auth/logout', { method: 'POST', body: {} });
+        await fetchGlobalMeta();
+        if (isHostedMode() && !IS_ROOM_ROUTE) {
+          renderHostedView();
+        } else {
+          window.location.reload();
+        }
+      } catch (err) {
+        showToast('LOGOUT FAILED: ' + err.message, 'err');
+      }
+    });
+
+    dom.authTabLogin.addEventListener('click', () => setAuthTab('login'));
+    dom.authTabRegister.addEventListener('click', () => setAuthTab('register'));
+
+    dom.loginForm.addEventListener('submit', async (e) => {
+      e.preventDefault();
+      try {
+        await apiGlobal('/auth/login', {
+          method: 'POST',
+          body: {
+            username: dom.loginUsername.value.trim(),
+            password: dom.loginPassword.value
+          }
+        });
+        dom.loginPassword.value = '';
+        if (maybeRedirectNextAfterAuth()) return;
+        await fetchGlobalMeta();
+        renderHostedView();
+        showToast('SIGNED IN', 'ok');
+      } catch (err) {
+        showToast('LOGIN FAILED: ' + err.message, 'err');
+      }
+    });
+
+    dom.registerForm.addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const body = {
+        username: dom.regUsername.value.trim(),
+        password: dom.regPassword.value
+      };
+      const disp = dom.regDisplayName.value.trim();
+      if (disp) body.display_name = disp;
+      const inv = dom.regInviteCode.value.trim();
+      if (inv) body.invite_code = inv;
+
+      try {
+        await apiGlobal('/auth/register', {
+          method: 'POST',
+          body: body
+        });
+        dom.regPassword.value = '';
+        if (maybeRedirectNextAfterAuth()) return;
+        await fetchGlobalMeta();
+        renderHostedView();
+        showToast('ACCOUNT CREATED', 'ok');
+      } catch (err) {
+        showToast('REGISTER FAILED: ' + err.message, 'err');
+      }
+    });
+
+    dom.createRoomForm.addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const title = dom.createRoomTitle.value.trim();
+      if (!title) return;
+      try {
+        const res = await apiGlobal('/rooms', {
+          method: 'POST',
+          body: {
+            title: title,
+            brain_mode: dom.createRoomBrain.value,
+            target_policy: dom.createRoomPolicy.value,
+            allow_guests: dom.createRoomAllowGuests.checked,
+            allow_guest_uploads: dom.createRoomAllowGuestUploads.checked
+          }
+        });
+        dom.createRoomTitle.value = '';
+        showToast('ROOM CREATED: ' + ((res && (res.id || (res.room && res.room.id))) || title), 'ok');
+        await loadHostedDashboard();
+      } catch (err) {
+        showToast('CREATE ROOM FAILED: ' + err.message, 'err');
+      }
+    });
+
+    dom.btnRefreshRooms.addEventListener('click', loadHostedDashboard);
+
+    dom.roomsList.addEventListener('click', async (e) => {
+      const openBtn = e.target.closest('[data-open-room-id]');
+      if (openBtn) {
+        const rid = openBtn.dataset.openRoomId;
+        window.location.href = ROOT_PREFIX + '/r/' + encodeURIComponent(rid);
+        return;
+      }
+      const copyBtn = e.target.closest('[data-copy-room-id]');
+      if (copyBtn) {
+        const rid = copyBtn.dataset.copyRoomId;
+        const url = window.location.origin + ROOT_PREFIX + '/r/' + encodeURIComponent(rid);
+        copyText(url, 'GUEST ROOM LINK');
+        return;
+      }
+      const delBtn = e.target.closest('[data-delete-room-id]');
+      if (delBtn) {
+        const rid = delBtn.dataset.deleteRoomId;
+        try {
+          await apiGlobal('/rooms/' + encodeURIComponent(rid), { method: 'DELETE' });
+          showToast('ROOM DELETED', 'ok');
+          await loadHostedDashboard();
+        } catch (err) {
+          showToast('DELETE ROOM FAILED: ' + err.message, 'err');
+        }
+      }
+    });
+
     // Utility drawers
     dom.btnOpenPair.addEventListener('click', () => openPanel(dom.panelPair));
     dom.mobPairBtn.addEventListener('click', () => openPanel(dom.panelPair));
     dom.btnOpenAgent.addEventListener('click', openAgentPanel);
     dom.mobAgentBtn.addEventListener('click', openAgentPanel);
     dom.waitingAgentBtn.addEventListener('click', openAgentPanel);
+    dom.btnOpenSources.addEventListener('click', openSourcesPanel);
+    dom.mobSourcesBtn.addEventListener('click', openSourcesPanel);
+    dom.btnRailOpenSources.addEventListener('click', openSourcesPanel);
     dom.btnOpenHistory.addEventListener('click', () => openHistoryPanel(null));
     if (dom.mobHistoryBtn) {
       dom.mobHistoryBtn.addEventListener('click', () => openHistoryPanel(null));
@@ -1719,11 +2965,90 @@
 
     dom.closePairBtn.addEventListener('click', closeAllPanels);
     dom.closeAgentBtn.addEventListener('click', closeAllPanels);
+    dom.closeSourcesBtn.addEventListener('click', closeAllPanels);
     dom.closeHistoryBtn.addEventListener('click', closeAllPanels);
     dom.btnHistoryBack.addEventListener('click', showHistoryList);
 
     dom.panelBackdrop.addEventListener('click', (e) => {
       if (e.target === dom.panelBackdrop) closeAllPanels();
+    });
+
+    // Sources dropzone & upload
+    dom.btnSourcesBrowse.addEventListener('click', () => dom.sourcesFileInput.click());
+    dom.sourcesFileInput.addEventListener('change', () => {
+      const f = dom.sourcesFileInput.files && dom.sourcesFileInput.files[0];
+      setSelectedSourceFile(f || null);
+    });
+    dom.sourcesDropzone.addEventListener('dragover', (e) => {
+      e.preventDefault();
+      dom.sourcesDropzone.classList.add('drag-over');
+    });
+    dom.sourcesDropzone.addEventListener('dragleave', () => {
+      dom.sourcesDropzone.classList.remove('drag-over');
+    });
+    dom.sourcesDropzone.addEventListener('drop', (e) => {
+      e.preventDefault();
+      dom.sourcesDropzone.classList.remove('drag-over');
+      const f = e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files[0];
+      if (f) setSelectedSourceFile(f);
+    });
+    dom.btnSourceUpload.addEventListener('click', uploadSelectedSource);
+    dom.btnRefreshSources.addEventListener('click', refreshSourcesList);
+
+    dom.sourcesList.addEventListener('click', async (e) => {
+      const toggleBtn = e.target.closest('[data-toggle-source-id]');
+      if (toggleBtn) {
+        const sid = toggleBtn.dataset.toggleSourceId;
+        const nextEnabled = toggleBtn.dataset.nextEnabled === '1';
+        try {
+          await apiRequest('/sources/' + encodeURIComponent(sid), {
+            method: 'PATCH',
+            body: { enabled: nextEnabled }
+          });
+          await refreshSourcesList();
+        } catch (err) {
+          showToast('SOURCE UPDATE FAILED: ' + err.message, 'err');
+        }
+        return;
+      }
+
+      const appBtn = e.target.closest('[data-approve-source-id]');
+      if (appBtn) {
+        const sid = appBtn.dataset.approveSourceId;
+        try {
+          await apiRequest('/sources/' + encodeURIComponent(sid) + '/approve', {
+            method: 'POST',
+            body: {}
+          });
+          showToast('SOURCE APPROVED FOR AGENT', 'ok');
+          await refreshSourcesList();
+        } catch (err) {
+          showToast('APPROVE FAILED: ' + err.message, 'err');
+        }
+        return;
+      }
+
+      const delBtn = e.target.closest('[data-delete-source-id]');
+      if (delBtn) {
+        const sid = delBtn.dataset.deleteSourceId;
+        try {
+          await apiRequest('/sources/' + encodeURIComponent(sid), { method: 'DELETE' });
+          showToast('SOURCE REMOVED', 'ok');
+          await refreshSourcesList();
+        } catch (err) {
+          showToast('DELETE FAILED: ' + err.message, 'err');
+        }
+      }
+    });
+
+    // History exports & pack import
+    dom.btnExportMd.addEventListener('click', () => downloadExport('misses-md', 'grind-misses.md'));
+    dom.btnExportTex.addEventListener('click', () => downloadExport('misses-tex', 'grind-cheatsheet.tex'));
+    dom.btnExportPack.addEventListener('click', () => downloadExport('pack-json', 'grind-pack.json'));
+    dom.btnImportPack.addEventListener('click', () => dom.importPackInput.click());
+    dom.importPackInput.addEventListener('change', () => {
+      const f = dom.importPackInput.files && dom.importPackInput.files[0];
+      if (f) handleImportPackFile(f);
     });
 
     // Join Gate forms
@@ -1842,6 +3167,63 @@
       saveDraft(q);
     });
 
+    // Ordering reorder buttons & HTML5 drag-and-drop (delegated)
+    dom.orderingList.addEventListener('click', (e) => {
+      const btn = e.target.closest('[data-order-move]');
+      if (!btn || btn.disabled) return;
+      const idx = Number(btn.dataset.orderIdx);
+      const delta = Number(btn.dataset.orderMove);
+      moveOrderingItem(idx, idx + delta);
+    });
+
+    dom.orderingList.addEventListener('dragstart', (e) => {
+      const row = e.target.closest('.rams-order-row');
+      if (!row || row.getAttribute('draggable') !== 'true') return;
+      app.dragSourceIdx = Number(row.dataset.orderIdx);
+      row.classList.add('dragging');
+      if (e.dataTransfer) {
+        e.dataTransfer.effectAllowed = 'move';
+        e.dataTransfer.setData('text/plain', String(app.dragSourceIdx));
+      }
+    });
+
+    dom.orderingList.addEventListener('dragover', (e) => {
+      const row = e.target.closest('.rams-order-row');
+      if (!row || app.dragSourceIdx === null) return;
+      e.preventDefault();
+      row.classList.add('drag-over');
+    });
+
+    dom.orderingList.addEventListener('dragleave', (e) => {
+      const row = e.target.closest('.rams-order-row');
+      if (row) row.classList.remove('drag-over');
+    });
+
+    dom.orderingList.addEventListener('drop', (e) => {
+      const row = e.target.closest('.rams-order-row');
+      if (!row || app.dragSourceIdx === null) return;
+      e.preventDefault();
+      row.classList.remove('drag-over');
+      const targetIdx = Number(row.dataset.orderIdx);
+      const fromIdx = app.dragSourceIdx;
+      app.dragSourceIdx = null;
+      moveOrderingItem(fromIdx, targetIdx);
+    });
+
+    dom.orderingList.addEventListener('dragend', () => {
+      app.dragSourceIdx = null;
+      dom.orderingList.querySelectorAll('.rams-order-row').forEach((r) => {
+        r.classList.remove('dragging', 'drag-over');
+      });
+    });
+
+    // Self-grade buttons
+    dom.selfGradeGroup.addEventListener('click', (e) => {
+      const btn = e.target.closest('[data-self-grade]');
+      if (!btn || btn.disabled) return;
+      submitSelfGrade(btn.dataset.selfGrade);
+    });
+
     // Numeric input (350ms debounced draft + Enter lockin)
     dom.numericInput.addEventListener('input', () => {
       const q = getQuestion(app.roomState);
@@ -1879,6 +3261,7 @@
     dom.btnForceNext.addEventListener('click', () => advanceNext(true));
     dom.btnPlaySpacedRep.addEventListener('click', playSpacedRep);
     dom.waitingSpacedBtn.addEventListener('click', playSpacedRep);
+    dom.btnFallbackApi.addEventListener('click', switchToFallbackApi);
 
     // Ask Why / Clarify & Dispute Key
     dom.btnDisputeKey.addEventListener('click', () => {
@@ -1940,7 +3323,7 @@
       if (btn) openHistoryPanel(btn.dataset.historyId);
     });
 
-    dom.historyListView.addEventListener('click', (e) => {
+    dom.historyItemsList.addEventListener('click', (e) => {
       const btn = e.target.closest('[data-open-history-id]');
       if (btn) showHistoryDetail(btn.dataset.openHistoryId);
     });
@@ -1967,7 +3350,12 @@
         activeEl.tagName === 'SELECT' ||
         activeEl.isContentEditable
       );
-      if (inInput || !dom.panelBackdrop.hidden || !getMe()) return;
+      if (inInput || !dom.panelBackdrop.hidden) return;
+      if (isHostedMode() && !IS_ROOM_ROUTE) {
+        if (e.key === 'p' || e.key === 'P') cyclePolarity();
+        return;
+      }
+      if (!getMe()) return;
 
       const phase = app.roomState && app.roomState.state ? String(app.roomState.state).toUpperCase() : '';
       const q = getQuestion(app.roomState);
@@ -1991,6 +3379,20 @@
   // --------------------------------------------------------------------------
   // Bootstrap
   // --------------------------------------------------------------------------
+  async function fetchGlobalMeta() {
+    try {
+      const gm = await apiGlobal('/meta');
+      if (gm && typeof gm.hosted === 'boolean') {
+        app.globalMeta = gm;
+        return gm;
+      }
+    } catch (_) {
+      // Local v0.1 single-room mode when /api/meta is absent
+    }
+    app.globalMeta = { hosted: false };
+    return app.globalMeta;
+  }
+
   async function bootstrapRoomState() {
     try {
       const meta = await apiRequest('/meta');
@@ -2025,6 +3427,13 @@
     initPolarity();
     bindEvents();
     setInterval(renderClock, 1000);
+
+    await fetchGlobalMeta();
+    if (isHostedMode() && !IS_ROOM_ROUTE) {
+      renderHostedView();
+      return;
+    }
+
     await bootstrapRoomState();
     initSseTransport();
   }

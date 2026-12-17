@@ -10,7 +10,7 @@
   <link rel="stylesheet" href="./style.css" />
 </head>
 <body>
-  <div class="rams-grid">
+  <div class="rams-grid" id="app-grid">
 
     <!-- Mobile collapsible drawer & utility bar (< 820px) -->
     <div class="rams-mob-bar">
@@ -18,6 +18,8 @@
         <span>SQUAD <span id="mob-squad-count">0/0</span></span>
         <span id="mob-rail-arrow">&#9662;</span>
       </button>
+      <button type="button" id="mob-dashboard-btn" hidden>DASH</button>
+      <button type="button" id="mob-sources-btn">SRC</button>
       <button type="button" id="mob-history-btn">LOG</button>
       <button type="button" id="mob-pair-btn">PAIR</button>
       <button type="button" id="mob-agent-btn">AGENT</button>
@@ -35,7 +37,7 @@
           <span class="micro">CONSTRAINT</span>
           <span class="rams-val" id="strip-constraint">STANDBY</span>
         </div>
-        <div class="rams-cell rams-cell-right">
+        <div class="rams-cell rams-cell-right" id="strip-timer-cell">
           <span class="micro" id="strip-timer-label">REMAINING</span>
           <div class="rams-timer-wrap">
             <span class="rams-state-tag paused" id="strip-paused-tag" hidden>PAUSED</span>
@@ -53,10 +55,16 @@
         <div class="rams-cell hide-mob">
           <span class="micro">UTILITY</span>
           <div class="rams-seg-group">
+            <button type="button" class="rams-seg-btn" id="btn-open-dashboard" hidden>DASHBOARD</button>
+            <button type="button" class="rams-seg-btn" id="btn-open-sources">SOURCES</button>
             <button type="button" class="rams-seg-btn" id="btn-open-pair">PAIR</button>
             <button type="button" class="rams-seg-btn" id="btn-open-agent">AGENT</button>
             <button type="button" class="rams-seg-btn" id="btn-open-history">HISTORY</button>
           </div>
+        </div>
+        <div class="rams-cell hide-mob" id="strip-account-cell" hidden>
+          <span class="micro" id="strip-user-label">USER: --</span>
+          <button type="button" class="rams-mini-btn" id="btn-logout">LOGOUT</button>
         </div>
       </header>
 
@@ -66,25 +74,177 @@
         <button type="button" class="rams-toast-close" id="toast-close">DISMISS</button>
       </div>
 
+      <!-- Hosted Control Surface (Dashboard & Auth at / when hosted === true) -->
+      <section class="rams-hosted-view" id="hosted-view" hidden>
+        <!-- Auth Surface (Login / Register) -->
+        <div class="rams-hosted-section" id="auth-panel" hidden>
+          <div class="rams-hosted-head">
+            <div>
+              <div class="micro">HOSTED ACCESS // ACCOUNT AUTHENTICATION</div>
+              <h1 class="rams-h1">SIGN IN OR REGISTER</h1>
+            </div>
+            <div class="rams-seg-group" id="auth-tabs">
+              <button type="button" class="rams-seg-btn active" id="auth-tab-login">LOGIN</button>
+              <button type="button" class="rams-seg-btn" id="auth-tab-register">REGISTER</button>
+            </div>
+          </div>
+
+          <form id="login-form" class="rams-form-grid">
+            <label class="rams-field">
+              <span class="micro">USERNAME</span>
+              <input type="text" id="login-username" maxlength="48" autocomplete="username" placeholder="username" required />
+            </label>
+            <label class="rams-field">
+              <span class="micro">PASSWORD</span>
+              <input type="password" id="login-password" maxlength="128" autocomplete="current-password" placeholder="password" required />
+            </label>
+            <div class="rams-form-actions">
+              <button type="submit" class="rams-act primary" id="btn-login-submit">LOGIN</button>
+            </div>
+          </form>
+
+          <form id="register-form" class="rams-form-grid" hidden>
+            <label class="rams-field">
+              <span class="micro">USERNAME</span>
+              <input type="text" id="reg-username" maxlength="48" autocomplete="username" placeholder="lowercase username" required />
+            </label>
+            <label class="rams-field">
+              <span class="micro">PASSWORD</span>
+              <input type="password" id="reg-password" maxlength="128" autocomplete="new-password" placeholder="minimum 8 characters" required />
+            </label>
+            <label class="rams-field">
+              <span class="micro">DISPLAY NAME (OPTIONAL)</span>
+              <input type="text" id="reg-display-name" maxlength="48" autocomplete="name" placeholder="Display name" />
+            </label>
+            <label class="rams-field" id="reg-invite-wrap" hidden>
+              <span class="micro">INVITE CODE</span>
+              <input type="text" id="reg-invite-code" maxlength="64" autocomplete="off" placeholder="Required server invite code" />
+            </label>
+            <div class="rams-form-actions">
+              <button type="submit" class="rams-act primary" id="btn-register-submit">CREATE ACCOUNT</button>
+            </div>
+          </form>
+        </div>
+
+        <!-- Signed-in Hosted Dashboard -->
+        <div id="dashboard-panel" hidden>
+          <!-- Create Room -->
+          <div class="rams-hosted-section">
+            <div class="rams-hosted-head">
+              <div>
+                <div class="micro">ROOM PROVISIONING // NEW INSTANCE</div>
+                <h2 class="rams-h2">CREATE STUDY ROOM</h2>
+              </div>
+              <span class="micro" id="dash-user-badge">SIGNED IN</span>
+            </div>
+            <form id="create-room-form" class="rams-form-grid">
+              <label class="rams-field rams-field-wide">
+                <span class="micro">ROOM TITLE</span>
+                <input type="text" id="create-room-title" maxlength="80" placeholder="e.g. CS 3251 Midterm Cram" required />
+              </label>
+              <label class="rams-field">
+                <span class="micro">BRAIN MODE</span>
+                <select id="create-room-brain">
+                  <option value="agent">agent</option>
+                  <option value="api">api</option>
+                  <option value="hybrid">hybrid</option>
+                </select>
+              </label>
+              <label class="rams-field">
+                <span class="micro">TARGET POLICY</span>
+                <select id="create-room-policy">
+                  <option value="weakest_active">weakest_active</option>
+                  <option value="rotating_focus">rotating_focus</option>
+                  <option value="group_average">group_average</option>
+                </select>
+              </label>
+              <div class="rams-check-row rams-field-wide">
+                <label class="rams-check">
+                  <input type="checkbox" id="create-room-allow-guests" checked />
+                  <span class="micro">ALLOW GUESTS</span>
+                </label>
+                <label class="rams-check">
+                  <input type="checkbox" id="create-room-allow-guest-uploads" />
+                  <span class="micro">ALLOW GUEST UPLOADS</span>
+                </label>
+              </div>
+              <div class="rams-form-actions">
+                <button type="submit" class="rams-act primary" id="btn-create-room">CREATE ROOM</button>
+              </div>
+            </form>
+          </div>
+
+          <!-- Rooms Directory -->
+          <div class="rams-hosted-section">
+            <div class="rams-hosted-head">
+              <div>
+                <div class="micro">ROOMS DIRECTORY // ACTIVE &amp; ARCHIVED</div>
+                <h2 class="rams-h2">STUDY ROOMS</h2>
+              </div>
+              <button type="button" class="rams-mini-btn" id="btn-refresh-rooms">REFRESH</button>
+            </div>
+            <div id="rooms-list" class="rams-rooms-list"></div>
+          </div>
+
+          <!-- Cross-Room Mastery Rollup -->
+          <div class="rams-hosted-section" id="mastery-rollup-wrap">
+            <div class="rams-hosted-head">
+              <div>
+                <div class="micro">PERSISTENT TELEMETRY // ALL ROOMS</div>
+                <h2 class="rams-h2">PER-USER MASTERY ROLLUP</h2>
+              </div>
+            </div>
+            <div class="rams-table-wrap">
+              <table class="rams-table" id="mastery-rollup-table">
+                <thead>
+                  <tr>
+                    <th>SKILL</th>
+                    <th>MASTERY</th>
+                    <th>LEVEL</th>
+                    <th>ATTEMPTS</th>
+                    <th>ROOMS</th>
+                    <th>LAST MISS NOTE</th>
+                  </tr>
+                </thead>
+                <tbody id="mastery-rollup-body"></tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+      </section>
+
       <!-- Flat Engraved Join Gate (shown when device has no user identity yet) -->
       <section class="rams-join-gate" id="join-gate" hidden>
         <div class="micro">DEVICE IDENTITY // JOIN ROOM</div>
         <h1 id="join-room-title">JOIN STUDY ROOM</h1>
-        <p class="rams-join-desc" id="join-room-desc">
-          Enter your display name to bind this browser to a signed device session.
-        </p>
-        <form id="join-form" class="rams-input-line">
-          <input type="text" id="join-name-input" maxlength="32" placeholder="Display name (e.g. Amulya)" autocomplete="name" required />
-          <button type="submit">JOIN ROOM</button>
-        </form>
+        <div id="join-guest-wrap">
+          <p class="rams-join-desc" id="join-room-desc">
+            Enter your display name to bind this browser to a signed device session.
+          </p>
+          <form id="join-form" class="rams-input-line">
+            <input type="text" id="join-name-input" maxlength="32" placeholder="Display name (e.g. Amulya)" autocomplete="name" required />
+            <button type="submit">JOIN ROOM</button>
+          </form>
 
-        <div class="rams-join-divider">
-          <div class="micro">OR PAIR AN EXISTING DEVICE (4-DIGIT CODE)</div>
+          <div class="rams-join-divider">
+            <div class="micro">OR PAIR AN EXISTING DEVICE (4-DIGIT CODE)</div>
+          </div>
+          <form id="join-pair-form" class="rams-input-line">
+            <input type="text" id="join-pair-input" maxlength="4" inputmode="numeric" placeholder="4-digit code (e.g. 4829)" autocomplete="off" />
+            <button type="submit">CLAIM</button>
+          </form>
+
+          <div class="rams-join-divider" id="join-hosted-hint" hidden>
+            <button type="button" class="rams-rail-btn" id="btn-join-signin-link">SIGN IN ON DASHBOARD (HOSTED ACCOUNT)</button>
+          </div>
         </div>
-        <form id="join-pair-form" class="rams-input-line">
-          <input type="text" id="join-pair-input" maxlength="4" inputmode="numeric" placeholder="4-digit code (e.g. 4829)" autocomplete="off" />
-          <button type="submit">CLAIM</button>
-        </form>
+
+        <div id="join-auth-required" hidden>
+          <p class="rams-join-desc">
+            This room disables guest access. Sign in with an authorized account on the dashboard to enter.
+          </p>
+          <button type="button" class="rams-act primary" id="btn-goto-dashboard-auth">SIGN IN ON DASHBOARD</button>
+        </div>
       </section>
 
       <!-- Standby / Waiting For Question State -->
@@ -136,6 +296,20 @@
         </div>
       </section>
 
+      <!-- Ordering Input Scope -->
+      <section class="rams-ordering-scope" id="ordering-scope" hidden>
+        <div class="rams-ordering-head">
+          <span class="micro">ORDERING // DRAG ROWS OR USE ARROWS (01 = FIRST)</span>
+        </div>
+        <div class="rams-options" id="ordering-list"></div>
+      </section>
+
+      <!-- Grading In Progress Banner (short_answer GRADING phase) -->
+      <section class="rams-grading-banner" id="grading-banner" hidden>
+        <span class="led warn"></span>
+        <span>GRADING IN PROGRESS // WAITING FOR RUBRIC EVALUATION...</span>
+      </section>
+
       <!-- Revealed Verdict Panel + Shared Ask Why Thread -->
       <section class="rams-reveal" id="reveal-panel" hidden>
         <div class="rams-rev-head">
@@ -145,12 +319,25 @@
           </span>
           <button type="button" class="rams-dispute-btn" id="btn-dispute-key">DISPUTE KEY</button>
         </div>
+
+        <!-- Self-Grade Bar (shown when self_grade_required or ungraded short_answer) -->
+        <div class="rams-self-grade" id="self-grade-bar" hidden>
+          <span class="micro">SELF-GRADE REQUIRED // SCORE YOUR RESPONSE</span>
+          <div class="rams-seg-group" id="self-grade-group">
+            <button type="button" class="rams-seg-btn" data-self-grade="0">0.0 MISS</button>
+            <button type="button" class="rams-seg-btn" data-self-grade="0.5">0.5 PARTIAL</button>
+            <button type="button" class="rams-seg-btn" data-self-grade="1">1.0 FULL</button>
+          </div>
+        </div>
+
         <div class="rams-rev-canonical" id="rev-canonical" hidden>
           <div id="rev-answer-line"></div>
           <div class="rams-rev-conv" id="rev-conv-note" hidden></div>
+          <ul class="rams-rubric-list" id="rev-rubric" hidden></ul>
         </div>
         <div class="rams-rev-body">
           <div id="rev-explanation"></div>
+          <div class="rams-rev-feedback" id="rev-feedback" hidden></div>
           <div class="micro rams-src-ref" id="rev-source-ref" hidden></div>
         </div>
         <div class="rams-qa">
@@ -204,6 +391,7 @@
         <div class="rams-offline-warn" id="brain-offline-warn" hidden>
           <div id="brain-offline-msg">BRAIN OFFLINE — NO RECENT HEARTBEAT. SPACED-REP REPLAY AVAILABLE.</div>
           <button type="button" class="rams-rail-btn" id="btn-play-spaced-rep">PLAY SPACED-REP REPLAY</button>
+          <button type="button" class="rams-rail-btn" id="btn-fallback-api" hidden>SWITCH TO API FALLBACK</button>
         </div>
       </section>
 
@@ -237,7 +425,16 @@
         <div class="rams-dir-list" id="directive-list"></div>
       </section>
 
-      <!-- Zone 4: Recent Log -->
+      <!-- Zone 4: Room Library -->
+      <section class="rams-zone">
+        <div class="rams-zone-head">
+          <span class="micro">ROOM LIBRARY</span>
+          <span class="micro tabnum" id="rail-sources-count">0 SOURCES</span>
+        </div>
+        <button type="button" class="rams-rail-btn" id="btn-rail-open-sources">OPEN SOURCES / UPLOAD</button>
+      </section>
+
+      <!-- Zone 5: Recent Log -->
       <section class="rams-zone">
         <div class="rams-zone-head">
           <span class="micro">RECENT LOG</span>
@@ -250,7 +447,7 @@
     </aside>
   </div>
 
-  <!-- Flat Engraved Modal Panels (Pair Device, Agent Prompt, History Detail) -->
+  <!-- Flat Engraved Modal Panels (Pair Device, Agent Prompt, Sources, History Detail) -->
   <div class="rams-panel-backdrop" id="panel-backdrop" hidden>
 
     <!-- Pair Device Panel -->
@@ -317,6 +514,54 @@
       </div>
     </section>
 
+    <!-- Room Library (Sources) Panel -->
+    <section class="rams-panel" id="panel-sources" hidden>
+      <div class="rams-panel-head">
+        <span class="micro">ROOM LIBRARY // DOCUMENT SOURCES</span>
+        <button type="button" class="rams-panel-close" id="close-sources-btn">CLOSE</button>
+      </div>
+      <div class="rams-panel-body">
+        <div class="rams-panel-section">
+          <div class="rams-zone-head">
+            <span class="micro">STORAGE QUOTA</span>
+            <span class="micro tabnum" id="sources-quota-text">USED 0.0 MB</span>
+          </div>
+          <div class="rams-quota-track">
+            <div class="rams-quota-fill" id="sources-quota-fill"></div>
+          </div>
+        </div>
+
+        <div class="rams-panel-section" id="sources-upload-section">
+          <div class="micro" id="sources-guest-note" hidden>GUEST UPLOADS ARE DISABLED IN THIS ROOM.</div>
+          <div id="sources-upload-wrap">
+            <div class="rams-dropzone" id="sources-dropzone">
+              <input type="file" id="sources-file-input" accept=".pdf,.pptx,.docx,.md,.txt,.tex,.py,.go,.js,.ts,.json,.csv" hidden />
+              <div class="micro">DROP DOCUMENT HERE OR SELECT FILE</div>
+              <div class="rams-dropzone-name" id="sources-selected-file">NO FILE SELECTED (.PDF, .PPTX, .DOCX, .MD, .TXT, CODE)</div>
+              <button type="button" class="rams-mini-btn" id="btn-sources-browse">CHOOSE FILE</button>
+            </div>
+            <div class="rams-upload-controls">
+              <select id="sources-tag-select">
+                <option value="notes">NOTES</option>
+                <option value="practice_exam">PRACTICE EXAM</option>
+                <option value="reference">REFERENCE</option>
+              </select>
+              <button type="button" class="rams-act primary" id="btn-source-upload">UPLOAD SOURCE</button>
+            </div>
+            <div class="micro rams-upload-status" id="sources-upload-status" hidden></div>
+          </div>
+        </div>
+
+        <div class="rams-panel-section">
+          <div class="rams-zone-head">
+            <span class="micro">INDEXED DOCUMENTS</span>
+            <button type="button" class="rams-mini-btn" id="btn-refresh-sources">REFRESH</button>
+          </div>
+          <div id="sources-list"></div>
+        </div>
+      </div>
+    </section>
+
     <!-- History & Clarify Thread Panel -->
     <section class="rams-panel" id="panel-history" hidden>
       <div class="rams-panel-head">
@@ -327,7 +572,16 @@
         </div>
       </div>
       <div class="rams-panel-body">
-        <div id="history-list-view"></div>
+        <div id="history-list-view">
+          <div class="rams-hist-toolbar" id="history-toolbar">
+            <button type="button" class="rams-mini-btn" id="btn-export-md">EXPORT MISSES .MD</button>
+            <button type="button" class="rams-mini-btn" id="btn-export-tex">CHEAT SHEET .TEX</button>
+            <button type="button" class="rams-mini-btn" id="btn-export-pack">REPLAY PACK .JSON</button>
+            <button type="button" class="rams-mini-btn" id="btn-import-pack">IMPORT PACK</button>
+            <input type="file" id="import-pack-input" accept=".json,.grind.json" hidden />
+          </div>
+          <div id="history-items-list"></div>
+        </div>
         <div id="history-detail-view" hidden>
           <div class="rams-hist-detail-meta">
             <span class="micro" id="hist-detail-kicker"></span>
@@ -341,6 +595,7 @@
             <div id="hist-detail-explanation"></div>
             <div class="micro rams-src-ref" id="hist-detail-source" hidden></div>
           </div>
+          <div class="rams-revisions" id="hist-detail-revisions" hidden></div>
           <div class="rams-qa">
             <div class="rams-qa-head">
               <span class="micro">CLARIFY THREAD</span>

@@ -1,37 +1,160 @@
-# Grind
+# Grind (LockIn) v0.4.0
 
-> Open-source, single-binary adaptive multiplayer study server with synchronized timers, lock-ins, smart idle detection, vote-to-next, live "Ask Why" threads, and a plain HTTP **Coding-Agent Bridge**.
+> Single-binary, open-source adaptive multiplayer study server with synchronized timers, lock-ins, smart idle detection, spaced-repetition replay, live "Ask Why" threads, Room Document Library, and dual **Coding-Agent Bridge** + **Built-in LLM / Hybrid Engine**.
 
-Built strictly to [DESIGN.md](./DESIGN.md) using the **Braun / Dieter Rams Industrial Functionalism** control-surface UI (default **2 AM Anodized** `#141413`, plus `#000000` OLED and `#EAE8E1` Matte Putty polarities).
+Built to [DESIGN.md](./DESIGN.md) using the **Braun / Dieter Rams Industrial Functionalism** control-surface UI (default **2 AM Anodized** `#141413`, plus `#000000` OLED and `#EAE8E1` Matte Putty polarities).
 
-## Quickstart (Local Room)
+---
+
+## 1. Quick Start (Single Binary)
+
+Zero CGo and zero Node.js required at runtime—SQLite (`modernc.org/sqlite`), KaTeX, Mermaid, and `pdf.js` are embedded directly into the binary.
 
 ```bash
-# Build static binary (zero CGo, zero Node required at runtime)
+# Build static binary
 CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o grind ./cmd/grind
 
-# Start a study room on :8080
-./grind serve --port 8080 --db ./grind.db --title "CS3251 Final Cram"
+# Start a local single-room study session on :8080
+./grind serve --port 8080 --data-dir ./data --title "CS3251 Final Cram"
 ```
 
-Open `http://localhost:8080` (share over LAN, Tailscale Serve/Funnel, or cloudflared). Copy the printed **Coding-Agent Prompt** into Claude Code, Antigravity, OpenCode, or Codex pointing at your course notes directory.
+Open `http://localhost:8080` (share over LAN, Tailscale Serve/Funnel, or `cloudflared`). In local mode, `grind serve` prints a **Copy-Paste Coding-Agent Prompt** containing your room URL and scoped bearer token (`GRIND_ROOM_TOKEN`).
 
-## Features in v0.1
+Verify health anytime at `GET /healthz`.
 
-- **Multiplayer Synchronization:** Real-time SSE (`BroadcastChannel` shared stream across browser tabs, proxy-safe `X-Accel-Buffering: no`, 15s keepalive), adaptive countdown, silent draft failsafe, lock-in indicators, `PAUSED` offline timer freeze, smart `:zzz:` idle protection on active rounds, and vote-to-next with Clarify-in-flight protection.
-- **Question Types & Guardrails:** `single`, `multiple` (`partial_half` & `exact`), and `numeric` (deterministic Go `answer.expr` math verification, fractions, units, `accepted_values`). Strict `PublicQuestionDTO` answer stripping, cross-reference shuffle guard, markdown bold anti-leak check, offline bundled KaTeX (`trust: false`), SVG-via-`<img src="data:image/svg+xml;base64,...">`, and smart structural dedup.
-- **Compact Web Delivery:** `scripts/build-ui.mjs` (`esbuild`) compacts JS/CSS/HTML (`~83.6%` smaller over gzip), pre-compressed & cached with `ETag` / `304` and immutable vendor caching.
-- **Live Hacking (`eject-ui`):** Run `grind eject-ui --out ./ui` and `grind serve --ui-dir ./ui` to modify frontend HTML/CSS/JS live without recompiling Go.
-- **Coding-Agent CLI Helpers:** `grind state`, `grind wait`, `grind push`, and `grind reply`.
+---
+
+## 2. Docker Compose Hosted Deployment (Multi-Room)
+
+Deploy LockIn / Grind in `--hosted` multi-user mode with persistent SQLite + uploads storage under `/data`:
+
+```bash
+cp .env.example .env
+# Edit .env as needed (GRIND_INVITE_CODE, GRIND_LLM_URL, etc.)
+docker compose up -d --build
+```
+
+- **Persistent Volume:** `grind_data:/data` stores `/data/grind.db` and `/data/uploads` (`GRIND_DATA_DIR=/data`).
+- **Healthcheck:** Built-in container `HEALTHCHECK` polls `http://127.0.0.1:8080/healthz`.
+- **Host-side LLM Access:** `docker-compose.yml` maps `host.docker.internal:host-gateway`, so you can set `GRIND_LLM_URL=http://host.docker.internal:11434/v1` in `.env` to reach Ollama/llama.cpp/vLLM running on the host.
+- **Configuration Precedence:** Explicit CLI flags override `GRIND_*` environment variables, which override built-in defaults. Setting `--data-dir` / `GRIND_DATA_DIR` derives `<data-dir>/grind.db` and `<data-dir>/uploads` unless `--db` / `GRIND_DB` or `--uploads-dir` / `GRIND_UPLOADS_DIR` is explicitly provided.
+
+---
+
+## 3. Built-In LLM & Hybrid Mode
+
+Grind supports three per-room brain modes (`--brain-mode` / `GRIND_BRAIN_MODE`):
+
+- **`agent`** *(default)* — External coding agent drives the room via HTTP or `grind mcp`. Zero GPU usage on the server.
+- **`api`** — Built-in Go Mastery Engine calls any OpenAI-compatible Chat Completions endpoint (`--llm-url`, `--llm-api-key`, `--llm-model`), maintaining a 2-question async prefetch buffer, fair per-room round-robin concurrency (`--llm-max-concurrency`), automatic JSON/LaTeX repair, and deterministic `answer.expr` verification.
+- **`hybrid`** — Primary fast model prefetches questions while a secondary verifier/tutor model (`--verifier-url`, `--verifier-api-key`, `--verifier-model`) handles blind answer-key verification, short-answer rubric grading, and "Ask Why" clarifications.
+
+```bash
+./grind serve \
+  --brain-mode hybrid \
+  --target-policy weakest_active \
+  --llm-url http://127.0.0.1:11434/v1 \
+  --llm-model qwen2.5:14b \
+  --verifier-url https://api.openai.com/v1 \
+  --verifier-api-key "$OPENAI_API_KEY" \
+  --verifier-model gpt-4o-mini
+```
+
+Adaptive targeting policies (`--target-policy` / `GRIND_TARGET_POLICY`): `weakest_active`, `rotating_focus`, or `group_average`.
+
+---
+
+## 4. Coding-Agent Bridge & Stdio MCP (`grind mcp`)
+
+Every room publishes a live machine-readable contract at `GET /agent.md` and exposes priority-ordered long-polling (`clarify_request -> grade_request -> source_added -> directives_changed -> need_question -> noop`).
+
+### Stdio MCP Server
+
+Connect any MCP-compatible client (Claude Code, Codex, Cursor, Antigravity, OpenCode) over newline-delimited JSON-RPC 2.0:
+
+```bash
+grind mcp --url http://127.0.0.1:8080/api/r/default --token "$GRIND_ROOM_TOKEN"
+```
+
+Exposed MCP tools: `grind_state`, `grind_wait`, `grind_push`, `grind_reply`, `grind_grade`, `grind_regrade`, `grind_list_sources`, `grind_get_source`.
+
+### Direct CLI Helpers
+
+```bash
+export GRIND_ROOM_TOKEN="gr_live_..."
+
+grind state   --url http://127.0.0.1:8080/api/r/default
+grind wait    --url http://127.0.0.1:8080/api/r/default --timeout 55
+grind push    --url http://127.0.0.1:8080/api/r/default question.json
+grind reply   --url http://127.0.0.1:8080/api/r/default --q 12 "Here is why..."
+grind grade   --url http://127.0.0.1:8080/api/r/default --q 15 --user u_abc --score 0.85 --feedback "Clear derivation."
+grind regrade --url http://127.0.0.1:8080/api/r/default --q 12 --reason "Accept prior-SRTT convention" --by host patched.json
+```
+
+`grind grade` also accepts batch JSON via stdin or file (`{"question_id": 15, "grades": [...]}`).
+
+---
+
+## 5. Room Document Library
+
+Participants (or room hosts/owners) can upload study materials into a room's library drawer (`--uploads-dir`, `--auto-approve-uploads`):
+
+- **PDFs:** Extracted client-side in the browser via bundled offline `pdf.js` (`ui/vendor/pdfjs/`) with zero server-side PDF dependencies, or optionally server-side via `--extractor "pdftotext"` (`GRIND_EXTRACTOR`).
+- **Office & Text/Code:** Pure-Go extraction for `.pptx` slides, `.docx` documents (with zip-bomb entry and decompressed-byte caps), `.md`, `.txt`, `.tex`, `.json`, `.csv`, and source code.
+- **Indexing & Retrieval:** Approved chunks are indexed in SQLite FTS5 (`sources_fts`) for grounded question generation and Ask Why citations, and wrapped in `<untrusted_room_data>` tags for prompt-injection defense.
+
+---
+
+## 6. Exports & Replay Packs (`grind export` / `grind import`)
+
+Export missed questions or full study sheets either **offline directly from SQLite** or **remotely from a running room**:
+
+```bash
+# Offline Markdown study sheet of missed questions -> stdout
+grind export --db ./data/grind.db --room default --format misses-md
+
+# Dense two-column printable LaTeX cheat sheet of ALL revealed questions -> file
+grind export --db ./data/grind.db --room default --format misses-tex --all --out cheatsheet.tex
+
+# Portable .grind.json replay pack downloaded from a live room
+grind export --url http://127.0.0.1:8080/api/r/default --token "$GRIND_ROOM_TOKEN" --format pack-json --out pack.grind.json
+
+# Import a .grind.json replay pack into a room
+grind import --url http://127.0.0.1:8080/api/r/default --token "$GRIND_ROOM_TOKEN" pack.grind.json
+```
+
+---
+
+## 7. LLM Reliability Benchmark (`grind bench`)
+
+Benchmark any OpenAI-compatible model against Grind's JSON/LaTeX repair pipeline, schema validator, and blind choice verifier before using it in a live room:
+
+```bash
+grind bench --llm-url http://127.0.0.1:11434/v1 --llm-model qwen2.5:14b --turns 10
+grind bench --llm-url http://127.0.0.1:11434/v1 --llm-model qwen2.5:14b --turns 20 --json
+```
+
+---
+
+## 8. Live UI Customization (`grind eject-ui`)
+
+Extract the embedded UI and vendor runtime assets to `./ui` and hot-serve edits without recompiling Go:
+
+```bash
+grind eject-ui --out ./ui
+grind serve --ui-dir ./ui
+```
+
+---
 
 ## Development
 
 ```bash
-# Rebuild minified/treeshaken UI assets into ui/dist/
+# Rebuild minified/tree-shaken UI & vendor assets into ui/dist/
 npm install
 npm run build:ui
 
-# Run full test suite & static checks
+# Static checks & full Go test suite
 go vet ./...
 go test -v -count=1 ./...
 node --check ui/dist/app.min.js

@@ -6,14 +6,25 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"slices"
 	"strings"
 )
+
+// ErrManualGradingRequired indicates that a question cannot be deterministically graded
+// synchronously (e.g. short_answer questions graded by AI or self-evaluation).
+var ErrManualGradingRequired = errors.New("question requires manual or async grading")
+
+// NeedsAsyncGrading reports whether a question requires asynchronous AI grading.
+func NeedsAsyncGrading(q *QuestionPayload) bool {
+	return q != nil && q.Type == "short_answer" && (q.GradingMode == "" || q.GradingMode == "ai")
+}
 
 // AnswerSubmission represents a player's submitted answer payload.
 type AnswerSubmission struct {
 	Choice  string   `json:"choice,omitempty"`
 	Choices []string `json:"choices,omitempty"`
 	Text    string   `json:"text,omitempty"`
+	Order   []string `json:"order,omitempty"`
 }
 
 // Grade deterministically evaluates a player's JSON-encoded AnswerSubmission
@@ -37,6 +48,10 @@ func Grade(q *QuestionPayload, answerJSON []byte) (score float64, feedback strin
 		return gradeMultiple(q, sub)
 	case "numeric":
 		return gradeNumeric(q, sub)
+	case "short_answer":
+		return 0, "", ErrManualGradingRequired
+	case "ordering":
+		return gradeOrdering(q, sub)
 	default:
 		return 0, "", fmt.Errorf("unsupported question type %q", q.Type)
 	}
@@ -139,4 +154,69 @@ func gradeNumeric(q *QuestionPayload, sub AnswerSubmission) (float64, string, er
 		fb += " " + q.Answer.ConventionNote
 	}
 	return 0.0, fb, nil
+}
+
+func gradeOrdering(q *QuestionPayload, sub AnswerSubmission) (float64, string, error) {
+	if len(q.CorrectOrder) == 0 {
+		return 0, "", errors.New("ordering question has no correct_order configured")
+	}
+	if len(sub.Order) == 0 {
+		return 0.0, "No ordering submitted", nil
+	}
+
+	expected := make([]string, len(q.CorrectOrder))
+	posInExpected := make(map[string]int, len(q.CorrectOrder))
+	for i, id := range q.CorrectOrder {
+		norm := strings.ToUpper(strings.TrimSpace(id))
+		expected[i] = norm
+		posInExpected[norm] = i
+	}
+
+	if len(sub.Order) != len(expected) {
+		return 0.0, "Incomplete or invalid ordering.", nil
+	}
+
+	subOrder := make([]string, len(sub.Order))
+	seen := make(map[string]bool, len(sub.Order))
+	for i, id := range sub.Order {
+		norm := strings.ToUpper(strings.TrimSpace(id))
+		if norm == "" || seen[norm] {
+			return 0.0, "Incomplete or invalid ordering.", nil
+		}
+		if _, ok := posInExpected[norm]; !ok {
+			return 0.0, "Incomplete or invalid ordering.", nil
+		}
+		seen[norm] = true
+		subOrder[i] = norm
+	}
+
+	if slices.Equal(subOrder, expected) {
+		return 1.0, "Correct.", nil
+	}
+	if q.Scoring == "exact" {
+		return 0.0, "Incorrect order (exact scoring).", nil
+	}
+
+	n := len(subOrder)
+	totalPairs := n * (n - 1) / 2
+	if totalPairs == 0 {
+		return 0.0, "Incomplete or invalid ordering.", nil
+	}
+
+	concordant := 0
+	for i := 0; i < n; i++ {
+		for j := i + 1; j < n; j++ {
+			if posInExpected[subOrder[i]] < posInExpected[subOrder[j]] {
+				concordant++
+			}
+		}
+	}
+
+	score := float64(concordant) / float64(totalPairs)
+	if score < 0.0 {
+		score = 0.0
+	} else if score > 1.0 {
+		score = 1.0
+	}
+	return score, fmt.Sprintf("Partially ordered (%d/%d pairs in relative order).", concordant, totalPairs), nil
 }

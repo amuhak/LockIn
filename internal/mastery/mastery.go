@@ -1,0 +1,420 @@
+// Package mastery implements adaptive skill selection policies and cross-room
+// mastery rollups for Grind's study rooms.
+package mastery
+
+import (
+	"math"
+	"sort"
+	"strings"
+
+	"github.com/amuhak/grind/internal/db"
+)
+
+const (
+	defaultMastery    = 0.30
+	defaultDifficulty = 2
+	weakThreshold     = 0.65
+)
+
+// TargetRecommendation identifies the next recommended skill, difficulty, and
+// focus player selected by a room's targeting policy.
+type TargetRecommendation struct {
+	SkillKey     string  `json:"skill_key"`
+	DisplayName  string  `json:"display_name"`
+	Difficulty   int     `json:"difficulty"`
+	TargetUserID string  `json:"target_user_id"`
+	Reason       string  `json:"reason"`
+	AvgMastery   float64 `json:"avg_mastery"`
+}
+
+// SkillRollup summarizes a user's cross-room mastery state for a single skill.
+type SkillRollup struct {
+	SkillKey     string  `json:"skill_key"`
+	Mastery      float64 `json:"mastery"`
+	Difficulty   int     `json:"difficulty"`
+	Attempts     int     `json:"attempts"`
+	RoomsCount   int     `json:"rooms_count"`
+	LastMissNote string  `json:"last_miss_note,omitempty"`
+}
+
+type userSkillState struct {
+	mastery    float64
+	difficulty int
+}
+
+type candidateSkill struct {
+	key         string
+	displayName string
+}
+
+// SelectTarget chooses the next skill and difficulty to target based on policy
+// ("weakest_active", "rotating_focus", or "group_average"), active players,
+// room skills, mastery rows, and the current turn index.
+func SelectTarget(
+	policy string,
+	activeUserIDs []string,
+	skills []db.RoomSkillRow,
+	mastery []db.MasteryRow,
+	turnIndex int,
+) TargetRecommendation {
+	candidates := buildCandidateSkills(skills, mastery)
+	if len(candidates) == 0 {
+		return TargetRecommendation{
+			SkillKey:   "general",
+			Difficulty: defaultDifficulty,
+			Reason:     "default",
+		}
+	}
+
+	userSet, states := indexMasteryStates(mastery)
+	users := normalizeUsers(activeUserIDs, userSet)
+
+	switch strings.TrimSpace(policy) {
+	case "rotating_focus":
+		return selectRotatingFocus(candidates, users, states, turnIndex)
+	case "group_average":
+		return selectGroupAverage(candidates, users, states)
+	default:
+		return selectWeakestActive(candidates, users, states)
+	}
+}
+
+// RollupUserMastery aggregates cross-room mastery rows per skill_key and returns
+// them sorted ascending by Mastery (ties broken by SkillKey).
+func RollupUserMastery(rows []db.MasteryRow) []SkillRollup {
+	type accum struct {
+		rooms           map[string]struct{}
+		attempts        int
+		weightedMastery float64
+		weightedDiff    float64
+		sumMastery      float64
+		sumDiff         int
+		count           int
+		lastNote        string
+		lastNoteUpdated int64
+	}
+
+	bySkill := make(map[string]*accum)
+	for _, r := range rows {
+		key := strings.TrimSpace(r.SkillKey)
+		if key == "" {
+			continue
+		}
+		acc, ok := bySkill[key]
+		if !ok {
+			acc = &accum{
+				rooms:           make(map[string]struct{}),
+				lastNoteUpdated: -1,
+			}
+			bySkill[key] = acc
+		}
+
+		acc.rooms[r.RoomID] = struct{}{}
+		if r.Attempts > 0 {
+			acc.attempts += r.Attempts
+			acc.weightedMastery += r.Mastery * float64(r.Attempts)
+			acc.weightedDiff += float64(clampDifficulty(r.Difficulty)) * float64(r.Attempts)
+		}
+		acc.sumMastery += r.Mastery
+		acc.sumDiff += clampDifficulty(r.Difficulty)
+		acc.count++
+
+		if r.LastMissNote != nil && *r.LastMissNote != "" && r.UpdatedAt >= acc.lastNoteUpdated {
+			acc.lastNote = *r.LastMissNote
+			acc.lastNoteUpdated = r.UpdatedAt
+		}
+	}
+
+	out := make([]SkillRollup, 0, len(bySkill))
+	for key, acc := range bySkill {
+		var avgMastery float64
+		var avgDiff int
+		if acc.attempts > 0 {
+			avgMastery = acc.weightedMastery / float64(acc.attempts)
+			avgDiff = clampDifficulty(int(math.Round(acc.weightedDiff / float64(acc.attempts))))
+		} else {
+			avgMastery = acc.sumMastery / float64(acc.count)
+			avgDiff = clampDifficulty(int(math.Round(float64(acc.sumDiff) / float64(acc.count))))
+		}
+
+		out = append(out, SkillRollup{
+			SkillKey:     key,
+			Mastery:      avgMastery,
+			Difficulty:   avgDiff,
+			Attempts:     acc.attempts,
+			RoomsCount:   len(acc.rooms),
+			LastMissNote: acc.lastNote,
+		})
+	}
+
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].Mastery != out[j].Mastery {
+			return out[i].Mastery < out[j].Mastery
+		}
+		return out[i].SkillKey < out[j].SkillKey
+	})
+	return out
+}
+
+func buildCandidateSkills(skills []db.RoomSkillRow, mastery []db.MasteryRow) []candidateSkill {
+	displayByKey := make(map[string]string, len(skills)+len(mastery))
+	for _, s := range skills {
+		key := strings.TrimSpace(s.SkillKey)
+		if key == "" {
+			continue
+		}
+		disp := strings.TrimSpace(s.DisplayName)
+		if disp == "" {
+			disp = key
+		}
+		displayByKey[key] = disp
+	}
+	for _, m := range mastery {
+		key := strings.TrimSpace(m.SkillKey)
+		if key == "" {
+			continue
+		}
+		if _, exists := displayByKey[key]; !exists {
+			displayByKey[key] = key
+		}
+	}
+
+	out := make([]candidateSkill, 0, len(displayByKey))
+	for k, d := range displayByKey {
+		out = append(out, candidateSkill{key: k, displayName: d})
+	}
+	sort.Slice(out, func(i, j int) bool {
+		return out[i].key < out[j].key
+	})
+	return out
+}
+
+type userSkillKey struct {
+	userID   string
+	skillKey string
+}
+
+func indexMasteryStates(mastery []db.MasteryRow) (map[string]struct{}, map[userSkillKey]userSkillState) {
+	userSet := make(map[string]struct{})
+	states := make(map[userSkillKey]userSkillState, len(mastery))
+	for _, m := range mastery {
+		uid := strings.TrimSpace(m.UserID)
+		skey := strings.TrimSpace(m.SkillKey)
+		if uid == "" || skey == "" {
+			continue
+		}
+		userSet[uid] = struct{}{}
+		states[userSkillKey{userID: uid, skillKey: skey}] = userSkillState{
+			mastery:    m.Mastery,
+			difficulty: clampDifficulty(m.Difficulty),
+		}
+	}
+	return userSet, states
+}
+
+func normalizeUsers(activeUserIDs []string, fallbackSet map[string]struct{}) []string {
+	seen := make(map[string]struct{})
+	var users []string
+	for _, uid := range activeUserIDs {
+		uid = strings.TrimSpace(uid)
+		if uid == "" {
+			continue
+		}
+		if _, ok := seen[uid]; ok {
+			continue
+		}
+		seen[uid] = struct{}{}
+		users = append(users, uid)
+	}
+	if len(users) == 0 && len(fallbackSet) > 0 {
+		for uid := range fallbackSet {
+			users = append(users, uid)
+		}
+	}
+	sort.Strings(users)
+	return users
+}
+
+func lookupState(states map[userSkillKey]userSkillState, userID, skillKey string) userSkillState {
+	if st, ok := states[userSkillKey{userID: userID, skillKey: skillKey}]; ok {
+		return st
+	}
+	return userSkillState{
+		mastery:    defaultMastery,
+		difficulty: defaultDifficulty,
+	}
+}
+
+func computeSkillAvgMastery(states map[userSkillKey]userSkillState, users []string, skillKey string) float64 {
+	if len(users) == 0 {
+		return defaultMastery
+	}
+	var sum float64
+	for _, uid := range users {
+		sum += lookupState(states, uid, skillKey).mastery
+	}
+	return sum / float64(len(users))
+}
+
+func selectWeakestActive(
+	candidates []candidateSkill,
+	users []string,
+	states map[userSkillKey]userSkillState,
+) TargetRecommendation {
+	if len(users) == 0 {
+		first := candidates[0]
+		return TargetRecommendation{
+			SkillKey:    first.key,
+			DisplayName: first.displayName,
+			Difficulty:  defaultDifficulty,
+			Reason:      "weakest_active",
+			AvgMastery:  defaultMastery,
+		}
+	}
+
+	var best TargetRecommendation
+	bestMin := math.Inf(1)
+	bestHasWeak := false
+	bestSet := false
+
+	for _, c := range candidates {
+		minM := math.Inf(1)
+		weakestUID := ""
+		weakestDiff := defaultDifficulty
+		var sumM float64
+
+		for _, uid := range users {
+			st := lookupState(states, uid, c.key)
+			sumM += st.mastery
+			if st.mastery < minM {
+				minM = st.mastery
+				weakestUID = uid
+				weakestDiff = st.difficulty
+			}
+		}
+
+		avgM := sumM / float64(len(users))
+		hasWeak := minM < weakThreshold
+
+		better := !bestSet ||
+			(hasWeak && !bestHasWeak) ||
+			(hasWeak == bestHasWeak && minM < bestMin) ||
+			(hasWeak == bestHasWeak && minM == bestMin && avgM < best.AvgMastery)
+
+		if better {
+			bestSet = true
+			bestHasWeak = hasWeak
+			bestMin = minM
+			best = TargetRecommendation{
+				SkillKey:     c.key,
+				DisplayName:  c.displayName,
+				Difficulty:   clampDifficulty(weakestDiff),
+				TargetUserID: weakestUID,
+				Reason:       "weakest_active",
+				AvgMastery:   avgM,
+			}
+		}
+	}
+	return best
+}
+
+func selectRotatingFocus(
+	candidates []candidateSkill,
+	users []string,
+	states map[userSkillKey]userSkillState,
+	turnIndex int,
+) TargetRecommendation {
+	if len(users) == 0 {
+		first := candidates[0]
+		return TargetRecommendation{
+			SkillKey:    first.key,
+			DisplayName: first.displayName,
+			Difficulty:  defaultDifficulty,
+			Reason:      "rotating_focus",
+			AvgMastery:  defaultMastery,
+		}
+	}
+
+	sorted := append([]string(nil), users...)
+	sort.Strings(sorted)
+	idx := turnIndex % len(sorted)
+	if idx < 0 {
+		idx += len(sorted)
+	}
+	focusUID := sorted[idx]
+
+	var chosen candidateSkill
+	chosenState := userSkillState{mastery: math.Inf(1), difficulty: defaultDifficulty}
+	for i, c := range candidates {
+		st := lookupState(states, focusUID, c.key)
+		if i == 0 || st.mastery < chosenState.mastery {
+			chosen = c
+			chosenState = st
+		}
+	}
+
+	return TargetRecommendation{
+		SkillKey:     chosen.key,
+		DisplayName:  chosen.displayName,
+		Difficulty:   clampDifficulty(chosenState.difficulty),
+		TargetUserID: focusUID,
+		Reason:       "rotating_focus",
+		AvgMastery:   computeSkillAvgMastery(states, sorted, chosen.key),
+	}
+}
+
+func selectGroupAverage(
+	candidates []candidateSkill,
+	users []string,
+	states map[userSkillKey]userSkillState,
+) TargetRecommendation {
+	if len(users) == 0 {
+		first := candidates[0]
+		return TargetRecommendation{
+			SkillKey:    first.key,
+			DisplayName: first.displayName,
+			Difficulty:  defaultDifficulty,
+			Reason:      "group_average",
+			AvgMastery:  defaultMastery,
+		}
+	}
+
+	var best TargetRecommendation
+	bestAvg := math.Inf(1)
+	bestSet := false
+
+	for _, c := range candidates {
+		var sumM float64
+		var sumDiff float64
+		for _, uid := range users {
+			st := lookupState(states, uid, c.key)
+			sumM += st.mastery
+			sumDiff += float64(st.difficulty)
+		}
+		avgM := sumM / float64(len(users))
+		roundedDiff := clampDifficulty(int(math.Round(sumDiff / float64(len(users)))))
+
+		if !bestSet || avgM < bestAvg {
+			bestSet = true
+			bestAvg = avgM
+			best = TargetRecommendation{
+				SkillKey:    c.key,
+				DisplayName: c.displayName,
+				Difficulty:  roundedDiff,
+				Reason:      "group_average",
+				AvgMastery:  avgM,
+			}
+		}
+	}
+	return best
+}
+
+func clampDifficulty(d int) int {
+	if d < 1 {
+		return 1
+	}
+	if d > 5 {
+		return 5
+	}
+	return d
+}

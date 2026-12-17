@@ -2,9 +2,12 @@ package server
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
+	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -16,6 +19,7 @@ import (
 
 	"github.com/amuhak/grind/internal/auth"
 	"github.com/amuhak/grind/internal/db"
+	"github.com/amuhak/grind/internal/library"
 	"github.com/amuhak/grind/internal/room"
 )
 
@@ -719,5 +723,504 @@ func TestSecurity_SSEDisconnectStorm(t *testing.T) {
 	rPres, rawPres := doReq(t, player, "POST", roomBase+"/presence", map[string]bool{"focused": true}, nil)
 	if rPres.StatusCode != http.StatusOK {
 		t.Fatalf("post-storm presence failed: %d %s", rPres.StatusCode, string(rawPres))
+	}
+}
+
+func doMultipartUpload(t *testing.T, c *http.Client, urlStr, fieldName, filename string, fileBytes []byte, fields map[string]string) (*http.Response, []byte) {
+	t.Helper()
+	var body bytes.Buffer
+	mw := multipart.NewWriter(&body)
+	fw, err := mw.CreateFormFile(fieldName, filename)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := fw.Write(fileBytes); err != nil {
+		t.Fatal(err)
+	}
+	for k, v := range fields {
+		if err := mw.WriteField(k, v); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := mw.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	req, err := http.NewRequest("POST", urlStr, &body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Content-Type", mw.FormDataContentType())
+	resp, err := c.Do(req)
+	if err != nil {
+		t.Fatalf("POST %s failed: %v", urlStr, err)
+	}
+	defer resp.Body.Close()
+	raw, err := io.ReadAll(resp.Body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return resp, raw
+}
+
+func TestSecurity_TailscaleFunnelMetaDoesNotExposeToken(t *testing.T) {
+	env := setupTestServer(t, false, room.Config{})
+
+	callMeta := func(remoteAddr string, headers map[string]string) (map[string]any, string) {
+		req := httptest.NewRequest("GET", "http://example.ts.net/api/r/"+env.roomID+"/meta", nil)
+		req.RemoteAddr = remoteAddr
+		for k, v := range headers {
+			req.Header.Set(k, v)
+		}
+		rec := httptest.NewRecorder()
+		env.srv.Handler().ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("GET /meta status=%d body=%s", rec.Code, rec.Body.String())
+		}
+		var out map[string]any
+		if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil {
+			t.Fatalf("unmarshal /meta: %v", err)
+		}
+		return out, rec.Body.String()
+	}
+
+	// 1. Tailscale Funnel proxies via loopback 127.0.0.1 with X-Forwarded-For -> MUST NOT get host or token.
+	funnelMeta, funnelRaw := callMeta("127.0.0.1:1234", map[string]string{
+		"X-Forwarded-For": "100.64.0.9",
+	})
+	if isHost, _ := funnelMeta["is_host"].(bool); isHost {
+		t.Fatalf("Tailscale Funnel X-Forwarded-For request from loopback MUST have is_host=false")
+	}
+	if _, hasTok := funnelMeta["agent_token"]; hasTok {
+		t.Fatalf("Tailscale Funnel caller received agent_token!")
+	}
+	if strings.Contains(funnelRaw, env.token) {
+		t.Fatalf("raw room token leaked in Tailscale Funnel /meta response: %s", funnelRaw)
+	}
+
+	// 2. RFC 7239 Forwarded header from loopback -> MUST NOT get host or token.
+	fwdMeta, fwdRaw := callMeta("[::1]:54321", map[string]string{
+		"Forwarded": "for=100.64.0.9;proto=https",
+	})
+	if isHost, _ := fwdMeta["is_host"].(bool); isHost {
+		t.Fatalf("Forwarded request from loopback MUST have is_host=false")
+	}
+	if strings.Contains(fwdRaw, env.token) {
+		t.Fatalf("raw room token leaked with Forwarded header: %s", fwdRaw)
+	}
+
+	// 3. Direct loopback without proxy forwarding headers SHOULD still be trusted as local host.
+	localMeta, _ := callMeta("127.0.0.1:1234", nil)
+	if isHost, _ := localMeta["is_host"].(bool); !isHost {
+		t.Fatalf("direct loopback caller expected is_host=true")
+	}
+	if tok, _ := localMeta["agent_token"].(string); tok != env.token {
+		t.Fatalf("direct loopback caller expected agent_token %q, got %q", env.token, tok)
+	}
+}
+
+func TestSecurity_PublicQuestionDTOStripsShortAnswerAndOrderingSecrets(t *testing.T) {
+	env := setupTestServer(t, false, room.Config{})
+	roomBase := env.ts.URL + "/api/r/" + env.roomID
+
+	player := newClientWithJar(t)
+	rJoin, _ := doReq(t, player, "POST", roomBase+"/join", map[string]string{"display_name": "SecLearner"}, nil)
+	if rJoin.StatusCode != http.StatusOK {
+		t.Fatalf("join failed: %d", rJoin.StatusCode)
+	}
+
+	// 1. Short-answer question: rubric & sample_answer & explanation MUST be stripped while ACTIVE/GRADING.
+	shortPayload := map[string]any{
+		"title":      "Short Answer Anti-Leak",
+		"skill":      "tcp_aimd",
+		"difficulty": 3,
+		"type":       "short_answer",
+		"timer_sec":  90,
+		"prompt":     "Why does AIMD converge to fairness?",
+		"rubric": []string{
+			"SECRET_RUBRIC_CRITERION_ALPHA",
+			"SECRET_RUBRIC_CRITERION_BETA",
+		},
+		"sample_answer": "SECRET_SAMPLE_ANSWER_STRING",
+		"grading_mode":  "ai",
+		"explanation":   "SECRET_SHORT_EXPLANATION",
+	}
+	rPush1, _ := doReq(t, &http.Client{}, "POST", roomBase+"/push", shortPayload, map[string]string{
+		"Authorization": "Bearer " + env.token,
+	})
+	if rPush1.StatusCode != http.StatusCreated {
+		t.Fatalf("push short_answer failed: %d", rPush1.StatusCode)
+	}
+
+	// Check /snapshot and /meta while ACTIVE
+	for _, ep := range []string{"/snapshot", "/meta"} {
+		_, raw := doReq(t, player, "GET", roomBase+ep, nil, nil)
+		for _, secret := range []string{
+			"SECRET_RUBRIC_CRITERION_ALPHA",
+			"SECRET_SAMPLE_ANSWER_STRING",
+			"SECRET_SHORT_EXPLANATION",
+			`"rubric"`,
+			`"sample_answer"`,
+		} {
+			if strings.Contains(string(raw), secret) {
+				t.Fatalf("ACTIVE %s leaked short_answer secret %q: %s", ep, secret, string(raw))
+			}
+		}
+	}
+
+	// Check SSE frame while ACTIVE and during GRADING
+	sseReq, _ := http.NewRequest("GET", roomBase+"/events", nil)
+	sseResp, err := player.Do(sseReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sseResp.Body.Close()
+	br := bufio.NewReader(sseResp.Body)
+	activeFrame := readNextSSEData(t, br)
+	for _, secret := range []string{"SECRET_RUBRIC_CRITERION_ALPHA", "SECRET_SAMPLE_ANSWER_STRING", "SECRET_SHORT_EXPLANATION"} {
+		if strings.Contains(activeFrame, secret) {
+			t.Fatalf("SSE ACTIVE leaked short_answer secret %q: %s", secret, activeFrame)
+		}
+	}
+
+	// Lock in answer -> transitions to GRADING (still MUST strip rubric/sample_answer/explanation!)
+	rLock1, _ := doReq(t, player, "POST", roomBase+"/lockin", map[string]any{"text": "Additive increase equal, multiplicative backoff proportional."}, nil)
+	if rLock1.StatusCode != http.StatusOK {
+		t.Fatalf("lockin short_answer failed: %d", rLock1.StatusCode)
+	}
+	gradingFrame := readNextSSEDataUntil(t, br, `"state":"GRADING"`)
+	for _, secret := range []string{"SECRET_RUBRIC_CRITERION_ALPHA", "SECRET_SAMPLE_ANSWER_STRING", "SECRET_SHORT_EXPLANATION"} {
+		if strings.Contains(gradingFrame, secret) {
+			t.Fatalf("SSE GRADING leaked short_answer secret %q: %s", secret, gradingFrame)
+		}
+	}
+
+	// Grade -> REVEALED: now rubric, sample_answer, explanation MUST be present!
+	var snapGrading struct {
+		Question struct {
+			ID int64 `json:"id"`
+		} `json:"question"`
+	}
+	_ = json.Unmarshal([]byte(gradingFrame), &snapGrading)
+	var meSnap struct {
+		Me struct {
+			ID string `json:"id"`
+		} `json:"me"`
+	}
+	_ = json.Unmarshal([]byte(gradingFrame), &meSnap)
+
+	rGrade, rawGrade := doReq(t, &http.Client{}, "POST", roomBase+"/grade", map[string]any{
+		"question_id": snapGrading.Question.ID,
+		"grades": []map[string]any{
+			{"user_id": meSnap.Me.ID, "score": 1.0, "feedback": "Spot on."},
+		},
+	}, map[string]string{"Authorization": "Bearer " + env.token})
+	if rGrade.StatusCode != http.StatusOK {
+		t.Fatalf("POST /grade failed: %d %s", rGrade.StatusCode, string(rawGrade))
+	}
+	revShortFrame := readNextSSEDataUntil(t, br, `"state":"REVEALED"`)
+	for _, expected := range []string{"SECRET_RUBRIC_CRITERION_ALPHA", "SECRET_SAMPLE_ANSWER_STRING", "SECRET_SHORT_EXPLANATION"} {
+		if !strings.Contains(revShortFrame, expected) {
+			t.Fatalf("REVEALED short_answer missing %q: %s", expected, revShortFrame)
+		}
+	}
+
+	// 2. Ordering question: correct_order & explanation MUST be stripped while ACTIVE, present after REVEALED.
+	orderPayload := map[string]any{
+		"title":      "Ordering Anti-Leak",
+		"skill":      "tcp_handshake",
+		"difficulty": 1,
+		"type":       "ordering",
+		"timer_sec":  60,
+		"prompt":     "Order handshake steps.",
+		"items": []map[string]string{
+			{"id": "step_one", "text": "SYN"},
+			{"id": "step_two", "text": "SYN-ACK"},
+			{"id": "step_three", "text": "ACK"},
+		},
+		"correct_order": []string{"step_one", "step_two", "step_three"},
+		"scoring":       "kendall",
+		"explanation":   "SECRET_ORDER_EXPLANATION",
+	}
+	rPush2, _ := doReq(t, &http.Client{}, "POST", roomBase+"/push", orderPayload, map[string]string{
+		"Authorization": "Bearer " + env.token,
+	})
+	if rPush2.StatusCode != http.StatusCreated {
+		t.Fatalf("push ordering failed: %d", rPush2.StatusCode)
+	}
+	rNext, _ := doReq(t, player, "POST", roomBase+"/force-next", `{}`, nil)
+	if rNext.StatusCode != http.StatusOK {
+		t.Fatalf("force-next failed: %d", rNext.StatusCode)
+	}
+	orderActiveFrame := readNextSSEDataUntil(t, br, `"Ordering Anti-Leak"`)
+	for _, secret := range []string{`"correct_order"`, "SECRET_ORDER_EXPLANATION"} {
+		if strings.Contains(orderActiveFrame, secret) {
+			t.Fatalf("SSE ACTIVE leaked ordering secret %q: %s", secret, orderActiveFrame)
+		}
+	}
+
+	rLock2, _ := doReq(t, player, "POST", roomBase+"/lockin", map[string]any{
+		"order": []string{"step_one", "step_two", "step_three"},
+	}, nil)
+	if rLock2.StatusCode != http.StatusOK {
+		t.Fatalf("lockin ordering failed: %d", rLock2.StatusCode)
+	}
+	orderRevFrame := readNextSSEDataUntil(t, br, `"state":"REVEALED"`)
+	if !strings.Contains(orderRevFrame, `"correct_order":["STEP_ONE","STEP_TWO","STEP_THREE"]`) ||
+		!strings.Contains(orderRevFrame, "SECRET_ORDER_EXPLANATION") {
+		t.Fatalf("REVEALED ordering missing correct_order or explanation: %s", orderRevFrame)
+	}
+}
+
+func TestSecurity_GuestUploadBlockedAndNonHostRequiresApproval(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "upload_sec.db")
+	database, err := db.Open(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = database.Close() })
+
+	authMgr, err := auth.NewManager(database)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mgr := room.NewManager(database, room.ManagerConfig{})
+	t.Cleanup(mgr.CloseAll)
+
+	srv, err := NewMulti(database, authMgr, mgr, Options{
+		Hosted:  true,
+		Library: &library.Store{RootDir: t.TempDir()},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ts := httptest.NewServer(srv.Handler())
+	t.Cleanup(ts.Close)
+
+	// Register Owner (host) and Peer (non-host registered user).
+	ownerClient := newClientWithJar(t)
+	rReg1, _ := doReq(t, ownerClient, "POST", ts.URL+"/api/auth/register", map[string]string{
+		"username": "roomowner", "password": "password123", "display_name": "Owner",
+	}, nil)
+	if rReg1.StatusCode != http.StatusCreated {
+		t.Fatalf("register owner failed: %d", rReg1.StatusCode)
+	}
+
+	peerClient := newClientWithJar(t)
+	rReg2, _ := doReq(t, peerClient, "POST", ts.URL+"/api/auth/register", map[string]string{
+		"username": "peeruser", "password": "password123", "display_name": "Peer",
+	}, nil)
+	if rReg2.StatusCode != http.StatusCreated {
+		t.Fatalf("register peer failed: %d", rReg2.StatusCode)
+	}
+
+	// Owner creates an agent-mode room with allow_guests=true, allow_guest_uploads=false.
+	rCreate, rawCreate := doReq(t, ownerClient, "POST", ts.URL+"/api/rooms", map[string]any{
+		"title":               "Upload Security Room",
+		"brain_mode":          "agent",
+		"allow_guests":        true,
+		"allow_guest_uploads": false,
+	}, nil)
+	if rCreate.StatusCode != http.StatusCreated {
+		t.Fatalf("create room failed: %d %s", rCreate.StatusCode, string(rawCreate))
+	}
+	var rm struct {
+		ID string `json:"id"`
+	}
+	_ = json.Unmarshal(rawCreate, &rm)
+	roomBase := ts.URL + "/api/r/" + rm.ID
+
+	// Owner fetches room token via /meta
+	_, rawMeta := doReq(t, ownerClient, "GET", roomBase+"/meta", nil, nil)
+	var metaResp struct {
+		AgentToken string `json:"agent_token"`
+	}
+	_ = json.Unmarshal(rawMeta, &metaResp)
+	if metaResp.AgentToken == "" {
+		t.Fatalf("owner missing agent_token in /meta")
+	}
+
+	// Push 2 questions so buffer == 2 (prevents need_question from masking source_added on /wait).
+	pushTestQuestion(t, roomBase, metaResp.AgentToken, 1)
+	pushTestQuestion(t, roomBase, metaResp.AgentToken, 2)
+
+	// Guest joins and attempts upload -> MUST be blocked with 403 Forbidden.
+	guestClient := newClientWithJar(t)
+	rGuestJoin, _ := doReq(t, guestClient, "POST", roomBase+"/join", map[string]string{"display_name": "GuestBob"}, nil)
+	if rGuestJoin.StatusCode != http.StatusOK {
+		t.Fatalf("guest join failed: %d", rGuestJoin.StatusCode)
+	}
+	rGuestUp, rawGuestUp := doMultipartUpload(t, guestClient, roomBase+"/sources", "file", "guest.txt", []byte("# Secret\nGuest content"), map[string]string{"tag": "notes"})
+	if rGuestUp.StatusCode != http.StatusForbidden {
+		t.Fatalf("guest upload expected 403 Forbidden, got %d body=%s", rGuestUp.StatusCode, string(rawGuestUp))
+	}
+
+	// Registered non-host peer joins and uploads -> allowed, but MUST be approved=false!
+	rPeerJoin, _ := doReq(t, peerClient, "POST", roomBase+"/join", `{}`, nil)
+	if rPeerJoin.StatusCode != http.StatusOK {
+		t.Fatalf("peer join failed: %d", rPeerJoin.StatusCode)
+	}
+	rPeerUp, rawPeerUp := doMultipartUpload(t, peerClient, roomBase+"/sources", "file", "peer_notes.txt", []byte("# Lecture 4\nCongestion avoidance uses AIMD."), map[string]string{"tag": "notes"})
+	if rPeerUp.StatusCode != http.StatusCreated {
+		t.Fatalf("peer upload failed: %d %s", rPeerUp.StatusCode, string(rawPeerUp))
+	}
+	var uploaded struct {
+		ID       string `json:"id"`
+		Approved bool   `json:"approved"`
+	}
+	_ = json.Unmarshal(rawPeerUp, &uploaded)
+	if uploaded.Approved {
+		t.Fatalf("non-host upload in agent mode MUST have approved=false")
+	}
+
+	// Non-host peer CANNOT self-approve via PATCH or /approve -> 403 Forbidden.
+	rPeerApp1, _ := doReq(t, peerClient, "POST", roomBase+"/sources/"+uploaded.ID+"/approve", `{}`, nil)
+	if rPeerApp1.StatusCode != http.StatusForbidden {
+		t.Fatalf("non-host /approve expected 403, got %d", rPeerApp1.StatusCode)
+	}
+	rPeerApp2, _ := doReq(t, peerClient, "PATCH", roomBase+"/sources/"+uploaded.ID, map[string]bool{"approved": true}, nil)
+	if rPeerApp2.StatusCode != http.StatusForbidden {
+		t.Fatalf("non-host PATCH approved=true expected 403, got %d", rPeerApp2.StatusCode)
+	}
+
+	// Agent MUST NOT be able to read unapproved source text or receive source_added on /wait.
+	rAgentGetUnapp, _ := doReq(t, &http.Client{}, "GET", roomBase+"/sources/"+uploaded.ID+"?format=text", nil, map[string]string{
+		"Authorization": "Bearer " + metaResp.AgentToken,
+	})
+	if rAgentGetUnapp.StatusCode != http.StatusForbidden {
+		t.Fatalf("agent GET unapproved source expected 403, got %d", rAgentGetUnapp.StatusCode)
+	}
+
+	// Host approves source -> agent receives source_added and can fetch ?format=text!
+	rHostApp, rawHostApp := doReq(t, ownerClient, "POST", roomBase+"/sources/"+uploaded.ID+"/approve", `{}`, nil)
+	if rHostApp.StatusCode != http.StatusOK {
+		t.Fatalf("host approve failed: %d %s", rHostApp.StatusCode, string(rawHostApp))
+	}
+
+	rWait, rawWait := doReq(t, &http.Client{}, "GET", roomBase+"/wait?timeout=1", nil, map[string]string{
+		"Authorization": "Bearer " + metaResp.AgentToken,
+	})
+	if rWait.StatusCode != http.StatusOK {
+		t.Fatalf("agent wait failed: %d %s", rWait.StatusCode, string(rawWait))
+	}
+	var waitRes room.WaitResult
+	_ = json.Unmarshal(rawWait, &waitRes)
+	if waitRes.Event != "source_added" || waitRes.SourceAdded == nil || waitRes.SourceAdded.SourceID != uploaded.ID {
+		t.Fatalf("expected source_added for %s after host approval, got %+v", uploaded.ID, waitRes)
+	}
+
+	rAgentGetApp, rawAgentText := doReq(t, &http.Client{}, "GET", roomBase+"/sources/"+uploaded.ID+"?format=text", nil, map[string]string{
+		"Authorization": "Bearer " + metaResp.AgentToken,
+	})
+	if rAgentGetApp.StatusCode != http.StatusOK || !strings.Contains(string(rawAgentText), "Congestion avoidance uses AIMD.") {
+		t.Fatalf("agent GET approved source text failed: %d %s", rAgentGetApp.StatusCode, string(rawAgentText))
+	}
+}
+
+func TestSecurity_HostedInviteCodeAndGuestDisabledRoom(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "hosted_sec.db")
+	database, err := db.Open(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = database.Close() })
+
+	authMgr, err := auth.NewManager(database)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mgr := room.NewManager(database, room.ManagerConfig{})
+	t.Cleanup(mgr.CloseAll)
+
+	srv, err := NewMulti(database, authMgr, mgr, Options{
+		Hosted:     true,
+		InviteCode: "CS3251-SECRET",
+		Library:    &library.Store{RootDir: t.TempDir()},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ts := httptest.NewServer(srv.Handler())
+	t.Cleanup(ts.Close)
+
+	// 1. Invite code enforcement on /api/auth/register
+	rNoInv, _ := doReq(t, &http.Client{}, "POST", ts.URL+"/api/auth/register", map[string]string{
+		"username": "alice", "password": "password123",
+	}, nil)
+	if rNoInv.StatusCode != http.StatusForbidden {
+		t.Fatalf("missing invite code expected 403, got %d", rNoInv.StatusCode)
+	}
+
+	rBadInv, _ := doReq(t, &http.Client{}, "POST", ts.URL+"/api/auth/register", map[string]string{
+		"username": "alice", "password": "password123", "invite_code": "WRONG",
+	}, nil)
+	if rBadInv.StatusCode != http.StatusForbidden {
+		t.Fatalf("wrong invite code expected 403, got %d", rBadInv.StatusCode)
+	}
+
+	// Weak password -> 400
+	rWeak, _ := doReq(t, &http.Client{}, "POST", ts.URL+"/api/auth/register", map[string]string{
+		"username": "alice", "password": "123", "invite_code": "CS3251-SECRET",
+	}, nil)
+	if rWeak.StatusCode != http.StatusBadRequest {
+		t.Fatalf("weak password expected 400, got %d", rWeak.StatusCode)
+	}
+
+	// Valid registration -> 201
+	alice := newClientWithJar(t)
+	rOk, _ := doReq(t, alice, "POST", ts.URL+"/api/auth/register", map[string]string{
+		"username": "alice", "password": "password123", "invite_code": "CS3251-SECRET",
+	}, nil)
+	if rOk.StatusCode != http.StatusCreated {
+		t.Fatalf("valid registration expected 201, got %d", rOk.StatusCode)
+	}
+
+	// Duplicate username -> 409
+	rDup, _ := doReq(t, &http.Client{}, "POST", ts.URL+"/api/auth/register", map[string]string{
+		"username": "Alice", "password": "password123", "invite_code": "CS3251-SECRET",
+	}, nil)
+	if rDup.StatusCode != http.StatusConflict {
+		t.Fatalf("duplicate username expected 409, got %d", rDup.StatusCode)
+	}
+
+	// 2. Guest-disabled room rejects anonymous /join with 403
+	rCreate, rawCreate := doReq(t, alice, "POST", ts.URL+"/api/rooms", map[string]any{
+		"title":        "Private Study Group",
+		"allow_guests": false,
+	}, nil)
+	if rCreate.StatusCode != http.StatusCreated {
+		t.Fatalf("create room failed: %d %s", rCreate.StatusCode, string(rawCreate))
+	}
+	var rm struct {
+		ID string `json:"id"`
+	}
+	_ = json.Unmarshal(rawCreate, &rm)
+
+	rGuestJoin, _ := doReq(t, newClientWithJar(t), "POST", ts.URL+"/api/r/"+rm.ID+"/join", map[string]string{
+		"display_name": "UninvitedGuest",
+	}, nil)
+	if rGuestJoin.StatusCode != http.StatusForbidden {
+		t.Fatalf("guest join to allow_guests=false room expected 403, got %d", rGuestJoin.StatusCode)
+	}
+
+	// 3. Another signed-in user (Bob) CAN join, but CANNOT patch settings or delete Alice's room.
+	bob := newClientWithJar(t)
+	rBobReg, _ := doReq(t, bob, "POST", ts.URL+"/api/auth/register", map[string]string{
+		"username": "bob", "password": "password123", "invite_code": "CS3251-SECRET",
+	}, nil)
+	if rBobReg.StatusCode != http.StatusCreated {
+		t.Fatalf("bob register failed: %d", rBobReg.StatusCode)
+	}
+	rBobJoin, _ := doReq(t, bob, "POST", ts.URL+"/api/r/"+rm.ID+"/join", `{}`, nil)
+	if rBobJoin.StatusCode != http.StatusOK {
+		t.Fatalf("bob join failed: %d", rBobJoin.StatusCode)
+	}
+	rBobPatch, _ := doReq(t, bob, "PATCH", ts.URL+"/api/rooms/"+rm.ID+"/settings", map[string]any{"title": "Hijacked"}, nil)
+	if rBobPatch.StatusCode != http.StatusForbidden {
+		t.Fatalf("non-owner PATCH settings expected 403, got %d", rBobPatch.StatusCode)
+	}
+	rBobDel, _ := doReq(t, bob, "DELETE", ts.URL+"/api/rooms/"+rm.ID, nil, nil)
+	if rBobDel.StatusCode != http.StatusForbidden {
+		t.Fatalf("non-owner DELETE room expected 403, got %d", rBobDel.StatusCode)
 	}
 }

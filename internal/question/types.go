@@ -68,9 +68,14 @@ type QuestionPayload struct {
 	ExactCount  int            `json:"exact_count,omitempty"`
 	Scoring     string         `json:"scoring,omitempty"`
 	Shuffle     *bool          `json:"shuffle,omitempty"`
-	Answer      *NumericAnswer `json:"answer,omitempty"`
-	Explanation string         `json:"explanation"`
-	SourceRef   string         `json:"source_ref,omitempty"`
+	Answer       *NumericAnswer `json:"answer,omitempty"`
+	Rubric       []string       `json:"rubric,omitempty"`
+	SampleAnswer string         `json:"sample_answer,omitempty"`
+	GradingMode  string         `json:"grading_mode,omitempty"` // "ai" | "self"
+	Items        []Option       `json:"items,omitempty"`
+	CorrectOrder []string       `json:"correct_order,omitempty"`
+	Explanation  string         `json:"explanation"`
+	SourceRef    string         `json:"source_ref,omitempty"`
 }
 
 // NumericHint exposes non-secret input formatting hints for numeric questions.
@@ -93,6 +98,8 @@ type PublicQuestionDTO struct {
 	Visual         *Visual      `json:"visual,omitempty"`
 	Options        []Option     `json:"options,omitempty"`
 	ExactCount     int          `json:"exact_count,omitempty"`
+	Items          []Option     `json:"items,omitempty"`
+	GradingMode    string       `json:"grading_mode,omitempty"`
 	NumericHint    *NumericHint `json:"numeric_hint,omitempty"`
 	SourceRef      string       `json:"source_ref,omitempty"`
 	IsSpacedReplay bool         `json:"is_spaced_replay"`
@@ -110,9 +117,12 @@ type RevealedNumericAnswer struct {
 // RevealedQuestionDTO is sent only after the room transitions to REVEALED.
 type RevealedQuestionDTO struct {
 	PublicQuestionDTO
-	Correct     []string               `json:"correct,omitempty"`
-	Answer      *RevealedNumericAnswer `json:"answer,omitempty"`
-	Explanation string                 `json:"explanation"`
+	Correct      []string               `json:"correct,omitempty"`
+	Answer       *RevealedNumericAnswer `json:"answer,omitempty"`
+	Rubric       []string               `json:"rubric,omitempty"`
+	SampleAnswer string                 `json:"sample_answer,omitempty"`
+	CorrectOrder []string               `json:"correct_order,omitempty"`
+	Explanation  string                 `json:"explanation"`
 }
 
 // ToPublicDTO returns an answer-stripped PublicQuestionDTO safe to send before reveal.
@@ -127,6 +137,7 @@ func (q *QuestionPayload) ToPublicDTO(id int64, seqNum int, isSpacedReplay bool)
 		TimerSec:       q.TimerSec,
 		Prompt:         q.Prompt,
 		ExactCount:     q.ExactCount,
+		GradingMode:    q.GradingMode,
 		SourceRef:      q.SourceRef,
 		IsSpacedReplay: isSpacedReplay,
 	}
@@ -137,6 +148,10 @@ func (q *QuestionPayload) ToPublicDTO(id int64, seqNum int, isSpacedReplay bool)
 	if len(q.Options) > 0 {
 		dto.Options = make([]Option, len(q.Options))
 		copy(dto.Options, q.Options)
+	}
+	if len(q.Items) > 0 {
+		dto.Items = make([]Option, len(q.Items))
+		copy(dto.Items, q.Items)
 	}
 	if q.Type == "numeric" && q.Answer != nil {
 		dto.NumericHint = &NumericHint{
@@ -151,11 +166,20 @@ func (q *QuestionPayload) ToPublicDTO(id int64, seqNum int, isSpacedReplay bool)
 func (q *QuestionPayload) ToRevealedDTO(id int64, seqNum int, isSpacedReplay bool) RevealedQuestionDTO {
 	dto := RevealedQuestionDTO{
 		PublicQuestionDTO: q.ToPublicDTO(id, seqNum, isSpacedReplay),
+		SampleAnswer:      q.SampleAnswer,
 		Explanation:       q.Explanation,
 	}
 	if len(q.Correct) > 0 {
 		dto.Correct = make([]string, len(q.Correct))
 		copy(dto.Correct, q.Correct)
+	}
+	if len(q.Rubric) > 0 {
+		dto.Rubric = make([]string, len(q.Rubric))
+		copy(dto.Rubric, q.Rubric)
+	}
+	if len(q.CorrectOrder) > 0 {
+		dto.CorrectOrder = make([]string, len(q.CorrectOrder))
+		copy(dto.CorrectOrder, q.CorrectOrder)
 	}
 	if q.Type == "numeric" && q.Answer != nil {
 		ans := &RevealedNumericAnswer{

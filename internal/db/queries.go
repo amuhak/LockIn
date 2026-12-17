@@ -8,7 +8,11 @@ import (
 	"fmt"
 	"strings"
 	"time"
+	"unicode"
 )
+
+// ErrConflict indicates a unique-constraint violation (e.g. duplicate username or room ID).
+var ErrConflict = errors.New("db: unique conflict")
 
 // Room represents a study room row in SQLite.
 type Room struct {
@@ -182,6 +186,67 @@ type MasteryRow struct {
 	UpdatedAt    int64   `json:"updated_at"`
 }
 
+// SourceRow represents an uploaded library source document in a room.
+type SourceRow struct {
+	ID             string  `json:"id"`
+	RoomID         string  `json:"room_id"`
+	Filename       string  `json:"filename"`
+	Tag            string  `json:"tag"`
+	SHA256         string  `json:"sha256"`
+	ByteSize       int64   `json:"byte_size"`
+	StoragePath    string  `json:"storage_path"`
+	Enabled        bool    `json:"enabled"`
+	Approved       bool    `json:"approved"`
+	UploadedBy     *string `json:"uploaded_by,omitempty"`
+	UploadedByName string  `json:"uploaded_by_name"`
+	CreatedAt      int64   `json:"created_at"`
+}
+
+// SourceChunkInput specifies a parsed document chunk to insert and FTS-index.
+type SourceChunkInput struct {
+	SkillKey string `json:"skill_key"`
+	PageRef  string `json:"page_ref"`
+	Heading  string `json:"heading"`
+	Content  string `json:"content"`
+}
+
+// SourceChunkRow represents a stored chunk from an uploaded source.
+type SourceChunkRow struct {
+	ID       int64  `json:"id"`
+	SourceID string `json:"source_id"`
+	RoomID   string `json:"room_id"`
+	SkillKey string `json:"skill_key"`
+	PageRef  string `json:"page_ref"`
+	Heading  string `json:"heading"`
+	Content  string `json:"content"`
+}
+
+// RoomSkillRow represents a canonical skill entry in a room's merge-only skill catalog.
+type RoomSkillRow struct {
+	RoomID      string `json:"room_id"`
+	SkillKey    string `json:"skill_key"`
+	DisplayName string `json:"display_name"`
+	CreatedAt   int64  `json:"created_at"`
+}
+
+// QuestionRevisionRow represents an audited regrade patch applied to a question.
+type QuestionRevisionRow struct {
+	ID                  int64  `json:"id"`
+	QuestionID          int64  `json:"question_id"`
+	OriginalPayloadJSON string `json:"original_payload_json"`
+	PatchedPayloadJSON  string `json:"patched_payload_json"`
+	Reason              string `json:"reason"`
+	ApprovedBy          string `json:"approved_by"`
+	CreatedAt           int64  `json:"created_at"`
+}
+
+// ExportQuestionRow bundles a revealed question with its clarify thread and optional user score for export.
+type ExportQuestionRow struct {
+	QuestionRow
+	Clarify   []ClarifyRow `json:"clarify"`
+	UserScore *float64     `json:"user_score,omitempty"`
+}
+
 func (d *DB) withTx(fn func(*sql.Tx) error) error {
 	tx, err := d.sql.Begin()
 	if err != nil {
@@ -276,6 +341,25 @@ func float64Ptr(nf sql.NullFloat64) *float64 {
 	return &v
 }
 
+func isUniqueConstraintErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := err.Error()
+	return strings.Contains(msg, "UNIQUE constraint failed") || strings.Contains(msg, "(2067)")
+}
+
+func checkRowsAffected(res sql.Result, op string) error {
+	n, err := res.RowsAffected()
+	if err != nil {
+		return fmt.Errorf("%s: rows affected: %w", op, err)
+	}
+	if n == 0 {
+		return fmt.Errorf("%s: %w", op, sql.ErrNoRows)
+	}
+	return nil
+}
+
 // GetOrCreateServerSecret returns the persisted 32-byte HMAC secret from the settings table,
 // generating and storing a new random secret on first run.
 func (d *DB) GetOrCreateServerSecret() ([]byte, error) {
@@ -320,26 +404,19 @@ func (d *DB) EnsureDefaultRoom(id, title, brainMode, agentTokenHash string) (*Ro
 	return d.GetRoom(id)
 }
 
-// GetRoom fetches a room by ID.
-func (d *DB) GetRoom(id string) (*Room, error) {
+func scanRoom(s rowScanner) (*Room, error) {
 	var r Room
 	var ownerID, agentTokenHash, llmConfig sql.NullString
 	var allowGuests, allowGuestUploads int
 	var currentQID, timerRemaining sql.NullInt64
 
-	err := d.sql.QueryRow(`
-		SELECT id, owner_id, title, brain_mode, target_policy, allow_guests,
-		       allow_guest_uploads, agent_token_hash, llm_config_json, state,
-		       current_q_id, timer_remaining, created_at
-		FROM rooms
-		WHERE id = ?`, id,
-	).Scan(
+	err := s.Scan(
 		&r.ID, &ownerID, &r.Title, &r.BrainMode, &r.TargetPolicy, &allowGuests,
 		&allowGuestUploads, &agentTokenHash, &llmConfig, &r.State,
 		&currentQID, &timerRemaining, &r.CreatedAt,
 	)
 	if err != nil {
-		return nil, fmt.Errorf("db.GetRoom: %w", err)
+		return nil, err
 	}
 
 	r.OwnerID = strPtr(ownerID)
@@ -350,6 +427,191 @@ func (d *DB) GetRoom(id string) (*Room, error) {
 	r.CurrentQID = int64Ptr(currentQID)
 	r.TimerRemaining = intPtr(timerRemaining)
 	return &r, nil
+}
+
+func scanRooms(rows *sql.Rows, op string) ([]Room, error) {
+	var out []Room
+	for rows.Next() {
+		r, err := scanRoom(rows)
+		if err != nil {
+			return nil, fmt.Errorf("%s: scan: %w", op, err)
+		}
+		out = append(out, *r)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("%s: rows: %w", op, err)
+	}
+	return out, nil
+}
+
+// GetRoom fetches a room by ID.
+func (d *DB) GetRoom(id string) (*Room, error) {
+	row := d.sql.QueryRow(`
+		SELECT id, owner_id, title, brain_mode, target_policy, allow_guests,
+		       allow_guest_uploads, agent_token_hash, llm_config_json, state,
+		       current_q_id, timer_remaining, created_at
+		FROM rooms
+		WHERE id = ?`, id,
+	)
+	r, err := scanRoom(row)
+	if err != nil {
+		return nil, fmt.Errorf("db.GetRoom: %w", err)
+	}
+	return r, nil
+}
+
+// CreateRoom inserts a new study room with sensible defaults and returns the stored row.
+func (d *DB) CreateRoom(r *Room) (*Room, error) {
+	if r == nil {
+		return nil, errors.New("db.CreateRoom: input is nil")
+	}
+	id := strings.TrimSpace(r.ID)
+	if id == "" {
+		suffix, err := randHex(6)
+		if err != nil {
+			return nil, fmt.Errorf("db.CreateRoom: rand: %w", err)
+		}
+		id = "rm_" + suffix
+	}
+	targetPolicy := strings.TrimSpace(r.TargetPolicy)
+	if targetPolicy == "" {
+		targetPolicy = "weakest_active"
+	}
+	brainMode := strings.TrimSpace(r.BrainMode)
+	if brainMode == "" {
+		brainMode = "agent"
+	}
+	state := strings.TrimSpace(r.State)
+	if state == "" {
+		state = "WAITING_FOR_Q"
+	}
+	createdAt := r.CreatedAt
+	if createdAt == 0 {
+		createdAt = time.Now().Unix()
+	}
+
+	_, err := d.sql.Exec(`
+		INSERT INTO rooms (
+			id, owner_id, title, brain_mode, target_policy, allow_guests,
+			allow_guest_uploads, agent_token_hash, llm_config_json, state,
+			current_q_id, timer_remaining, created_at
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		id, nullStrPtr(r.OwnerID), r.Title, brainMode, targetPolicy,
+		boolToInt(r.AllowGuests), boolToInt(r.AllowGuestUploads),
+		nullStrPtr(r.AgentTokenHash), nullStrPtr(r.LLMConfigJSON),
+		state, nullInt64Ptr(r.CurrentQID), nullIntPtr(r.TimerRemaining), createdAt,
+	)
+	if err != nil {
+		if isUniqueConstraintErr(err) {
+			return nil, fmt.Errorf("db.CreateRoom: %w", ErrConflict)
+		}
+		return nil, fmt.Errorf("db.CreateRoom: %w", err)
+	}
+	return d.GetRoom(id)
+}
+
+// ListRooms returns all rooms ordered newest first.
+func (d *DB) ListRooms() ([]Room, error) {
+	rows, err := d.sql.Query(`
+		SELECT id, owner_id, title, brain_mode, target_policy, allow_guests,
+		       allow_guest_uploads, agent_token_hash, llm_config_json, state,
+		       current_q_id, timer_remaining, created_at
+		FROM rooms
+		ORDER BY created_at DESC, rowid DESC`,
+	)
+	if err != nil {
+		return nil, fmt.Errorf("db.ListRooms: %w", err)
+	}
+	defer rows.Close()
+	return scanRooms(rows, "db.ListRooms")
+}
+
+// ListRoomsForUser returns rooms owned by or joined by userID ordered newest first.
+func (d *DB) ListRoomsForUser(userID string) ([]Room, error) {
+	rows, err := d.sql.Query(`
+		SELECT r.id, r.owner_id, r.title, r.brain_mode, r.target_policy, r.allow_guests,
+		       r.allow_guest_uploads, r.agent_token_hash, r.llm_config_json, r.state,
+		       r.current_q_id, r.timer_remaining, r.created_at
+		FROM rooms r
+		WHERE r.owner_id = ?
+		   OR EXISTS (
+		       SELECT 1 FROM room_members rm
+		       WHERE rm.room_id = r.id AND rm.user_id = ?
+		   )
+		ORDER BY r.created_at DESC, r.rowid DESC`, userID, userID,
+	)
+	if err != nil {
+		return nil, fmt.Errorf("db.ListRoomsForUser: %w", err)
+	}
+	defer rows.Close()
+	return scanRooms(rows, "db.ListRoomsForUser")
+}
+
+// UpdateRoomSettings applies partial settings updates to roomID and returns the updated Room.
+func (d *DB) UpdateRoomSettings(
+	roomID string,
+	title *string,
+	brainMode *string,
+	targetPolicy *string,
+	allowGuests *bool,
+	allowGuestUploads *bool,
+	agentTokenHash *string,
+	llmConfigJSON *string,
+) (*Room, error) {
+	var sets []string
+	var args []any
+
+	if title != nil {
+		sets = append(sets, "title = ?")
+		args = append(args, *title)
+	}
+	if brainMode != nil {
+		sets = append(sets, "brain_mode = ?")
+		args = append(args, *brainMode)
+	}
+	if targetPolicy != nil {
+		sets = append(sets, "target_policy = ?")
+		args = append(args, *targetPolicy)
+	}
+	if allowGuests != nil {
+		sets = append(sets, "allow_guests = ?")
+		args = append(args, boolToInt(*allowGuests))
+	}
+	if allowGuestUploads != nil {
+		sets = append(sets, "allow_guest_uploads = ?")
+		args = append(args, boolToInt(*allowGuestUploads))
+	}
+	if agentTokenHash != nil {
+		sets = append(sets, "agent_token_hash = ?")
+		args = append(args, nullStr(*agentTokenHash))
+	}
+	if llmConfigJSON != nil {
+		sets = append(sets, "llm_config_json = ?")
+		args = append(args, nullStr(*llmConfigJSON))
+	}
+
+	if len(sets) > 0 {
+		args = append(args, roomID)
+		query := "UPDATE rooms SET " + strings.Join(sets, ", ") + " WHERE id = ?"
+		res, err := d.sql.Exec(query, args...)
+		if err != nil {
+			return nil, fmt.Errorf("db.UpdateRoomSettings: %w", err)
+		}
+		if err := checkRowsAffected(res, "db.UpdateRoomSettings"); err != nil {
+			return nil, err
+		}
+	}
+
+	return d.GetRoom(roomID)
+}
+
+// DeleteRoom deletes a room by ID (cascading to questions, sources, and members).
+func (d *DB) DeleteRoom(roomID string) error {
+	res, err := d.sql.Exec(`DELETE FROM rooms WHERE id = ?`, roomID)
+	if err != nil {
+		return fmt.Errorf("db.DeleteRoom: %w", err)
+	}
+	return checkRowsAffected(res, "db.DeleteRoom")
 }
 
 // UpdateRoomState updates durable room lifecycle fields.
@@ -432,6 +694,79 @@ func scanUser(s rowScanner) (*User, error) {
 	return &u, nil
 }
 
+// CreateAccountUser inserts a registered non-guest account with a unique username.
+// Returns ErrConflict if an account with the same username (case-insensitive) already exists.
+func (d *DB) CreateAccountUser(username, displayName, passwordHash string) (*User, error) {
+	username = strings.TrimSpace(username)
+	if username == "" {
+		return nil, errors.New("db.CreateAccountUser: username must not be empty")
+	}
+	displayName = strings.TrimSpace(displayName)
+	if displayName == "" {
+		displayName = username
+	}
+
+	idSuffix, err := randHex(12)
+	if err != nil {
+		return nil, fmt.Errorf("db.CreateAccountUser: rand: %w", err)
+	}
+	id := "usr_" + idSuffix
+	now := time.Now().Unix()
+
+	err = d.withTx(func(tx *sql.Tx) error {
+		var exists int
+		err := tx.QueryRow(`SELECT 1 FROM users WHERE username = ? COLLATE NOCASE LIMIT 1`, username).Scan(&exists)
+		if err == nil {
+			return ErrConflict
+		}
+		if !errors.Is(err, sql.ErrNoRows) {
+			return err
+		}
+
+		_, err = tx.Exec(`
+			INSERT INTO users (id, username, display_name, password_hash, is_guest, created_at)
+			VALUES (?, ?, ?, ?, 0, ?)`,
+			id, username, displayName, nullStr(passwordHash), now,
+		)
+		if err != nil && isUniqueConstraintErr(err) {
+			return ErrConflict
+		}
+		return err
+	})
+	if err != nil {
+		return nil, fmt.Errorf("db.CreateAccountUser: %w", err)
+	}
+
+	u := username
+	var pwPtr *string
+	if passwordHash != "" {
+		pw := passwordHash
+		pwPtr = &pw
+	}
+	return &User{
+		ID:           id,
+		Username:     &u,
+		DisplayName:  displayName,
+		PasswordHash: pwPtr,
+		IsGuest:      false,
+		CreatedAt:    now,
+	}, nil
+}
+
+// GetUserByUsername fetches a registered user by username (case-insensitive).
+func (d *DB) GetUserByUsername(username string) (*User, error) {
+	row := d.sql.QueryRow(`
+		SELECT id, username, display_name, password_hash, is_guest, created_at
+		FROM users
+		WHERE username = ? COLLATE NOCASE`, strings.TrimSpace(username),
+	)
+	u, err := scanUser(row)
+	if err != nil {
+		return nil, fmt.Errorf("db.GetUserByUsername: %w", err)
+	}
+	return u, nil
+}
+
 // GetUser fetches a user by ID.
 func (d *DB) GetUser(id string) (*User, error) {
 	row := d.sql.QueryRow(`
@@ -504,12 +839,13 @@ func (d *DB) RebindSessionUser(tokenHash, newUserID string) error {
 	if err != nil {
 		return fmt.Errorf("db.RebindSessionUser: %w", err)
 	}
-	n, err := res.RowsAffected()
-	if err != nil {
-		return fmt.Errorf("db.RebindSessionUser: rows affected: %w", err)
-	}
-	if n == 0 {
-		return fmt.Errorf("db.RebindSessionUser: %w", sql.ErrNoRows)
+	return checkRowsAffected(res, "db.RebindSessionUser")
+}
+
+// DeleteSession deletes a persisted session by its token hash.
+func (d *DB) DeleteSession(tokenHash string) error {
+	if _, err := d.sql.Exec(`DELETE FROM sessions WHERE token_hash = ?`, tokenHash); err != nil {
+		return fmt.Errorf("db.DeleteSession: %w", err)
 	}
 	return nil
 }
@@ -697,6 +1033,21 @@ func (d *DB) GetQuestion(id int64) (*QuestionRow, error) {
 	return q, nil
 }
 
+func scanQuestionRows(rows *sql.Rows, op string) ([]QuestionRow, error) {
+	var out []QuestionRow
+	for rows.Next() {
+		q, err := scanQuestionRow(rows)
+		if err != nil {
+			return nil, fmt.Errorf("%s: scan: %w", op, err)
+		}
+		out = append(out, *q)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("%s: rows: %w", op, err)
+	}
+	return out, nil
+}
+
 // ListQuestionsByStatus returns questions in roomID matching status ordered by sequence/ID.
 func (d *DB) ListQuestionsByStatus(roomID, status string) ([]QuestionRow, error) {
 	rows, err := d.sql.Query(`
@@ -711,19 +1062,7 @@ func (d *DB) ListQuestionsByStatus(roomID, status string) ([]QuestionRow, error)
 		return nil, fmt.Errorf("db.ListQuestionsByStatus: %w", err)
 	}
 	defer rows.Close()
-
-	var out []QuestionRow
-	for rows.Next() {
-		q, err := scanQuestionRow(rows)
-		if err != nil {
-			return nil, fmt.Errorf("db.ListQuestionsByStatus: scan: %w", err)
-		}
-		out = append(out, *q)
-	}
-	if err := rows.Err(); err != nil {
-		return nil, fmt.Errorf("db.ListQuestionsByStatus: rows: %w", err)
-	}
-	return out, nil
+	return scanQuestionRows(rows, "db.ListQuestionsByStatus")
 }
 
 // MarkQuestionRevealed transitions a question's status to 'revealed'.
@@ -873,19 +1212,48 @@ func (d *DB) ListRevealedQuestions(roomID string, limit int) ([]QuestionRow, err
 		return nil, fmt.Errorf("db.ListRevealedQuestions: %w", err)
 	}
 	defer rows.Close()
+	return scanQuestionRows(rows, "db.ListRevealedQuestions")
+}
 
-	var out []QuestionRow
-	for rows.Next() {
-		q, err := scanQuestionRow(rows)
-		if err != nil {
-			return nil, fmt.Errorf("db.ListRevealedQuestions: scan: %w", err)
+// ListRoomQuestionsForExport returns revealed questions in roomID ordered by seq_num ASC, id ASC.
+// When missesOnly is true, it filters to questions with at least one submission (or userID's
+// submission when userID != "") having score < 1.0.
+func (d *DB) ListRoomQuestionsForExport(roomID string, missesOnly bool, userID string) ([]QuestionRow, error) {
+	var (
+		query strings.Builder
+		args  []any
+	)
+	query.WriteString(`
+		SELECT q.id, q.room_id, q.seq_num, q.status, q.skill_key, q.difficulty, q.q_type, q.title,
+		       q.payload_json, q.dedup_signature, q.is_spaced_replay, q.source_question_id, q.created_at
+		FROM questions q
+		WHERE q.room_id = ? AND q.status = 'revealed'`)
+	args = append(args, roomID)
+
+	if missesOnly {
+		if userID != "" {
+			query.WriteString(`
+		  AND EXISTS (
+		      SELECT 1 FROM submissions s
+		      WHERE s.question_id = q.id AND s.user_id = ? AND s.score IS NOT NULL AND s.score < 1.0
+		  )`)
+			args = append(args, userID)
+		} else {
+			query.WriteString(`
+		  AND EXISTS (
+		      SELECT 1 FROM submissions s
+		      WHERE s.question_id = q.id AND s.score IS NOT NULL AND s.score < 1.0
+		  )`)
 		}
-		out = append(out, *q)
 	}
-	if err := rows.Err(); err != nil {
-		return nil, fmt.Errorf("db.ListRevealedQuestions: rows: %w", err)
+	query.WriteString(` ORDER BY COALESCE(q.seq_num, q.id) ASC, q.id ASC`)
+
+	rows, err := d.sql.Query(query.String(), args...)
+	if err != nil {
+		return nil, fmt.Errorf("db.ListRoomQuestionsForExport: %w", err)
 	}
-	return out, nil
+	defer rows.Close()
+	return scanQuestionRows(rows, "db.ListRoomQuestionsForExport")
 }
 
 // UpsertSubmission stores or updates a player's draft/locked-in/graded submission.
@@ -1279,6 +1647,26 @@ func (d *DB) UpdateUserSkillMastery(userID, roomID, skillKey string, score float
 	return nil
 }
 
+func scanMasteryRows(rows *sql.Rows, op string) ([]MasteryRow, error) {
+	var out []MasteryRow
+	for rows.Next() {
+		var m MasteryRow
+		var missNote sql.NullString
+		if err := rows.Scan(
+			&m.UserID, &m.RoomID, &m.SkillKey, &m.Mastery, &m.Difficulty,
+			&m.ConsecHigh, &m.ConsecLow, &m.Attempts, &missNote, &m.UpdatedAt,
+		); err != nil {
+			return nil, fmt.Errorf("%s: scan: %w", op, err)
+		}
+		m.LastMissNote = strPtr(missNote)
+		out = append(out, m)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("%s: rows: %w", op, err)
+	}
+	return out, nil
+}
+
 // ListRoomMastery returns all per-user skill mastery rows for roomID.
 func (d *DB) ListRoomMastery(roomID string) ([]MasteryRow, error) {
 	rows, err := d.sql.Query(`
@@ -1292,24 +1680,23 @@ func (d *DB) ListRoomMastery(roomID string) ([]MasteryRow, error) {
 		return nil, fmt.Errorf("db.ListRoomMastery: %w", err)
 	}
 	defer rows.Close()
+	return scanMasteryRows(rows, "db.ListRoomMastery")
+}
 
-	var out []MasteryRow
-	for rows.Next() {
-		var m MasteryRow
-		var missNote sql.NullString
-		if err := rows.Scan(
-			&m.UserID, &m.RoomID, &m.SkillKey, &m.Mastery, &m.Difficulty,
-			&m.ConsecHigh, &m.ConsecLow, &m.Attempts, &missNote, &m.UpdatedAt,
-		); err != nil {
-			return nil, fmt.Errorf("db.ListRoomMastery: scan: %w", err)
-		}
-		m.LastMissNote = strPtr(missNote)
-		out = append(out, m)
+// ListUserCrossRoomMastery returns all skill mastery rows for userID across all rooms.
+func (d *DB) ListUserCrossRoomMastery(userID string) ([]MasteryRow, error) {
+	rows, err := d.sql.Query(`
+		SELECT user_id, room_id, skill_key, mastery, difficulty,
+		       consec_high, consec_low, attempts, last_miss_note, updated_at
+		FROM user_skill_mastery
+		WHERE user_id = ?
+		ORDER BY room_id ASC, skill_key ASC`, userID,
+	)
+	if err != nil {
+		return nil, fmt.Errorf("db.ListUserCrossRoomMastery: %w", err)
 	}
-	if err := rows.Err(); err != nil {
-		return nil, fmt.Errorf("db.ListRoomMastery: rows: %w", err)
-	}
-	return out, nil
+	defer rows.Close()
+	return scanMasteryRows(rows, "db.ListUserCrossRoomMastery")
 }
 
 const (
@@ -1431,4 +1818,551 @@ func (d *DB) MaxQuestionSeq(roomID string) (int64, error) {
 		return 0, fmt.Errorf("db.MaxQuestionSeq: %w", err)
 	}
 	return seq, nil
+}
+
+// UpdateSubmissionGrade updates the score and feedback for an existing submission.
+func (d *DB) UpdateSubmissionGrade(questionID int64, userID string, score float64, feedback string) error {
+	res, err := d.sql.Exec(`
+		UPDATE submissions
+		SET score = ?, feedback = ?
+		WHERE question_id = ? AND user_id = ?`,
+		score, nullStr(feedback), questionID, userID,
+	)
+	if err != nil {
+		return fmt.Errorf("db.UpdateSubmissionGrade: %w", err)
+	}
+	return checkRowsAffected(res, "db.UpdateSubmissionGrade")
+}
+
+// ApplyQuestionRevision atomically records an audited payload revision and updates the question row.
+func (d *DB) ApplyQuestionRevision(
+	questionID int64,
+	patchedPayloadJSON, title, skillKey string,
+	difficulty int,
+	dedupSig, reason, approvedBy string,
+) (*QuestionRevisionRow, error) {
+	now := time.Now().Unix()
+	var rev QuestionRevisionRow
+
+	err := d.withTx(func(tx *sql.Tx) error {
+		var (
+			origPayload string
+			origTitle   string
+			origSkill   sql.NullString
+			origDiff    sql.NullInt64
+			origDedup   string
+		)
+		err := tx.QueryRow(`
+			SELECT payload_json, title, skill_key, difficulty, dedup_signature
+			FROM questions
+			WHERE id = ?`, questionID,
+		).Scan(&origPayload, &origTitle, &origSkill, &origDiff, &origDedup)
+		if err != nil {
+			return err
+		}
+
+		res, err := tx.Exec(`
+			INSERT INTO question_revisions (
+				question_id, original_payload_json, patched_payload_json, reason, approved_by, created_at
+			) VALUES (?, ?, ?, ?, ?, ?)`,
+			questionID, origPayload, patchedPayloadJSON, reason, approvedBy, now,
+		)
+		if err != nil {
+			return err
+		}
+		revID, err := res.LastInsertId()
+		if err != nil {
+			return err
+		}
+
+		newTitle := origTitle
+		if title != "" {
+			newTitle = title
+		}
+		newSkill := origSkill
+		if skillKey != "" {
+			newSkill = sql.NullString{String: skillKey, Valid: true}
+		}
+		newDiff := origDiff
+		if difficulty > 0 {
+			newDiff = sql.NullInt64{Int64: int64(difficulty), Valid: true}
+		}
+		newDedup := origDedup
+		if dedupSig != "" {
+			newDedup = dedupSig
+		}
+
+		if _, err := tx.Exec(`
+			UPDATE questions
+			SET payload_json = ?, title = ?, skill_key = ?, difficulty = ?, dedup_signature = ?
+			WHERE id = ?`,
+			patchedPayloadJSON, newTitle, newSkill, newDiff, newDedup, questionID,
+		); err != nil {
+			return err
+		}
+
+		rev = QuestionRevisionRow{
+			ID:                  revID,
+			QuestionID:          questionID,
+			OriginalPayloadJSON: origPayload,
+			PatchedPayloadJSON:  patchedPayloadJSON,
+			Reason:              reason,
+			ApprovedBy:          approvedBy,
+			CreatedAt:           now,
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, fmt.Errorf("db.ApplyQuestionRevision: %w", err)
+	}
+	return &rev, nil
+}
+
+// ListQuestionRevisions returns all audited revisions for questionID in chronological order.
+func (d *DB) ListQuestionRevisions(questionID int64) ([]QuestionRevisionRow, error) {
+	rows, err := d.sql.Query(`
+		SELECT id, question_id, original_payload_json, patched_payload_json, reason, approved_by, created_at
+		FROM question_revisions
+		WHERE question_id = ?
+		ORDER BY id ASC`, questionID,
+	)
+	if err != nil {
+		return nil, fmt.Errorf("db.ListQuestionRevisions: %w", err)
+	}
+	defer rows.Close()
+
+	var out []QuestionRevisionRow
+	for rows.Next() {
+		var r QuestionRevisionRow
+		if err := rows.Scan(
+			&r.ID, &r.QuestionID, &r.OriginalPayloadJSON, &r.PatchedPayloadJSON,
+			&r.Reason, &r.ApprovedBy, &r.CreatedAt,
+		); err != nil {
+			return nil, fmt.Errorf("db.ListQuestionRevisions: scan: %w", err)
+		}
+		out = append(out, r)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("db.ListQuestionRevisions: rows: %w", err)
+	}
+	return out, nil
+}
+
+func scanSourceRow(s rowScanner) (*SourceRow, error) {
+	var src SourceRow
+	var enabled, approved int
+	var uploadedBy sql.NullString
+	err := s.Scan(
+		&src.ID, &src.RoomID, &src.Filename, &src.Tag, &src.SHA256,
+		&src.ByteSize, &src.StoragePath, &enabled, &approved,
+		&uploadedBy, &src.UploadedByName, &src.CreatedAt,
+	)
+	if err != nil {
+		return nil, err
+	}
+	src.Enabled = enabled != 0
+	src.Approved = approved != 0
+	src.UploadedBy = strPtr(uploadedBy)
+	return &src, nil
+}
+
+func scanSourceChunkRows(rows *sql.Rows, op string) ([]SourceChunkRow, error) {
+	var out []SourceChunkRow
+	for rows.Next() {
+		var c SourceChunkRow
+		if err := rows.Scan(
+			&c.ID, &c.SourceID, &c.RoomID, &c.SkillKey, &c.PageRef, &c.Heading, &c.Content,
+		); err != nil {
+			return nil, fmt.Errorf("%s: scan: %w", op, err)
+		}
+		out = append(out, c)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("%s: rows: %w", op, err)
+	}
+	return out, nil
+}
+
+// CreateSourceWithChunks inserts a source document and all of its chunks atomically.
+func (d *DB) CreateSourceWithChunks(src *SourceRow, chunks []SourceChunkInput) error {
+	if src == nil {
+		return errors.New("db.CreateSourceWithChunks: source is nil")
+	}
+	if strings.TrimSpace(src.ID) == "" {
+		suffix, err := randHex(12)
+		if err != nil {
+			return fmt.Errorf("db.CreateSourceWithChunks: rand: %w", err)
+		}
+		src.ID = "src_" + suffix
+	}
+	if strings.TrimSpace(src.Tag) == "" {
+		src.Tag = "notes"
+	}
+	if src.CreatedAt == 0 {
+		src.CreatedAt = time.Now().Unix()
+	}
+
+	err := d.withTx(func(tx *sql.Tx) error {
+		if _, err := tx.Exec(`
+			INSERT INTO sources (
+				id, room_id, filename, tag, sha256, byte_size, storage_path,
+				enabled, approved, uploaded_by, created_at
+			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			src.ID, src.RoomID, src.Filename, src.Tag, src.SHA256, src.ByteSize,
+			src.StoragePath, boolToInt(src.Enabled), boolToInt(src.Approved),
+			nullStrPtr(src.UploadedBy), src.CreatedAt,
+		); err != nil {
+			return err
+		}
+
+		if len(chunks) == 0 {
+			return nil
+		}
+
+		stmt, err := tx.Prepare(`
+			INSERT INTO source_chunks (source_id, room_id, skill_key, page_ref, heading, content)
+			VALUES (?, ?, ?, ?, ?, ?)`,
+		)
+		if err != nil {
+			return err
+		}
+		defer stmt.Close()
+
+		for _, c := range chunks {
+			if _, err := stmt.Exec(
+				src.ID, src.RoomID, nullStr(c.SkillKey), nullStr(c.PageRef), nullStr(c.Heading), c.Content,
+			); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		if isUniqueConstraintErr(err) {
+			return fmt.Errorf("db.CreateSourceWithChunks: %w", ErrConflict)
+		}
+		return fmt.Errorf("db.CreateSourceWithChunks: %w", err)
+	}
+	return nil
+}
+
+// ListRoomSources returns all sources uploaded to roomID ordered newest first.
+func (d *DB) ListRoomSources(roomID string) ([]SourceRow, error) {
+	rows, err := d.sql.Query(`
+		SELECT s.id, s.room_id, s.filename, s.tag, s.sha256, s.byte_size, s.storage_path,
+		       s.enabled, s.approved, s.uploaded_by, COALESCE(u.display_name, ''), s.created_at
+		FROM sources s
+		LEFT JOIN users u ON u.id = s.uploaded_by
+		WHERE s.room_id = ?
+		ORDER BY s.created_at DESC, s.rowid DESC`, roomID,
+	)
+	if err != nil {
+		return nil, fmt.Errorf("db.ListRoomSources: %w", err)
+	}
+	defer rows.Close()
+
+	var out []SourceRow
+	for rows.Next() {
+		src, err := scanSourceRow(rows)
+		if err != nil {
+			return nil, fmt.Errorf("db.ListRoomSources: scan: %w", err)
+		}
+		out = append(out, *src)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("db.ListRoomSources: rows: %w", err)
+	}
+	return out, nil
+}
+
+// GetSource fetches a single source scoped to roomID.
+func (d *DB) GetSource(roomID, sourceID string) (*SourceRow, error) {
+	row := d.sql.QueryRow(`
+		SELECT s.id, s.room_id, s.filename, s.tag, s.sha256, s.byte_size, s.storage_path,
+		       s.enabled, s.approved, s.uploaded_by, COALESCE(u.display_name, ''), s.created_at
+		FROM sources s
+		LEFT JOIN users u ON u.id = s.uploaded_by
+		WHERE s.room_id = ? AND s.id = ?`, roomID, sourceID,
+	)
+	src, err := scanSourceRow(row)
+	if err != nil {
+		return nil, fmt.Errorf("db.GetSource: %w", err)
+	}
+	return src, nil
+}
+
+// GetSourceBySHA256 fetches a source in roomID matching sha256Hex.
+func (d *DB) GetSourceBySHA256(roomID, sha256Hex string) (*SourceRow, error) {
+	row := d.sql.QueryRow(`
+		SELECT s.id, s.room_id, s.filename, s.tag, s.sha256, s.byte_size, s.storage_path,
+		       s.enabled, s.approved, s.uploaded_by, COALESCE(u.display_name, ''), s.created_at
+		FROM sources s
+		LEFT JOIN users u ON u.id = s.uploaded_by
+		WHERE s.room_id = ? AND s.sha256 = ?
+		LIMIT 1`, roomID, sha256Hex,
+	)
+	src, err := scanSourceRow(row)
+	if err != nil {
+		return nil, fmt.Errorf("db.GetSourceBySHA256: %w", err)
+	}
+	return src, nil
+}
+
+// UpdateSourceFlags toggles enabled and/or approved on a source in roomID.
+func (d *DB) UpdateSourceFlags(roomID, sourceID string, enabled *bool, approved *bool) (*SourceRow, error) {
+	var sets []string
+	var args []any
+
+	if enabled != nil {
+		sets = append(sets, "enabled = ?")
+		args = append(args, boolToInt(*enabled))
+	}
+	if approved != nil {
+		sets = append(sets, "approved = ?")
+		args = append(args, boolToInt(*approved))
+	}
+
+	if len(sets) > 0 {
+		args = append(args, roomID, sourceID)
+		query := "UPDATE sources SET " + strings.Join(sets, ", ") + " WHERE room_id = ? AND id = ?"
+		res, err := d.sql.Exec(query, args...)
+		if err != nil {
+			return nil, fmt.Errorf("db.UpdateSourceFlags: %w", err)
+		}
+		if err := checkRowsAffected(res, "db.UpdateSourceFlags"); err != nil {
+			return nil, err
+		}
+	}
+
+	return d.GetSource(roomID, sourceID)
+}
+
+// DeleteSource removes a source in roomID (cascading to source_chunks and FTS5).
+func (d *DB) DeleteSource(roomID, sourceID string) error {
+	res, err := d.sql.Exec(`DELETE FROM sources WHERE room_id = ? AND id = ?`, roomID, sourceID)
+	if err != nil {
+		return fmt.Errorf("db.DeleteSource: %w", err)
+	}
+	return checkRowsAffected(res, "db.DeleteSource")
+}
+
+// RoomStorageBytes returns the total byte size of all sources stored in roomID.
+func (d *DB) RoomStorageBytes(roomID string) (int64, error) {
+	var total int64
+	if err := d.sql.QueryRow(`SELECT COALESCE(SUM(byte_size), 0) FROM sources WHERE room_id = ?`, roomID).Scan(&total); err != nil {
+		return 0, fmt.Errorf("db.RoomStorageBytes: %w", err)
+	}
+	return total, nil
+}
+
+// GetSourceChunks returns all chunks belonging to sourceID ordered by insertion ID.
+func (d *DB) GetSourceChunks(sourceID string) ([]SourceChunkRow, error) {
+	rows, err := d.sql.Query(`
+		SELECT id, source_id, room_id, COALESCE(skill_key, ''), COALESCE(page_ref, ''),
+		       COALESCE(heading, ''), content
+		FROM source_chunks
+		WHERE source_id = ?
+		ORDER BY id ASC`, sourceID,
+	)
+	if err != nil {
+		return nil, fmt.Errorf("db.GetSourceChunks: %w", err)
+	}
+	defer rows.Close()
+	return scanSourceChunkRows(rows, "db.GetSourceChunks")
+}
+
+// ListChunksBySkill returns chunks in roomID tagged with skillKey from enabled & approved sources.
+func (d *DB) ListChunksBySkill(roomID, skillKey string, limit int) ([]SourceChunkRow, error) {
+	if limit <= 0 {
+		limit = 10
+	}
+	rows, err := d.sql.Query(`
+		SELECT sc.id, sc.source_id, sc.room_id, COALESCE(sc.skill_key, ''),
+		       COALESCE(sc.page_ref, ''), COALESCE(sc.heading, ''), sc.content
+		FROM source_chunks sc
+		JOIN sources s ON s.id = sc.source_id
+		WHERE sc.room_id = ?
+		  AND sc.skill_key = ?
+		  AND s.enabled = 1
+		  AND s.approved = 1
+		ORDER BY sc.id ASC
+		LIMIT ?`, roomID, skillKey, limit,
+	)
+	if err != nil {
+		return nil, fmt.Errorf("db.ListChunksBySkill: %w", err)
+	}
+	defer rows.Close()
+	return scanSourceChunkRows(rows, "db.ListChunksBySkill")
+}
+
+// ListChunksByTag returns chunks in roomID belonging to enabled & approved sources with tag.
+func (d *DB) ListChunksByTag(roomID, tag string, limit int) ([]SourceChunkRow, error) {
+	if limit <= 0 {
+		limit = 10
+	}
+	rows, err := d.sql.Query(`
+		SELECT sc.id, sc.source_id, sc.room_id, COALESCE(sc.skill_key, ''),
+		       COALESCE(sc.page_ref, ''), COALESCE(sc.heading, ''), sc.content
+		FROM source_chunks sc
+		JOIN sources s ON s.id = sc.source_id
+		WHERE sc.room_id = ?
+		  AND s.tag = ?
+		  AND s.enabled = 1
+		  AND s.approved = 1
+		ORDER BY sc.id ASC
+		LIMIT ?`, roomID, tag, limit,
+	)
+	if err != nil {
+		return nil, fmt.Errorf("db.ListChunksByTag: %w", err)
+	}
+	defer rows.Close()
+	return scanSourceChunkRows(rows, "db.ListChunksByTag")
+}
+
+// sanitizeFTSQuery extracts alphanumeric tokens and joins them as quoted FTS5 OR terms
+// so arbitrary punctuation or FTS operators in user input can never cause syntax errors.
+func sanitizeFTSQuery(query string) string {
+	const maxTokens = 32
+	var tokens []string
+	var cur strings.Builder
+
+	flush := func() {
+		if cur.Len() == 0 {
+			return
+		}
+		if len(tokens) < maxTokens {
+			tokens = append(tokens, `"`+cur.String()+`"`)
+		}
+		cur.Reset()
+	}
+
+	for _, r := range query {
+		if unicode.IsLetter(r) || unicode.IsDigit(r) {
+			cur.WriteRune(r)
+		} else {
+			flush()
+			if len(tokens) >= maxTokens {
+				break
+			}
+		}
+	}
+	flush()
+
+	return strings.Join(tokens, " OR ")
+}
+
+// SearchChunksFTS runs an FTS5 search scoped to enabled & approved sources in roomID.
+// Arbitrary punctuation in query is sanitized into quoted alphanumeric OR tokens.
+func (d *DB) SearchChunksFTS(roomID, query string, limit int) ([]SourceChunkRow, error) {
+	ftsExpr := sanitizeFTSQuery(query)
+	if ftsExpr == "" {
+		return nil, nil
+	}
+	if limit <= 0 {
+		limit = 10
+	}
+
+	rows, err := d.sql.Query(`
+		SELECT sc.id, sc.source_id, sc.room_id, COALESCE(sc.skill_key, ''),
+		       COALESCE(sc.page_ref, ''), COALESCE(sc.heading, ''), sc.content
+		FROM source_chunks_fts fts
+		JOIN source_chunks sc ON sc.id = fts.rowid
+		JOIN sources s ON s.id = sc.source_id
+		WHERE source_chunks_fts MATCH ?
+		  AND sc.room_id = ?
+		  AND s.enabled = 1
+		  AND s.approved = 1
+		ORDER BY bm25(source_chunks_fts) ASC, sc.id ASC
+		LIMIT ?`, ftsExpr, roomID, limit,
+	)
+	if err != nil {
+		return nil, fmt.Errorf("db.SearchChunksFTS: %w", err)
+	}
+	defer rows.Close()
+	return scanSourceChunkRows(rows, "db.SearchChunksFTS")
+}
+
+// UpsertRoomSkillsMergeOnly merges skills into room_skills without deleting or renaming skill_keys.
+func (d *DB) UpsertRoomSkillsMergeOnly(roomID string, skills []RoomSkillRow) error {
+	if len(skills) == 0 {
+		return nil
+	}
+	now := time.Now().Unix()
+	err := d.withTx(func(tx *sql.Tx) error {
+		for _, s := range skills {
+			key := strings.TrimSpace(s.SkillKey)
+			if key == "" {
+				continue
+			}
+			createdAt := s.CreatedAt
+			if createdAt == 0 {
+				createdAt = now
+			}
+			display := strings.TrimSpace(s.DisplayName)
+			if display == "" {
+				// Insert skill_key as fallback display_name for brand new rows without overwriting existing names.
+				if _, err := tx.Exec(`
+					INSERT INTO room_skills (room_id, skill_key, display_name, created_at)
+					VALUES (?, ?, ?, ?)
+					ON CONFLICT(room_id, skill_key) DO NOTHING`,
+					roomID, key, key, createdAt,
+				); err != nil {
+					return err
+				}
+				continue
+			}
+			if _, err := tx.Exec(`
+				INSERT INTO room_skills (room_id, skill_key, display_name, created_at)
+				VALUES (?, ?, ?, ?)
+				ON CONFLICT(room_id, skill_key) DO UPDATE SET
+					display_name = excluded.display_name
+				WHERE room_skills.display_name = room_skills.skill_key
+				   OR excluded.display_name != ''`,
+				roomID, key, display, createdAt,
+			); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		return fmt.Errorf("db.UpsertRoomSkillsMergeOnly: %w", err)
+	}
+	return nil
+}
+
+// ListRoomSkills returns the room's canonical skill catalog ordered by creation and key.
+func (d *DB) ListRoomSkills(roomID string) ([]RoomSkillRow, error) {
+	rows, err := d.sql.Query(`
+		SELECT room_id, skill_key, display_name, created_at
+		FROM room_skills
+		WHERE room_id = ?
+		ORDER BY created_at ASC, skill_key ASC`, roomID,
+	)
+	if err != nil {
+		return nil, fmt.Errorf("db.ListRoomSkills: %w", err)
+	}
+	defer rows.Close()
+
+	var out []RoomSkillRow
+	for rows.Next() {
+		var r RoomSkillRow
+		if err := rows.Scan(&r.RoomID, &r.SkillKey, &r.DisplayName, &r.CreatedAt); err != nil {
+			return nil, fmt.Errorf("db.ListRoomSkills: scan: %w", err)
+		}
+		out = append(out, r)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("db.ListRoomSkills: rows: %w", err)
+	}
+	return out, nil
+}
+
+// AssignChunkSkill updates the skill_key associated with a source chunk.
+func (d *DB) AssignChunkSkill(chunkID int64, skillKey string) error {
+	res, err := d.sql.Exec(`UPDATE source_chunks SET skill_key = ? WHERE id = ?`, nullStr(skillKey), chunkID)
+	if err != nil {
+		return fmt.Errorf("db.AssignChunkSkill: %w", err)
+	}
+	return checkRowsAffected(res, "db.AssignChunkSkill")
 }

@@ -5,6 +5,9 @@ grind
 *.db
 *.db-wal
 *.db-shm
+uploads/
+data/
+.env
 coverage.out
 node_modules/
 ejected-ui/

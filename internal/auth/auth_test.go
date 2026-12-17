@@ -227,3 +227,220 @@ func TestBearerTokenAndConstantTimeVerify(t *testing.T) {
 		t.Fatalf("expected VerifyBearer=false for empty expectedHash")
 	}
 }
+
+func TestHashAndVerifyPassword(t *testing.T) {
+	h1, err := HashPassword("correct-horse-battery-staple")
+	if err != nil {
+		t.Fatalf("HashPassword 1: %v", err)
+	}
+	h2, err := HashPassword("correct-horse-battery-staple")
+	if err != nil {
+		t.Fatalf("HashPassword 2: %v", err)
+	}
+	if h1 == h2 {
+		t.Fatalf("expected distinct random salts to produce distinct hashes: %q", h1)
+	}
+	if !strings.HasPrefix(h1, "$argon2id$v=19$m=65536,t=2,p=2$") {
+		t.Fatalf("unexpected PHC hash prefix: %q", h1)
+	}
+
+	ok, err := VerifyPassword("correct-horse-battery-staple", h1)
+	if err != nil || !ok {
+		t.Fatalf("VerifyPassword valid = (%v, %v), want (true, nil)", ok, err)
+	}
+
+	ok, err = VerifyPassword("wrong-password", h1)
+	if err != nil || ok {
+		t.Fatalf("VerifyPassword wrong = (%v, %v), want (false, nil)", ok, err)
+	}
+
+	malformed := []string{
+		"",
+		"not-a-hash",
+		"$argon2i$v=19$m=65536,t=2,p=2$c2FsdA$aGFzaA",
+		"$argon2id$v=18$m=65536,t=2,p=2$c2FsdA$aGFzaA",
+		"$argon2id$v=19$m=0,t=2,p=2$c2FsdA$aGFzaA",
+		"$argon2id$v=19$m=65536,t=2$c2FsdA$aGFzaA",
+		"$argon2id$v=19$m=65536,t=2,p=2$!!!$aGFzaA",
+		"$argon2id$v=19$m=65536,t=2,p=2$c2FsdA$!!!",
+		"$argon2id$v=19$m=65536,t=2,p=2$$aGFzaA",
+		"$argon2id$v=19$m=65536,t=2,p=2$c2FsdA$",
+	}
+	for _, mh := range malformed {
+		ok, err := VerifyPassword("correct-horse-battery-staple", mh)
+		if ok || err == nil {
+			t.Fatalf("expected VerifyPassword(%q) to fail with error, got (%v, %v)", mh, ok, err)
+		}
+	}
+}
+
+func TestValidateCredentialsInput(t *testing.T) {
+	u, d, err := ValidateCredentialsInput("  Alice_99  ", "", "supersecret1")
+	if err != nil {
+		t.Fatalf("ValidateCredentialsInput valid default display: %v", err)
+	}
+	if u != "alice_99" || d != "Alice_99" {
+		t.Fatalf("got (%q, %q), want (%q, %q)", u, d, "alice_99", "Alice_99")
+	}
+
+	u, d, err = ValidateCredentialsInput("bob.dev-1", "  Bob <Dev>  ", "supersecret1")
+	if !errors.Is(err, ErrWeakAuthInput) {
+		t.Fatalf("expected ErrWeakAuthInput for '<'/'>' in display name, got (%q, %q, %v)", u, d, err)
+	}
+
+	invalidCases := []struct {
+		name    string
+		user    string
+		display string
+		pass    string
+	}{
+		{"short username", "ab", "Ab", "supersecret1"},
+		{"long username", strings.Repeat("a", 33), "Alice", "supersecret1"},
+		{"bad username chars", "alice@home", "Alice", "supersecret1"},
+		{"control char display", "alice", "Al\x00ice", "supersecret1"},
+		{"long display", "alice", strings.Repeat("x", 41), "supersecret1"},
+		{"short password", "alice", "Alice", "short7"},
+		{"long password", "alice", "Alice", strings.Repeat("p", 129)},
+	}
+	for _, tc := range invalidCases {
+		if _, _, err := ValidateCredentialsInput(tc.user, tc.display, tc.pass); !errors.Is(err, ErrWeakAuthInput) {
+			t.Fatalf("%s: expected ErrWeakAuthInput, got %v", tc.name, err)
+		}
+	}
+}
+
+func TestRegisterAccount(t *testing.T) {
+	mgr, _ := setupAuthManager(t)
+
+	// Invite code required and mismatched
+	if _, err := mgr.RegisterAccount("alice", "Alice", "password123", "wrong", "INVITE-42"); !errors.Is(err, ErrInvalidInviteCode) {
+		t.Fatalf("expected ErrInvalidInviteCode on mismatch, got %v", err)
+	}
+	if _, err := mgr.RegisterAccount("alice", "Alice", "password123", "", "INVITE-42"); !errors.Is(err, ErrInvalidInviteCode) {
+		t.Fatalf("expected ErrInvalidInviteCode when missing, got %v", err)
+	}
+
+	// Weak password rejected even with valid invite code
+	if _, err := mgr.RegisterAccount("alice", "Alice", "short", "INVITE-42", "INVITE-42"); !errors.Is(err, ErrWeakAuthInput) {
+		t.Fatalf("expected ErrWeakAuthInput for weak password, got %v", err)
+	}
+
+	// Successful registration with invite code (trimmed)
+	u, err := mgr.RegisterAccount("  Alice_1 ", "", "password123", "  INVITE-42  ", "INVITE-42")
+	if err != nil {
+		t.Fatalf("RegisterAccount success: %v", err)
+	}
+	if u.Username == nil || *u.Username != "alice_1" {
+		t.Fatalf("unexpected username: %v", u.Username)
+	}
+	if u.DisplayName != "Alice_1" || u.IsGuest || u.PasswordHash == nil {
+		t.Fatalf("unexpected registered user fields: %+v", u)
+	}
+
+	// Duplicate username (case-insensitive) -> ErrUsernameTaken
+	if _, err := mgr.RegisterAccount("ALICE_1", "Alice Two", "password456", "INVITE-42", "INVITE-42"); !errors.Is(err, ErrUsernameTaken) {
+		t.Fatalf("expected ErrUsernameTaken on duplicate username, got %v", err)
+	}
+
+	// Open registration when requiredInviteCode is empty
+	u2, err := mgr.RegisterAccount("bob_2", "Bob", "password456", "", "")
+	if err != nil {
+		t.Fatalf("RegisterAccount open: %v", err)
+	}
+	if u2.Username == nil || *u2.Username != "bob_2" {
+		t.Fatalf("unexpected second user: %+v", u2)
+	}
+}
+
+func TestAuthenticatePassword(t *testing.T) {
+	mgr, d := setupAuthManager(t)
+
+	created, err := mgr.RegisterAccount("carol", "Carol", "correct-password-1", "", "")
+	if err != nil {
+		t.Fatalf("RegisterAccount: %v", err)
+	}
+
+	// Success with normalized username
+	got, err := mgr.AuthenticatePassword("  CAROL  ", "correct-password-1")
+	if err != nil {
+		t.Fatalf("AuthenticatePassword valid: %v", err)
+	}
+	if got.ID != created.ID {
+		t.Fatalf("got user ID %q, want %q", got.ID, created.ID)
+	}
+
+	// Wrong password
+	if _, err := mgr.AuthenticatePassword("carol", "wrong-password-1"); !errors.Is(err, ErrInvalidCredentials) {
+		t.Fatalf("expected ErrInvalidCredentials on wrong password, got %v", err)
+	}
+
+	// Unknown user
+	if _, err := mgr.AuthenticatePassword("nobody", "correct-password-1"); !errors.Is(err, ErrInvalidCredentials) {
+		t.Fatalf("expected ErrInvalidCredentials on unknown user, got %v", err)
+	}
+
+	// Account without password hash
+	noPassUser, err := d.CreateAccountUser("nopass", "NoPass", "")
+	if err != nil {
+		t.Fatalf("CreateAccountUser nopass: %v", err)
+	}
+	if noPassUser.PasswordHash != nil {
+		t.Fatalf("expected nil PasswordHash")
+	}
+	if _, err := mgr.AuthenticatePassword("nopass", "anything"); !errors.Is(err, ErrInvalidCredentials) {
+		t.Fatalf("expected ErrInvalidCredentials when PasswordHash is nil, got %v", err)
+	}
+}
+
+func TestClearDeviceCookie(t *testing.T) {
+	mgr, _ := setupAuthManager(t)
+
+	u, err := mgr.RegisterAccount("dave", "Dave", "dave-password-123", "", "")
+	if err != nil {
+		t.Fatalf("RegisterAccount: %v", err)
+	}
+
+	issueRec := httptest.NewRecorder()
+	issueReq := httptest.NewRequest(http.MethodPost, "https://example.com/auth/login", nil)
+	issueReq.Header.Set("X-Forwarded-Proto", "https")
+	if err := mgr.IssueDeviceCookie(issueRec, issueReq, u.ID, 24*time.Hour); err != nil {
+		t.Fatalf("IssueDeviceCookie: %v", err)
+	}
+	issuedCookie := issueRec.Result().Cookies()[0]
+
+	// Confirm session works before clearing
+	authReq := httptest.NewRequest(http.MethodGet, "https://example.com/me", nil)
+	authReq.AddCookie(issuedCookie)
+	if got, _, err := mgr.AuthenticateRequest(authReq); err != nil || got.ID != u.ID {
+		t.Fatalf("expected AuthenticateRequest to succeed before clear, got (%+v, %v)", got, err)
+	}
+
+	// Clear cookie and delete session
+	clearRec := httptest.NewRecorder()
+	clearReq := httptest.NewRequest(http.MethodPost, "https://example.com/auth/logout", nil)
+	clearReq.Header.Set("X-Forwarded-Proto", "https")
+	clearReq.AddCookie(issuedCookie)
+	mgr.ClearDeviceCookie(clearRec, clearReq)
+
+	clearedCookies := clearRec.Result().Cookies()
+	if len(clearedCookies) != 1 {
+		t.Fatalf("expected 1 cleared cookie, got %d", len(clearedCookies))
+	}
+	cc := clearedCookies[0]
+	if cc.Name != DeviceCookieName || cc.Value != "" || cc.MaxAge != -1 || !cc.Expires.Equal(time.Unix(0, 0).UTC()) || !cc.HttpOnly || cc.SameSite != http.SameSiteLaxMode || cc.Path != "/" || !cc.Secure {
+		t.Fatalf("unexpected cleared cookie attributes: %+v", cc)
+	}
+
+	// Subsequent AuthenticateRequest with the old cookie must fail because session row was deleted
+	if _, _, err := mgr.AuthenticateRequest(authReq); err == nil {
+		t.Fatalf("expected AuthenticateRequest to fail after ClearDeviceCookie deleted session")
+	}
+
+	// Calling ClearDeviceCookie without an existing cookie should still emit expired cookie without error
+	emptyRec := httptest.NewRecorder()
+	emptyReq := httptest.NewRequest(http.MethodPost, "http://localhost/auth/logout", nil)
+	mgr.ClearDeviceCookie(emptyRec, emptyReq)
+	if len(emptyRec.Result().Cookies()) != 1 || emptyRec.Result().Cookies()[0].MaxAge != -1 || emptyRec.Result().Cookies()[0].Secure {
+		t.Fatalf("unexpected cookie when clearing without prior cookie: %+v", emptyRec.Result().Cookies())
+	}
+}
