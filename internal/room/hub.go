@@ -1662,6 +1662,17 @@ func (h *Hub) PostClarify(userID string, qID int64, content string, isDispute bo
 		h.mu.Unlock()
 		return nil, ErrInvalidState
 	}
+	// Ask Why / disputes hand the canonical explanation to the agent/LLM and broadcast the reply,
+	// so they are only allowed once the target question has been revealed.
+	qRow, err := h.db.GetQuestion(targetQID)
+	if err != nil || qRow.RoomID != h.cfg.RoomID {
+		h.mu.Unlock()
+		return nil, ErrNotFound
+	}
+	if qRow.Status != "revealed" {
+		h.mu.Unlock()
+		return nil, fmt.Errorf("%w: ask why is only available after the question is revealed", ErrInvalidState)
+	}
 
 	uid := userID
 	row, err := h.db.InsertClarifyMessage(&db.ClarifyInput{

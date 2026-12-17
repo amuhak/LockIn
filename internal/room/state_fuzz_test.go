@@ -329,8 +329,12 @@ func executeFuzzStep(t *testing.T, h *Hub, st *fuzzExecState, step int, b byte) 
 		if uid != "" {
 			snap := h.Snapshot(uid)
 			if snap.Question != nil {
-				if _, err := h.PostClarify(uid, 0, fmt.Sprintf("Clarify step %d", step), alt%2 == 0); err != nil {
+				_, err := h.PostClarify(uid, 0, fmt.Sprintf("Clarify step %d", step), alt%2 == 0)
+				if snap.State == StateRevealed && err != nil {
 					t.Fatalf("step %d: PostClarify unexpected error: %v", step, err)
+				}
+				if snap.State != StateRevealed && !errors.Is(err, ErrInvalidState) {
+					t.Fatalf("step %d: PostClarify in %s must be rejected with ErrInvalidState, got %v", step, snap.State, err)
 				}
 			}
 		}
