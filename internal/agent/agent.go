@@ -18,6 +18,15 @@ func WrapUntrusted(label, content string) string {
 	return fmt.Sprintf("<untrusted_room_data source=%q>\n%s\n</untrusted_room_data>", label, safe)
 }
 
+// AgentMDURL returns the /agent.md URL scoped to roomID (the default room needs no ?room=).
+func AgentMDURL(baseURL, roomID string) string {
+	u := strings.TrimRight(baseURL, "/") + "/agent.md"
+	if roomID != "" && roomID != "default" {
+		u += "?room=" + url.QueryEscape(roomID)
+	}
+	return u
+}
+
 // BuildAgentPrompt renders the one-click copyable prompt for connecting a local
 // or remote coding agent (Claude Code, Antigravity, OpenCode, Codex) to a room.
 func BuildAgentPrompt(baseURL, roomID, roomToken string) string {
@@ -28,10 +37,7 @@ func BuildAgentPrompt(baseURL, roomID, roomToken string) string {
 	if roomToken == "" {
 		roomToken = "<ROOM_TOKEN>"
 	}
-	agentMDURL := base + "/agent.md"
-	if roomID != "" && roomID != "default" {
-		agentMDURL += "?room=" + url.QueryEscape(roomID)
-	}
+	agentMDURL := AgentMDURL(base, roomID)
 	return fmt.Sprintf(`You are running a live multiplayer study room using the course materials in this folder.
 1. Read the API contract, security rules, and question JSON schema at: %s
 2. Connect using ROOM_URL=%s/api/r/%s and Authorization: Bearer %s
@@ -209,8 +215,11 @@ func RenderAgentMD(baseURL, roomID string) string {
 	fmt.Fprintf(&b, "%s\n\n### Direct CLI Loop\n\n%sbash\n", fence, fence)
 	fmt.Fprintf(&b, "grind state --url %q --token \"$ROOM_TOKEN\"\n", roomURL)
 	fmt.Fprintf(&b, "grind push  --url %q --token \"$ROOM_TOKEN\" < question.json\n", roomURL)
-	fmt.Fprintf(&b, "grind wait  --url %q --token \"$ROOM_TOKEN\"\n", roomURL)
+	fmt.Fprintf(&b, "grind wait  --url %q --token \"$ROOM_TOKEN\" --timeout 55\n", roomURL)
 	fmt.Fprintf(&b, "grind reply --url %q --token \"$ROOM_TOKEN\" --q 12 \"Here is why...\"\n", roomURL)
+	fmt.Fprintf(&b, "grind grade --url %q --token \"$ROOM_TOKEN\" --q 42 --user u_abc --score 1.0 --feedback \"All rubric criteria covered.\"\n", roomURL)
+	fmt.Fprintf(&b, "grind regrade --url %q --token \"$ROOM_TOKEN\" --q 42 --reason \"Accept alternate convention\" --by host < patched_question.json\n", roomURL)
+	fmt.Fprintf(&b, "# --url and --token default to $GRIND_ROOM_URL and $GRIND_ROOM_TOKEN.\n")
 	fmt.Fprintf(&b, "%s\n\n### Direct HTTP / %scurl%s Examples\n\n%sbash\n", fence, bt, bt, fence)
 	fmt.Fprintf(&b, "# GET /state\n")
 	fmt.Fprintf(&b, "curl -sS -H \"Authorization: Bearer $ROOM_TOKEN\" %q\n\n", roomURL+"/state")
