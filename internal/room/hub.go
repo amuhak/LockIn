@@ -1185,10 +1185,6 @@ func (h *Hub) revealCurrentLocked() error {
 		return ErrInvalidState
 	}
 	qID := h.currentRow.ID
-	seq := int64(0)
-	if h.currentRow.SeqNum != nil {
-		seq = *h.currentRow.SeqNum
-	}
 
 	subs, err := h.db.ListSubmissionsForQuestion(qID)
 	if err != nil {
@@ -1217,7 +1213,6 @@ func (h *Hub) revealCurrentLocked() error {
 				if err := h.db.UpdateUserSkillMastery(sub.UserID, h.cfg.RoomID, h.currentRow.SkillKey, sc, missNote); err != nil {
 					return err
 				}
-				h.updateReviewScheduleLocked(qID, seq, h.currentRow.IsSpacedReplay, h.currentRow.SourceQuestionID, sc)
 			} else {
 				nonEmpty++
 			}
@@ -1267,16 +1262,61 @@ func (h *Hub) revealCurrentLocked() error {
 		if err := h.db.UpdateUserSkillMastery(sub.UserID, h.cfg.RoomID, h.currentRow.SkillKey, score, missNote); err != nil {
 			return err
 		}
-		h.updateReviewScheduleLocked(qID, seq, h.currentRow.IsSpacedReplay, h.currentRow.SourceQuestionID, score)
 	}
 
 	return h.finalizeRevealLocked(qID)
 }
 
+// updateReviewScheduleLocked applies a single per-submission grade that arrives outside the
+// reveal (late AI grades, self-grades, regrades). It can only reset the item to Leitner box 1
+// on a miss and never promotes: promotion is decided exactly once per reveal by
+// applyRevealScheduleLocked. Repeated resets are idempotent (due = seq + box-1 interval).
 func (h *Hub) updateReviewScheduleLocked(qID, seq int64, isReplay bool, sourceQID *int64, score float64) {
+	if score >= 1.0 {
+		return
+	}
+	target := qID
 	if isReplay && sourceQID != nil {
-		_ = h.db.AdvanceOrClearReviewSchedule(h.cfg.RoomID, *sourceQID, score >= 1.0, seq)
-	} else if score < 1.0 {
+		target = *sourceQID
+	}
+	_ = h.db.UpsertReviewSchedule(h.cfg.RoomID, target, seq)
+}
+
+// applyRevealScheduleLocked applies exactly one Leitner update per reveal from the aggregate of
+// all scored submissions: any miss (score < 1.0) enrolls/resets the item to box 1, and a replay
+// is promoted one box only if every scored submission was fully correct. Unscored submissions
+// (short answers still awaiting an AI grade or self-grade) are ignored; if nothing is scored the
+// schedule is left untouched.
+func (h *Hub) applyRevealScheduleLocked(qID int64) {
+	row := h.currentRow
+	if row == nil || row.ID != qID {
+		r, err := h.db.GetQuestion(qID)
+		if err != nil {
+			return
+		}
+		row = r
+	}
+	subs, err := h.db.ListSubmissionsForQuestion(qID)
+	if err != nil {
+		return
+	}
+	scored := 0
+	for _, s := range subs {
+		if s.Score != nil {
+			scored++
+		}
+	}
+	if scored == 0 {
+		return
+	}
+	allCorrect := aggregateAllCorrect(subs)
+	seq := int64(0)
+	if row.SeqNum != nil {
+		seq = *row.SeqNum
+	}
+	if row.IsSpacedReplay && row.SourceQuestionID != nil {
+		_ = h.db.SetReviewScheduleBox(h.cfg.RoomID, *row.SourceQuestionID, allCorrect, seq)
+	} else if !allCorrect {
 		_ = h.db.UpsertReviewSchedule(h.cfg.RoomID, qID, seq)
 	}
 }
@@ -1289,6 +1329,7 @@ func (h *Hub) finalizeRevealWithoutAIGradesLocked() error {
 }
 
 func (h *Hub) finalizeRevealLocked(qID int64) error {
+	h.applyRevealScheduleLocked(qID)
 	for _, pr := range h.players {
 		pr.votedNext = false
 	}
@@ -2106,36 +2147,9 @@ func (h *Hub) RegradeQuestion(qID int64, rawPatched []byte, reason, approvedBy s
 	}
 
 	if updatedRow.Status == "revealed" {
-		switch norm.QType {
-		case "single", "multiple", "numeric", "ordering":
-			subs, listErr := h.db.ListSubmissionsForQuestion(qID)
-			if listErr != nil {
-				h.mu.Unlock()
-				return nil, listErr
-			}
-			seq := int64(0)
-			if updatedRow.SeqNum != nil {
-				seq = *updatedRow.SeqNum
-			}
-			for _, sub := range subs {
-				score, feedback, gErr := question.Grade(norm.Payload, []byte(sub.AnswerJSON))
-				if gErr != nil {
-					continue
-				}
-				if err := h.db.UpdateSubmissionGrade(qID, sub.UserID, score, feedback); err != nil {
-					h.mu.Unlock()
-					return nil, err
-				}
-				missNote := ""
-				if score < 1.0 {
-					missNote = fmt.Sprintf("missed '%s'", norm.Title)
-				}
-				if err := h.db.UpdateUserSkillMastery(sub.UserID, h.cfg.RoomID, norm.Skill, score, missNote); err != nil {
-					h.mu.Unlock()
-					return nil, err
-				}
-				h.updateReviewScheduleLocked(qID, seq, updatedRow.IsSpacedReplay, updatedRow.SourceQuestionID, score)
-			}
+		if err := h.applyRegradeScoresLocked(existingRow, updatedRow, norm.QType, norm.Payload); err != nil {
+			h.mu.Unlock()
+			return nil, err
 		}
 	}
 
@@ -2169,6 +2183,85 @@ func (h *Hub) RegradeQuestion(qID int64, rawPatched []byte, reason, approvedBy s
 
 	deliverSSE(dispatches)
 	return rev, nil
+}
+
+// applyRegradeScoresLocked re-scores a revealed question after a payload revision and makes
+// mastery and the Leitner schedule reflect the corrected scores instead of stacking a second
+// attempt on top of the original one:
+//   - Mastery is rebuilt from the stored submission scores, so the regraded attempt replaces the
+//     original (attempts/streaks are not double-counted) and a skill change moves the attempt
+//     from the old skill to the new one (short_answer included).
+//   - Leitner promotion is never re-run; only a flip of the aggregate result is applied. A newly
+//     introduced miss resets the item to box 1; if a missed first-time question is now
+//     all-correct, the box-1 enrollment its own reveal created is removed (unless a later replay
+//     has touched it since).
+func (h *Hub) applyRegradeScoresLocked(oldRow, row *db.QuestionRow, qType string, pay *question.QuestionPayload) error {
+	subs, err := h.db.ListSubmissionsForQuestion(row.ID)
+	if err != nil {
+		return err
+	}
+	wasAllCorrect := aggregateAllCorrect(subs)
+	regraded := false
+	switch qType {
+	case "single", "multiple", "numeric", "ordering":
+		for i, sub := range subs {
+			score, feedback, gErr := question.Grade(pay, []byte(sub.AnswerJSON))
+			if gErr != nil {
+				continue
+			}
+			if err := h.db.UpdateSubmissionGrade(row.ID, sub.UserID, score, feedback); err != nil {
+				return err
+			}
+			sc := score
+			subs[i].Score = &sc
+			regraded = true
+		}
+	}
+
+	skillChanged := oldRow.SkillKey != row.SkillKey
+	if regraded || skillChanged {
+		seen := make(map[string]bool, len(subs))
+		for _, sub := range subs {
+			if sub.Score == nil || seen[sub.UserID] {
+				continue
+			}
+			seen[sub.UserID] = true
+			if err := h.db.RebuildUserSkillMastery(sub.UserID, h.cfg.RoomID, row.SkillKey); err != nil {
+				return err
+			}
+			if skillChanged {
+				if err := h.db.RebuildUserSkillMastery(sub.UserID, h.cfg.RoomID, oldRow.SkillKey); err != nil {
+					return err
+				}
+			}
+		}
+	}
+
+	if !regraded {
+		return nil
+	}
+	seq := int64(0)
+	if row.SeqNum != nil {
+		seq = *row.SeqNum
+	}
+	switch nowAllCorrect := aggregateAllCorrect(subs); {
+	case wasAllCorrect && !nowAllCorrect:
+		h.updateReviewScheduleLocked(row.ID, seq, row.IsSpacedReplay, row.SourceQuestionID, 0)
+	case !wasAllCorrect && nowAllCorrect && !row.IsSpacedReplay:
+		_ = h.db.ClearFreshReviewEnrollment(h.cfg.RoomID, row.ID, seq)
+	}
+	return nil
+}
+
+// aggregateAllCorrect reports whether every scored submission is fully correct (vacuously true
+// when nothing is scored).
+func aggregateAllCorrect(subs []db.SubmissionRow) bool {
+	for _, sub := range subs {
+		if sub.Score != nil && *sub.Score < 1.0 {
+			return false
+		}
+	}
+	return true
 }
 
 func (h *Hub) touchAgentHeartbeatLocked() bool {
