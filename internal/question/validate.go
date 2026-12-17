@@ -13,6 +13,7 @@ import (
 	"strconv"
 	"strings"
 	"unicode"
+	"unicode/utf8"
 )
 
 // ValidationError describes a single actionable validation failure on a question payload.
@@ -44,13 +45,22 @@ type NormalizedQuestion struct {
 	Difficulty     int
 	QType          string
 	Title          string
+	Warnings       []string
 }
 
 var (
-	boldMarkdownRe = regexp.MustCompile(`\*\*[^*]+\*\*`)
-	crossRefRe     = regexp.MustCompile(`(?i)\b(all\s+of\s+the\s+above|none\s+of\s+the\s+above|both\s+[a-f]\s+and\s+[a-f]|options?\s+[a-f]|choices?\s+[a-f]|[a-e]\s+and\s+[a-e])\b`)
-	numericLitRe   = regexp.MustCompile(`(?i)(?:^|[^a-z0-9_])([+-]?\d+(?:,\d{3})*(?:\.\d+)?(?:e[+-]?\d+)?)`)
-	svgEventRawRe  = regexp.MustCompile(`(?i)\son[a-z]+\s*=`)
+	emphasisLeakRe = regexp.MustCompile(
+		`\*\*[^*]+\*\*` +
+			`|__[^_]+__` +
+			`|(?:^|[^\w*])\*[^\s*](?:[^*]*[^\s*])?\*(?:$|[^\w*])` +
+			`|\b_[^\s_](?:[^_]*[^\s_])?_\b` +
+			`|(?is)<b(?:\s[^>]*)?>.*?\S.*?</b>` +
+			`|(?is)<strong(?:\s[^>]*)?>.*?\S.*?</strong>`,
+	)
+	crossRefRe      = regexp.MustCompile(`(?i)\b(?:(?:all|none)\s+of\s+(?:the\s+above|these)|both\s+[a-f]\s+(?:and|&)\s+[a-f]|neither\s+[a-f]\s+nor\s+[a-f]|(?:options?|choices?)\s+[a-f](?:\s*(?:[/,&]|and|or)\s*[a-f])*|[a-f](?:\s*,\s*[a-f])+\s*(?:,?\s*(?:and|or)\s+[a-f])?|[a-f]\s*(?:&|\band\b|\bor\b)\s*[a-f])\b`)
+	numericLitRe    = regexp.MustCompile(`(?i)(?:^|[^a-z0-9_])([+-]?\d+(?:,\d{3})*(?:\.\d+)?(?:e[+-]?\d+)?)`)
+	svgEventRawRe   = regexp.MustCompile(`(?i)\son[a-z]+\s*=`)
+	erCardinalityRe = regexp.MustCompile(`[|o}]{2}(?:--|\.\.)[|o{]{2}`)
 )
 
 var allowedMermaidHeaders = map[string]bool{
@@ -202,6 +212,14 @@ func validateAndNormalizeInternal(raw []byte, recent []DedupRecord, rng *rand.Ra
 		}}
 	}
 
+	var warnings []string
+	if w := checkChoiceLengthBias(&q); w != "" {
+		warnings = append(warnings, w)
+	}
+	if q.Visual != nil && q.Visual.Type != "" && q.Visual.Type != "text" && strings.TrimSpace(q.Visual.Alt) == "" {
+		warnings = append(warnings, "visual.alt missing for screen-reader accessibility")
+	}
+
 	return &NormalizedQuestion{
 		Payload:        &q,
 		CanonicalJSON:  canonical,
@@ -210,6 +228,7 @@ func validateAndNormalizeInternal(raw []byte, recent []DedupRecord, rng *rand.Ra
 		Difficulty:     q.Difficulty,
 		QType:          q.Type,
 		Title:          q.Title,
+		Warnings:       warnings,
 	}, nil
 }
 
@@ -447,23 +466,23 @@ func validateChoiceQuestion(q *QuestionPayload, rng *rand.Rand, allowShuffle boo
 		return errs
 	}
 
-	// Anti-leak check: reject markdown bold (**...**) present on >=1 correct option and 0 wrong options.
-	correctBold := 0
-	wrongBold := 0
+	// Anti-leak check: reject emphasis formatting present on >=1 correct option and 0 wrong options.
+	correctEmphasis := 0
+	wrongEmphasis := 0
 	for _, opt := range q.Options {
-		if boldMarkdownRe.MatchString(opt.Text) {
+		if emphasisLeakRe.MatchString(opt.Text) {
 			if correctSet[opt.ID] {
-				correctBold++
+				correctEmphasis++
 			} else {
-				wrongBold++
+				wrongEmphasis++
 			}
 		}
 	}
-	if correctBold >= 1 && wrongBold == 0 {
+	if correctEmphasis >= 1 && wrongEmphasis == 0 {
 		errs = append(errs, ValidationError{
 			Field:   "options",
 			Code:    "answer_leak",
-			Message: "markdown bold formatting (**...**) appears in correct option(s) but in none of the incorrect options",
+			Message: "emphasis formatting (markdown or HTML) appears in correct option(s) but in none of the incorrect options",
 		})
 		return errs
 	}
@@ -707,14 +726,7 @@ func validateOrdering(q *QuestionPayload, rng *rand.Rand, allowShuffle bool) []V
 	}
 
 	if allowShuffle && (q.Shuffle == nil || *q.Shuffle) {
-		swap := func(i, j int) {
-			q.Items[i], q.Items[j] = q.Items[j], q.Items[i]
-		}
-		if rng != nil {
-			rng.Shuffle(len(q.Items), swap)
-		} else {
-			rand.Shuffle(len(q.Items), swap)
-		}
+		shuffleOrderingAndRemap(q, rng)
 		t := true
 		q.Shuffle = &t
 	}
@@ -755,6 +767,87 @@ func shuffleOptionsAndRemap(q *QuestionPayload, rng *rand.Rand) {
 	slices.Sort(q.Correct)
 }
 
+func shuffleOrderingAndRemap(q *QuestionPayload, rng *rand.Rand) {
+	swap := func(i, j int) {
+		q.Items[i], q.Items[j] = q.Items[j], q.Items[i]
+	}
+	for attempt := 0; attempt < 16; attempt++ {
+		if rng != nil {
+			rng.Shuffle(len(q.Items), swap)
+		} else {
+			rand.Shuffle(len(q.Items), swap)
+		}
+		if len(q.Items) < 2 || !itemsMatchCorrectOrder(q.Items, q.CorrectOrder) {
+			break
+		}
+	}
+	if len(q.Items) >= 2 && itemsMatchCorrectOrder(q.Items, q.CorrectOrder) {
+		q.Items[0], q.Items[1] = q.Items[1], q.Items[0]
+	}
+
+	oldToNew := make(map[string]string, len(q.Items))
+	for i := range q.Items {
+		newID := string(rune('A' + i))
+		oldToNew[q.Items[i].ID] = newID
+		q.Items[i].ID = newID
+	}
+	for i, oldID := range q.CorrectOrder {
+		q.CorrectOrder[i] = oldToNew[oldID]
+	}
+}
+
+func itemsMatchCorrectOrder(items []Option, correctOrder []string) bool {
+	if len(items) != len(correctOrder) {
+		return false
+	}
+	for i := range items {
+		if items[i].ID != correctOrder[i] {
+			return false
+		}
+	}
+	return true
+}
+
+func checkChoiceLengthBias(q *QuestionPayload) string {
+	if (q.Type != "single" && q.Type != "multiple") || len(q.Options) < 3 {
+		return ""
+	}
+	correctSet := make(map[string]bool, len(q.Correct))
+	for _, cid := range q.Correct {
+		correctSet[cid] = true
+	}
+	var correctSum, correctCount int
+	var wrongLens []int
+	for _, opt := range q.Options {
+		n := utf8.RuneCountInString(opt.Text)
+		if correctSet[opt.ID] {
+			correctSum += n
+			correctCount++
+		} else {
+			wrongLens = append(wrongLens, n)
+		}
+	}
+	if correctCount == 0 || len(wrongLens) == 0 {
+		return ""
+	}
+	sort.Ints(wrongLens)
+	var medianWrong float64
+	m := len(wrongLens)
+	if m%2 == 1 {
+		medianWrong = float64(wrongLens[m/2])
+	} else {
+		medianWrong = float64(wrongLens[m/2-1]+wrongLens[m/2]) / 2.0
+	}
+	if medianWrong < 8 {
+		return ""
+	}
+	avgCorrect := float64(correctSum) / float64(correctCount)
+	if avgCorrect > 2.2*medianWrong {
+		return "correct option(s) are noticeably longer than distractors"
+	}
+	return ""
+}
+
 func validateVisual(v *Visual) []ValidationError {
 	if v.Content == "" {
 		return []ValidationError{{
@@ -783,6 +876,13 @@ func validateVisual(v *Visual) []ValidationError {
 				Field:   "visual.content",
 				Code:    "invalid_mermaid_header",
 				Message: "mermaid diagram must begin with a valid diagram header (flowchart, graph, sequenceDiagram, stateDiagram, stateDiagram-v2, classDiagram, erDiagram, xychart-beta)",
+			}}
+		}
+		if err := hasBalancedMermaidBrackets(v.Content, fields[0]); err != nil {
+			return []ValidationError{{
+				Field:   "visual.content",
+				Code:    "invalid_mermaid_syntax",
+				Message: err.Error(),
 			}}
 		}
 		return nil
@@ -829,6 +929,64 @@ func hasBalancedLatexDollars(s string) bool {
 		i++
 	}
 	return !inSingle && !inDouble
+}
+
+func hasBalancedMermaidBrackets(content string, header string) error {
+	scanText := content
+	if header == "erDiagram" {
+		// ER relationship cardinality markers (e.g. ||--o{, }|..|{) legitimately use asymmetric braces.
+		scanText = erCardinalityRe.ReplaceAllString(scanText, " ")
+	}
+	inQuote := false
+	stack := make([]byte, 0, 16)
+	for i := 0; i < len(scanText); i++ {
+		ch := scanText[i]
+		if inQuote {
+			if ch == '\\' && i+1 < len(scanText) {
+				i++
+				continue
+			}
+			if ch == '"' {
+				inQuote = false
+			}
+			continue
+		}
+		if ch == '%' && i+1 < len(scanText) && scanText[i+1] == '%' {
+			for i < len(scanText) && scanText[i] != '\n' {
+				i++
+			}
+			continue
+		}
+		if ch == '"' {
+			inQuote = true
+			continue
+		}
+		switch ch {
+		case '(', '[', '{':
+			stack = append(stack, ch)
+		case ')', ']', '}':
+			var wantOpen byte
+			switch ch {
+			case ')':
+				wantOpen = '('
+			case ']':
+				wantOpen = '['
+			case '}':
+				wantOpen = '{'
+			}
+			if len(stack) == 0 {
+				return fmt.Errorf("unmatched closing %q in mermaid diagram", ch)
+			}
+			if stack[len(stack)-1] != wantOpen {
+				return fmt.Errorf("mismatched %q (expected closing for %q) in mermaid diagram", ch, stack[len(stack)-1])
+			}
+			stack = stack[:len(stack)-1]
+		}
+	}
+	if len(stack) > 0 {
+		return fmt.Errorf("unclosed %q in mermaid diagram", stack[len(stack)-1])
+	}
+	return nil
 }
 
 func validateSafeSVG(raw string) error {

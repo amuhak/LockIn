@@ -3,6 +3,7 @@ package db
 import (
 	"database/sql"
 	"errors"
+	"fmt"
 	"math"
 	"path/filepath"
 	"strings"
@@ -1054,5 +1055,203 @@ func TestRegradeRevisionsAndExport(t *testing.T) {
 	bobMisses, err := d.ListRoomQuestionsForExport("r1", true, u2.ID)
 	if err != nil || len(bobMisses) != 1 || bobMisses[0].ID != q2ID {
 		t.Fatalf("expected q2 miss for Bob, got (%+v, %v)", bobMisses, err)
+	}
+}
+
+func TestRebuildUserSkillMasteryAndReviewBox(t *testing.T) {
+	d := openTestDB(t)
+	if _, err := d.EnsureDefaultRoom("r1", "Room 1", "hybrid", ""); err != nil {
+		t.Fatalf("EnsureDefaultRoom: %v", err)
+	}
+	u, err := d.CreateUser("Alice", false)
+	if err != nil {
+		t.Fatalf("CreateUser: %v", err)
+	}
+
+	insertRevealed := func(skill, title string) int64 {
+		qID, err := d.InsertQuestion(&QuestionInput{
+			RoomID: "r1", SkillKey: skill, Difficulty: 2, QType: "numeric",
+			Title: title, PayloadJSON: `{"answer":1}`, DedupSignature: title,
+		})
+		if err != nil {
+			t.Fatalf("InsertQuestion(%s): %v", title, err)
+		}
+		if _, err := d.PopNextBufferedQuestion("r1"); err != nil {
+			t.Fatalf("PopNext(%s): %v", title, err)
+		}
+		if err := d.MarkQuestionRevealed(qID); err != nil {
+			t.Fatalf("Reveal(%s): %v", title, err)
+		}
+		return qID
+	}
+
+	q1ID := insertRevealed("tcp", "Slow Start")
+	q2ID := insertRevealed("tcp", "AIMD")
+	q3ID := insertRevealed("tcp", "Fast Recovery")
+
+	zero, one := 0.0, 1.0
+	if err := d.UpsertSubmission(&SubmissionInput{QuestionID: q1ID, UserID: u.ID, AnswerJSON: `{"v":0}`, IsLockedIn: true, Score: &zero}); err != nil {
+		t.Fatalf("sub q1: %v", err)
+	}
+	if err := d.UpdateUserSkillMastery(u.ID, "r1", "tcp", 0.0, "missed 'Slow Start'"); err != nil {
+		t.Fatalf("mastery q1: %v", err)
+	}
+	if err := d.UpsertSubmission(&SubmissionInput{QuestionID: q2ID, UserID: u.ID, AnswerJSON: `{"v":1}`, IsLockedIn: true, Score: &one}); err != nil {
+		t.Fatalf("sub q2: %v", err)
+	}
+	if err := d.UpdateUserSkillMastery(u.ID, "r1", "tcp", 1.0, ""); err != nil {
+		t.Fatalf("mastery q2: %v", err)
+	}
+	if err := d.UpsertSubmission(&SubmissionInput{QuestionID: q3ID, UserID: u.ID, AnswerJSON: `{"v":0}`, IsLockedIn: true, Score: &zero}); err != nil {
+		t.Fatalf("sub q3: %v", err)
+	}
+	if err := d.UpdateUserSkillMastery(u.ID, "r1", "tcp", 0.0, "missed 'Fast Recovery'"); err != nil {
+		t.Fatalf("mastery q3: %v", err)
+	}
+
+	// Regrade Q3 from 0.0 -> 1.0 AND move Q2 from "tcp" -> "congestion".
+	if err := d.UpdateSubmissionGrade(q3ID, u.ID, 1.0, "Upheld dispute"); err != nil {
+		t.Fatalf("UpdateSubmissionGrade q3: %v", err)
+	}
+	if _, err := d.ApplyQuestionRevision(q2ID, `{"answer":1}`, "AIMD", "congestion", 2, "AIMD", "retag skill", "agent"); err != nil {
+		t.Fatalf("ApplyQuestionRevision q2: %v", err)
+	}
+
+	if err := d.RebuildUserSkillMastery(u.ID, "r1", "tcp"); err != nil {
+		t.Fatalf("RebuildUserSkillMastery(tcp): %v", err)
+	}
+	if err := d.RebuildUserSkillMastery(u.ID, "r1", "congestion"); err != nil {
+		t.Fatalf("RebuildUserSkillMastery(congestion): %v", err)
+	}
+
+	rows, err := d.ListRoomMastery("r1")
+	if err != nil || len(rows) != 2 {
+		t.Fatalf("ListRoomMastery = (%+v, %v), want 2 rows", rows, err)
+	}
+	bySkill := make(map[string]MasteryRow, len(rows))
+	for _, r := range rows {
+		bySkill[r.SkillKey] = r
+	}
+
+	// "congestion" has 1 submission (Q2=1.0): m=0.475, diff=2, attempts=1, consecHigh=1, no miss note.
+	cong := bySkill["congestion"]
+	if math.Abs(cong.Mastery-0.475) > 1e-9 || cong.Difficulty != 2 || cong.Attempts != 1 || cong.ConsecHigh != 1 || cong.LastMissNote != nil {
+		t.Fatalf("unexpected rebuilt congestion mastery: %+v", cong)
+	}
+
+	// "tcp" has 2 submissions (Q1=0.0, Q3=1.0):
+	// step 1 (0.0): m=0.225 <= 0.35 -> diff 2->1, consecLow=0
+	// step 2 (1.0): m=0.75*0.225 + 0.25*1.0 = 0.41875, diff=1, consecHigh=1
+	// last_miss_note must revert from "missed 'Fast Recovery'" to "missed 'Slow Start'".
+	tcp := bySkill["tcp"]
+	if math.Abs(tcp.Mastery-0.41875) > 1e-9 || tcp.Difficulty != 1 || tcp.Attempts != 2 || tcp.ConsecHigh != 1 || tcp.ConsecLow != 0 {
+		t.Fatalf("unexpected rebuilt tcp mastery: %+v", tcp)
+	}
+	if tcp.LastMissNote == nil || *tcp.LastMissNote != "missed 'Slow Start'" {
+		t.Fatalf("expected last_miss_note=\"missed 'Slow Start'\", got %v", tcp.LastMissNote)
+	}
+
+	// Regrade Q1 to 1.0 as well: both submissions are now 1.0, diff climbs 2->3, last_miss_note cleared.
+	if err := d.UpdateSubmissionGrade(q1ID, u.ID, 1.0, "Regraded"); err != nil {
+		t.Fatalf("UpdateSubmissionGrade q1: %v", err)
+	}
+	if err := d.RebuildUserSkillMastery(u.ID, "r1", "tcp"); err != nil {
+		t.Fatalf("RebuildUserSkillMastery(tcp) 2: %v", err)
+	}
+	rows, _ = d.ListRoomMastery("r1")
+	for _, r := range rows {
+		if r.SkillKey == "tcp" {
+			if math.Abs(r.Mastery-0.60625) > 1e-9 || r.Difficulty != 3 || r.Attempts != 2 || r.ConsecHigh != 0 || r.LastMissNote != nil {
+				t.Fatalf("unexpected tcp mastery after all-correct regrade: %+v", r)
+			}
+		}
+	}
+
+	// Stale skill with zero scored submissions must be deleted by RebuildUserSkillMastery.
+	if err := d.UpdateUserSkillMastery(u.ID, "r1", "stale_skill", 0.0, "stale"); err != nil {
+		t.Fatalf("UpdateUserSkillMastery stale: %v", err)
+	}
+	if err := d.RebuildUserSkillMastery(u.ID, "r1", "stale_skill"); err != nil {
+		t.Fatalf("RebuildUserSkillMastery(stale_skill): %v", err)
+	}
+	rows, _ = d.ListRoomMastery("r1")
+	for _, r := range rows {
+		if r.SkillKey == "stale_skill" {
+			t.Fatalf("expected stale_skill row deleted, still found: %+v", r)
+		}
+	}
+
+	// SetReviewScheduleBox aggregate transitions: false -> box 1 (+4), true -> box 2 (+12) -> box 3 (+30) -> cleared.
+	if err := d.SetReviewScheduleBox("r1", q1ID, false, 10); err != nil {
+		t.Fatalf("SetReviewScheduleBox(false): %v", err)
+	}
+	if due, err := d.CountDueReviews("r1", 14); err != nil || due != 1 {
+		t.Fatalf("expected 1 due review at seq 14, got (%d, %v)", due, err)
+	}
+	if err := d.SetReviewScheduleBox("r1", q1ID, true, 14); err != nil {
+		t.Fatalf("SetReviewScheduleBox(true 1->2): %v", err)
+	}
+	if due, err := d.CountDueReviews("r1", 25); err != nil || due != 0 {
+		t.Fatalf("expected 0 due reviews at seq 25, got (%d, %v)", due, err)
+	}
+	if due, err := d.CountDueReviews("r1", 26); err != nil || due != 1 {
+		t.Fatalf("expected 1 due review at seq 26, got (%d, %v)", due, err)
+	}
+}
+
+func TestRandomChunkSampling(t *testing.T) {
+	d := openTestDB(t)
+	if _, err := d.EnsureDefaultRoom("r1", "Room 1", "api", ""); err != nil {
+		t.Fatalf("EnsureDefaultRoom: %v", err)
+	}
+
+	var chunks []SourceChunkInput
+	for i := 1; i <= 12; i++ {
+		chunks = append(chunks, SourceChunkInput{
+			SkillKey: "tcp",
+			PageRef:  fmt.Sprintf("p.%d", i),
+			Heading:  fmt.Sprintf("Topic %d", i),
+			Content:  fmt.Sprintf("Chunk body number %d about networking.", i),
+		})
+	}
+	err := d.CreateSourceWithChunks(&SourceRow{
+		ID:          "src_rand",
+		RoomID:      "r1",
+		Filename:    "slides.pdf",
+		Tag:         "notes",
+		SHA256:      "randsha",
+		ByteSize:    1000,
+		StoragePath: "/tmp/slides.pdf",
+		Enabled:     true,
+		Approved:    true,
+	}, chunks)
+	if err != nil {
+		t.Fatalf("CreateSourceWithChunks: %v", err)
+	}
+
+	seenSkill := make(map[string]bool)
+	seenTag := make(map[string]bool)
+	for i := 0; i < 20; i++ {
+		bySkill, err := d.ListChunksBySkill("r1", "tcp", 2)
+		if err != nil || len(bySkill) != 2 {
+			t.Fatalf("ListChunksBySkill: len=%d err=%v", len(bySkill), err)
+		}
+		for _, c := range bySkill {
+			seenSkill[c.PageRef] = true
+		}
+
+		byTag, err := d.ListChunksByTag("r1", "notes", 2)
+		if err != nil || len(byTag) != 2 {
+			t.Fatalf("ListChunksByTag: len=%d err=%v", len(byTag), err)
+		}
+		for _, c := range byTag {
+			seenTag[c.PageRef] = true
+		}
+	}
+	if len(seenSkill) <= 2 {
+		t.Fatalf("expected ListChunksBySkill RANDOM() to sample >2 distinct chunks across 20 calls, saw %v", seenSkill)
+	}
+	if len(seenTag) <= 2 {
+		t.Fatalf("expected ListChunksByTag RANDOM() to sample >2 distinct chunks across 20 calls, saw %v", seenTag)
 	}
 }

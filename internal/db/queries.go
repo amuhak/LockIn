@@ -1561,21 +1561,99 @@ func (d *DB) DecrementDirectiveCounts(roomID string) error {
 	return nil
 }
 
-// UpdateUserSkillMastery updates EMA mastery (alpha=0.25, m0=0.30) and difficulty hysteresis (1..5).
-func (d *DB) UpdateUserSkillMastery(userID, roomID, skillKey string, score float64, missNote string) error {
+type masteryState struct {
+	mastery    float64
+	difficulty int
+	consecHigh int
+	consecLow  int
+	attempts   int
+}
+
+func initialMasteryState() masteryState {
+	return masteryState{
+		mastery:    0.30,
+		difficulty: 2,
+	}
+}
+
+func clampScore(score float64) float64 {
 	if score < 0 {
-		score = 0
-	} else if score > 1 {
-		score = 1
+		return 0
+	}
+	if score > 1 {
+		return 1
+	}
+	return score
+}
+
+// stepMasteryState applies one EMA (alpha=0.25) and difficulty hysteresis (1..5) update.
+func stepMasteryState(st masteryState, score float64) masteryState {
+	score = clampScore(score)
+	st.mastery = 0.75*st.mastery + 0.25*score
+	st.attempts++
+
+	switch {
+	case score >= 0.9:
+		st.consecHigh++
+		st.consecLow = 0
+	case score < 0.5:
+		st.consecLow++
+		st.consecHigh = 0
+	default:
+		st.consecHigh = 0
+		st.consecLow = 0
 	}
 
+	// Hysteresis step with level-change counter reset to avoid double-stepping on a single streak.
+	if (st.mastery >= 0.80 && score >= 0.5) || st.consecHigh >= 2 {
+		if st.difficulty < 5 {
+			st.difficulty++
+			st.consecHigh = 0
+			st.consecLow = 0
+		}
+	} else if (st.mastery <= 0.35 && score < 0.9) || st.consecLow >= 2 {
+		if st.difficulty > 1 {
+			st.difficulty--
+			st.consecHigh = 0
+			st.consecLow = 0
+		}
+	}
+	return st
+}
+
+func upsertUserSkillMasteryTx(
+	tx *sql.Tx,
+	userID, roomID, skillKey string,
+	st masteryState,
+	lastMissNote sql.NullString,
+	nowUnix int64,
+) error {
+	_, err := tx.Exec(`
+		INSERT INTO user_skill_mastery (
+			user_id, room_id, skill_key, mastery, difficulty,
+			consec_high, consec_low, attempts, last_miss_note, updated_at
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		ON CONFLICT(user_id, room_id, skill_key) DO UPDATE SET
+			mastery        = excluded.mastery,
+			difficulty     = excluded.difficulty,
+			consec_high    = excluded.consec_high,
+			consec_low     = excluded.consec_low,
+			attempts       = excluded.attempts,
+			last_miss_note = excluded.last_miss_note,
+			updated_at     = excluded.updated_at`,
+		userID, roomID, skillKey, st.mastery, st.difficulty,
+		st.consecHigh, st.consecLow, st.attempts, lastMissNote, nowUnix,
+	)
+	return err
+}
+
+// UpdateUserSkillMastery updates EMA mastery (alpha=0.25, m0=0.30) and difficulty hysteresis (1..5).
+func (d *DB) UpdateUserSkillMastery(userID, roomID, skillKey string, score float64, missNote string) error {
+	score = clampScore(score)
 	now := time.Now().Unix()
+
 	err := d.withTx(func(tx *sql.Tx) error {
-		mastery := 0.30
-		difficulty := 2
-		consecHigh := 0
-		consecLow := 0
-		attempts := 0
+		st := initialMasteryState()
 		var prevMissNote sql.NullString
 
 		err := tx.QueryRow(`
@@ -1583,66 +1661,91 @@ func (d *DB) UpdateUserSkillMastery(userID, roomID, skillKey string, score float
 			FROM user_skill_mastery
 			WHERE user_id = ? AND room_id = ? AND skill_key = ?`,
 			userID, roomID, skillKey,
-		).Scan(&mastery, &difficulty, &consecHigh, &consecLow, &attempts, &prevMissNote)
+		).Scan(&st.mastery, &st.difficulty, &st.consecHigh, &st.consecLow, &st.attempts, &prevMissNote)
 		if err != nil && !errors.Is(err, sql.ErrNoRows) {
 			return err
 		}
 
-		mastery = 0.75*mastery + 0.25*score
-		attempts++
-
-		switch {
-		case score >= 0.9:
-			consecHigh++
-			consecLow = 0
-		case score < 0.5:
-			consecLow++
-			consecHigh = 0
-		default:
-			consecHigh = 0
-			consecLow = 0
-		}
-
-		// Hysteresis step with level-change counter reset to avoid double-stepping on a single streak.
-		if (mastery >= 0.80 && score >= 0.5) || consecHigh >= 2 {
-			if difficulty < 5 {
-				difficulty++
-				consecHigh = 0
-				consecLow = 0
-			}
-		} else if (mastery <= 0.35 && score < 0.9) || consecLow >= 2 {
-			if difficulty > 1 {
-				difficulty--
-				consecHigh = 0
-				consecLow = 0
-			}
-		}
-
+		st = stepMasteryState(st, score)
 		noteToStore := prevMissNote
 		if missNote != "" {
 			noteToStore = sql.NullString{String: missNote, Valid: true}
 		}
 
-		_, err = tx.Exec(`
-			INSERT INTO user_skill_mastery (
-				user_id, room_id, skill_key, mastery, difficulty,
-				consec_high, consec_low, attempts, last_miss_note, updated_at
-			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-			ON CONFLICT(user_id, room_id, skill_key) DO UPDATE SET
-				mastery        = excluded.mastery,
-				difficulty     = excluded.difficulty,
-				consec_high    = excluded.consec_high,
-				consec_low     = excluded.consec_low,
-				attempts       = excluded.attempts,
-				last_miss_note = excluded.last_miss_note,
-				updated_at     = excluded.updated_at`,
-			userID, roomID, skillKey, mastery, difficulty,
-			consecHigh, consecLow, attempts, noteToStore, now,
-		)
-		return err
+		return upsertUserSkillMasteryTx(tx, userID, roomID, skillKey, st, noteToStore, now)
 	})
 	if err != nil {
 		return fmt.Errorf("db.UpdateUserSkillMastery: %w", err)
+	}
+	return nil
+}
+
+// RebuildUserSkillMastery replays all scored submissions for (userID, roomID, skillKey)
+// in chronological order from initial EMA/hysteresis defaults and upserts the exact
+// recomputed user_skill_mastery row, or deletes any stale row if zero scored submissions exist.
+func (d *DB) RebuildUserSkillMastery(userID, roomID, skillKey string) error {
+	now := time.Now().Unix()
+	err := d.withTx(func(tx *sql.Tx) error {
+		rows, err := tx.Query(`
+			SELECT s.score, COALESCE(q.title, ''), COALESCE(s.feedback, '')
+			FROM submissions s
+			JOIN questions q ON q.id = s.question_id
+			WHERE s.user_id = ?
+			  AND q.room_id = ?
+			  AND q.skill_key = ?
+			  AND s.score IS NOT NULL
+			ORDER BY COALESCE(q.seq_num, q.id) ASC, s.submitted_at ASC, q.id ASC`,
+			userID, roomID, skillKey,
+		)
+		if err != nil {
+			return err
+		}
+		defer rows.Close()
+
+		type scoredSub struct {
+			score    float64
+			title    string
+			feedback string
+		}
+		var subs []scoredSub
+		for rows.Next() {
+			var sub scoredSub
+			if err := rows.Scan(&sub.score, &sub.title, &sub.feedback); err != nil {
+				return err
+			}
+			subs = append(subs, sub)
+		}
+		if err := rows.Err(); err != nil {
+			return err
+		}
+
+		if len(subs) == 0 {
+			_, err := tx.Exec(`
+				DELETE FROM user_skill_mastery
+				WHERE user_id = ? AND room_id = ? AND skill_key = ?`,
+				userID, roomID, skillKey,
+			)
+			return err
+		}
+
+		st := initialMasteryState()
+		var lastMissNote sql.NullString
+		for _, sub := range subs {
+			sc := clampScore(sub.score)
+			st = stepMasteryState(st, sc)
+			if sc < 1.0 {
+				if t := strings.TrimSpace(sub.title); t != "" {
+					lastMissNote = sql.NullString{String: fmt.Sprintf("missed '%s'", t), Valid: true}
+				} else if fb := strings.TrimSpace(sub.feedback); fb != "" {
+					lastMissNote = sql.NullString{String: fb, Valid: true}
+				}
+			}
+		}
+
+		return upsertUserSkillMasteryTx(tx, userID, roomID, skillKey, st, lastMissNote, now)
+	})
+	if err != nil {
+		return fmt.Errorf("db.RebuildUserSkillMastery: %w", err)
 	}
 	return nil
 }
@@ -1769,6 +1872,14 @@ func (d *DB) AdvanceOrClearReviewSchedule(roomID string, questionID int64, corre
 		return fmt.Errorf("db.AdvanceOrClearReviewSchedule: %w", err)
 	}
 	return nil
+}
+
+// SetReviewScheduleBox updates the Leitner review schedule once per question reveal using
+// the room's aggregate correctness across all players: if aggregateAllCorrect is false, it
+// enrolls or resets questionID to box 1 (+4); if true, it promotes an existing box
+// (1->2 +12, 2->3 +30, >=3 cleared) and is a no-op if unscheduled.
+func (d *DB) SetReviewScheduleBox(roomID string, questionID int64, aggregateAllCorrect bool, currentSeq int64) error {
+	return d.AdvanceOrClearReviewSchedule(roomID, questionID, aggregateAllCorrect, currentSeq)
 }
 
 // CountDueReviews returns the number of spaced-repetition questions due at or before currentSeq.
@@ -2185,7 +2296,7 @@ func (d *DB) ListChunksBySkill(roomID, skillKey string, limit int) ([]SourceChun
 		  AND sc.skill_key = ?
 		  AND s.enabled = 1
 		  AND s.approved = 1
-		ORDER BY sc.id ASC
+		ORDER BY RANDOM()
 		LIMIT ?`, roomID, skillKey, limit,
 	)
 	if err != nil {
@@ -2209,7 +2320,7 @@ func (d *DB) ListChunksByTag(roomID, tag string, limit int) ([]SourceChunkRow, e
 		  AND s.tag = ?
 		  AND s.enabled = 1
 		  AND s.approved = 1
-		ORDER BY sc.id ASC
+		ORDER BY RANDOM()
 		LIMIT ?`, roomID, tag, limit,
 	)
 	if err != nil {

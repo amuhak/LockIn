@@ -27,8 +27,12 @@ const (
 	// DeviceCookieName is the HttpOnly signed session cookie identifying a participant device.
 	DeviceCookieName = "grind_sid"
 
-	// PairCodeTTL is the validity window for a 4-digit device-handoff code.
+	// PairCodeTTL is the validity window for a 6-character device-handoff code.
 	PairCodeTTL = 5 * time.Minute
+
+	pairCodeAlphabet = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
+	pairCodeLen      = 6
+	pairMaxFailures  = 5
 
 	roomTokenPrefix = "gr_live_"
 
@@ -57,6 +61,9 @@ var (
 
 	// ErrWeakAuthInput indicates a username, display name, or password failed validation rules.
 	ErrWeakAuthInput = errors.New("auth: username or password validation failed")
+
+	// ErrRateLimited indicates too many authentication or pairing attempts in the current window.
+	ErrRateLimited = errors.New("auth: rate limit exceeded; try again shortly")
 )
 
 type pairEntry struct {
@@ -65,13 +72,20 @@ type pairEntry struct {
 	expiresAt time.Time
 }
 
+type rateBucket struct {
+	hits   []time.Time
+	window time.Duration
+}
+
 // Manager handles signed device cookies, short-lived device pairing codes, and bearer tokens.
 type Manager struct {
-	db        *db.DB
-	secret    []byte
-	mu        sync.Mutex
-	pairCodes map[string]pairEntry
-	nowFunc   func() time.Time
+	db          *db.DB
+	secret      []byte
+	mu          sync.Mutex
+	pairCodes   map[string]pairEntry
+	pairFails   map[string]int
+	rateBuckets map[string]rateBucket
+	nowFunc     func() time.Time
 }
 
 // NewManager initializes an auth Manager using the persisted server HMAC secret from SQLite.
@@ -97,10 +111,12 @@ func NewManagerWithSecret(database *db.DB, secret []byte) (*Manager, error) {
 	secretCopy := make([]byte, len(secret))
 	copy(secretCopy, secret)
 	return &Manager{
-		db:        database,
-		secret:    secretCopy,
-		pairCodes: make(map[string]pairEntry),
-		nowFunc:   time.Now,
+		db:          database,
+		secret:      secretCopy,
+		pairCodes:   make(map[string]pairEntry),
+		pairFails:   make(map[string]int),
+		rateBuckets: make(map[string]rateBucket),
+		nowFunc:     time.Now,
 	}, nil
 }
 
@@ -377,30 +393,31 @@ func (m *Manager) AuthenticateRequest(r *http.Request) (*db.User, string, error)
 	return user, tokenHash, nil
 }
 
-// CreatePairCode issues a single-use 4-digit decimal code valid for 5 minutes for roomID/userID.
+// CreatePairCode issues a single-use 6-character unambiguous alphanumeric code valid for 5 minutes for roomID/userID.
 func (m *Manager) CreatePairCode(roomID, userID string) (string, int64, error) {
 	if roomID == "" || userID == "" {
 		return "", 0, errors.New("auth.CreatePairCode: roomID and userID are required")
 	}
 
-	now := m.nowFunc()
+	now := m.now()
 	expiresAt := now.Add(PairCodeTTL)
 
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
+	if m.pairCodes == nil {
+		m.pairCodes = make(map[string]pairEntry)
+	}
 	m.pruneExpiredLocked(now)
 
 	var code string
 	var key string
 	found := false
-	maxVal := big.NewInt(10000)
 	for i := 0; i < 32; i++ {
-		n, err := rand.Int(rand.Reader, maxVal)
+		candidate, err := generatePairCode()
 		if err != nil {
 			return "", 0, fmt.Errorf("auth.CreatePairCode: rand: %w", err)
 		}
-		candidate := fmt.Sprintf("%04d", n.Int64())
 		candidateKey := pairKey(roomID, candidate)
 		if _, exists := m.pairCodes[candidateKey]; !exists {
 			code = candidate
@@ -421,30 +438,137 @@ func (m *Manager) CreatePairCode(roomID, userID string) (string, int64, error) {
 	return code, expiresAt.Unix(), nil
 }
 
-// ClaimPairCode atomically consumes a single-use 4-digit code for roomID and returns its userID.
+func generatePairCode() (string, error) {
+	alphabetMax := big.NewInt(int64(len(pairCodeAlphabet)))
+	var buf [pairCodeLen]byte
+	for i := 0; i < pairCodeLen; i++ {
+		n, err := rand.Int(rand.Reader, alphabetMax)
+		if err != nil {
+			return "", err
+		}
+		buf[i] = pairCodeAlphabet[n.Int64()]
+	}
+	return string(buf[:]), nil
+}
+
+// ClaimPairCode atomically consumes a single-use 6-character code for roomID and returns its userID.
 func (m *Manager) ClaimPairCode(roomID, code string) (string, error) {
-	code = strings.TrimSpace(code)
+	code = strings.ToUpper(strings.TrimSpace(code))
 	if roomID == "" || code == "" {
 		return "", ErrInvalidPairCode
 	}
 
 	key := pairKey(roomID, code)
-	now := m.nowFunc()
+	now := m.now()
 
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
 	entry, ok := m.pairCodes[key]
 	if !ok {
+		m.recordPairFailureLocked(roomID)
 		return "", ErrInvalidPairCode
 	}
 	// Delete immediately so each code is strictly single-use even if expired.
 	delete(m.pairCodes, key)
 
 	if entry.roomID != roomID || now.After(entry.expiresAt) {
+		m.recordPairFailureLocked(roomID)
 		return "", ErrInvalidPairCode
 	}
+	if m.pairFails != nil {
+		delete(m.pairFails, roomID)
+	}
 	return entry.userID, nil
+}
+
+// ClaimPairCodeWithLimit enforces a per-IP sliding-window rate limit before claiming a pair code.
+func (m *Manager) ClaimPairCodeWithLimit(roomID, code, clientIP string) (string, error) {
+	if clientIP != "" && !m.AllowRate("pair:"+roomID+":"+clientIP, 10, time.Minute) {
+		return "", ErrRateLimited
+	}
+	return m.ClaimPairCode(roomID, code)
+}
+
+// AllowRate enforces a thread-safe sliding-window rate limit for key.
+func (m *Manager) AllowRate(key string, limit int, window time.Duration) bool {
+	if key == "" || limit <= 0 || window <= 0 {
+		return false
+	}
+	now := m.now()
+	cutoff := now.Add(-window)
+
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	if m.rateBuckets == nil {
+		m.rateBuckets = make(map[string]rateBucket)
+	}
+	m.pruneStaleRatesLocked(now, key)
+
+	bucket := m.rateBuckets[key]
+	kept := bucket.hits[:0]
+	for _, ts := range bucket.hits {
+		if ts.After(cutoff) {
+			kept = append(kept, ts)
+		}
+	}
+	if len(kept) >= limit {
+		if len(kept) == 0 {
+			delete(m.rateBuckets, key)
+		} else {
+			m.rateBuckets[key] = rateBucket{hits: kept, window: window}
+		}
+		return false
+	}
+	kept = append(kept, now)
+	m.rateBuckets[key] = rateBucket{hits: kept, window: window}
+	return true
+}
+
+func (m *Manager) recordPairFailureLocked(roomID string) {
+	if m.pairFails == nil {
+		m.pairFails = make(map[string]int)
+	}
+	m.pairFails[roomID]++
+	if m.pairFails[roomID] >= pairMaxFailures {
+		for k, e := range m.pairCodes {
+			if e.roomID == roomID {
+				delete(m.pairCodes, k)
+			}
+		}
+		delete(m.pairFails, roomID)
+	}
+}
+
+func (m *Manager) pruneStaleRatesLocked(now time.Time, skipKey string) {
+	for k, b := range m.rateBuckets {
+		if k == skipKey {
+			continue
+		}
+		if len(b.hits) == 0 {
+			delete(m.rateBuckets, k)
+			continue
+		}
+		cutoff := now.Add(-b.window)
+		anyActive := false
+		for _, ts := range b.hits {
+			if ts.After(cutoff) {
+				anyActive = true
+				break
+			}
+		}
+		if !anyActive {
+			delete(m.rateBuckets, k)
+		}
+	}
+}
+
+func (m *Manager) now() time.Time {
+	if m != nil && m.nowFunc != nil {
+		return m.nowFunc()
+	}
+	return time.Now()
 }
 
 func (m *Manager) pruneExpiredLocked(now time.Time) {

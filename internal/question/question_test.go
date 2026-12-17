@@ -681,17 +681,36 @@ func TestOrdering_ValidationShuffleDTOAndGrading(t *testing.T) {
 		t.Fatalf("expected shuffle=true by default")
 	}
 
-	// Verify IDs were uppercased and preserved across shuffle (CorrectOrder remains valid).
-	wantOrder := []string{"STEP1", "STEP2", "STEP3", "STEP4"}
-	if !slices.Equal(nq.Payload.CorrectOrder, wantOrder) {
-		t.Fatalf("CorrectOrder mutated unexpectedly: got %v, want %v", nq.Payload.CorrectOrder, wantOrder)
+	// Verify items were shuffled (not identity) and relabeled sequentially A..D in display order
+	// with CorrectOrder remapped accurately so IDs never leak answer order.
+	if len(nq.Payload.Items) != 4 {
+		t.Fatalf("expected 4 items, got %d", len(nq.Payload.Items))
 	}
 	itemTextByID := map[string]string{}
-	for _, it := range nq.Payload.Items {
+	displayIDs := make([]string, len(nq.Payload.Items))
+	for i, it := range nq.Payload.Items {
+		wantID := string(rune('A' + i))
+		if it.ID != wantID {
+			t.Fatalf("item %d has ID %q, want %q", i, it.ID, wantID)
+		}
+		displayIDs[i] = it.ID
 		itemTextByID[it.ID] = it.Text
 	}
-	if itemTextByID["STEP1"] != "Client sends SYN" || itemTextByID["STEP4"] != "Application data flows" {
-		t.Fatalf("item IDs/texts mismatched after shuffle: %+v", nq.Payload.Items)
+	if slices.Equal(displayIDs, nq.Payload.CorrectOrder) {
+		t.Fatalf("shuffled display order %v must not equal CorrectOrder %v", displayIDs, nq.Payload.CorrectOrder)
+	}
+	wantTexts := []string{
+		"Client sends SYN",
+		"Server sends SYN-ACK",
+		"Client sends ACK",
+		"Application data flows",
+	}
+	gotTexts := make([]string, len(nq.Payload.CorrectOrder))
+	for i, cid := range nq.Payload.CorrectOrder {
+		gotTexts[i] = itemTextByID[cid]
+	}
+	if !slices.Equal(gotTexts, wantTexts) {
+		t.Fatalf("remapped CorrectOrder %v points to %v, want %v", nq.Payload.CorrectOrder, gotTexts, wantTexts)
 	}
 
 	pub := nq.Payload.ToPublicDTO(33, 4, false)
@@ -700,7 +719,7 @@ func TestOrdering_ValidationShuffleDTOAndGrading(t *testing.T) {
 		t.Fatalf("marshal PublicQuestionDTO: %v", err)
 	}
 	pubJSON := string(pubBytes)
-	for _, needle := range []string{`"correct_order"`, `"explanation"`, `"rubric"`, `"sample_answer"`} {
+	for _, needle := range []string{`"correct_order"`, `"explanation"`, `"rubric"`, `"sample_answer"`, "STEP1", "STEP2"} {
 		if strings.Contains(pubJSON, needle) {
 			t.Fatalf("PublicQuestionDTO leaked %s: %s", needle, pubJSON)
 		}
@@ -710,31 +729,39 @@ func TestOrdering_ValidationShuffleDTOAndGrading(t *testing.T) {
 	}
 
 	rev := nq.Payload.ToRevealedDTO(33, 4, false)
-	if !slices.Equal(rev.CorrectOrder, wantOrder) || rev.Explanation == "" {
+	if !slices.Equal(rev.CorrectOrder, nq.Payload.CorrectOrder) || rev.Explanation == "" {
 		t.Fatalf("unexpected RevealedQuestionDTO: %+v", rev)
 	}
 
-	// Grading: kendall concordance
-	if s, _, err := Grade(nq.Payload, []byte(`{"order":["step1","step2","step3","step4"]}`)); err != nil || s != 1.0 {
+	// Grading: kendall concordance against remapped CorrectOrder
+	exactSub, _ := json.Marshal(map[string]any{"order": nq.Payload.CorrectOrder})
+	if s, _, err := Grade(nq.Payload, exactSub); err != nil || s != 1.0 {
 		t.Fatalf("ordering exact match: got (%v, %v), want (1.0, nil)", s, err)
 	}
-	// [STEP1, STEP2, STEP4, STEP3] -> 5/6 concordant pairs
-	if s, fb, err := Grade(nq.Payload, []byte(`{"order":["STEP1","STEP2","STEP4","STEP3"]}`)); err != nil || math.Abs(s-5.0/6.0) > 1e-9 {
+	// Swap last two in CorrectOrder -> 5/6 concordant pairs
+	c0, c1, c2, c3 := nq.Payload.CorrectOrder[0], nq.Payload.CorrectOrder[1], nq.Payload.CorrectOrder[2], nq.Payload.CorrectOrder[3]
+	partialSub, _ := json.Marshal(map[string]any{"order": []string{c0, c1, c3, c2}})
+	if s, fb, err := Grade(nq.Payload, partialSub); err != nil || math.Abs(s-5.0/6.0) > 1e-9 {
 		t.Fatalf("ordering partial match: got (%v, %q, %v), want (%v, nil)", s, fb, err, 5.0/6.0)
 	}
 	// Completely reversed -> 0.0
-	if s, _, err := Grade(nq.Payload, []byte(`{"order":["STEP4","STEP3","STEP2","STEP1"]}`)); err != nil || s != 0.0 {
+	revSub, _ := json.Marshal(map[string]any{"order": []string{c3, c2, c1, c0}})
+	if s, _, err := Grade(nq.Payload, revSub); err != nil || s != 0.0 {
 		t.Fatalf("ordering reversed: got (%v, %v), want (0.0, nil)", s, err)
 	}
 	// Incomplete / duplicate / unknown -> 0.0
-	for _, badSub := range []string{
-		`{}`,
-		`{"order":["STEP1","STEP2"]}`,
-		`{"order":["STEP1","STEP1","STEP3","STEP4"]}`,
-		`{"order":["STEP1","STEP2","STEP3","UNKNOWN"]}`,
+	for _, badSub := range [][]string{
+		nil,
+		{c0, c1},
+		{c0, c0, c2, c3},
+		{c0, c1, c2, "UNKNOWN"},
 	} {
-		if s, _, err := Grade(nq.Payload, []byte(badSub)); err != nil || s != 0.0 {
-			t.Fatalf("ordering invalid submission %s: got (%v, %v), want (0.0, nil)", badSub, s, err)
+		rawSub := []byte(`{}`)
+		if badSub != nil {
+			rawSub, _ = json.Marshal(map[string]any{"order": badSub})
+		}
+		if s, _, err := Grade(nq.Payload, rawSub); err != nil || s != 0.0 {
+			t.Fatalf("ordering invalid submission %s: got (%v, %v), want (0.0, nil)", rawSub, s, err)
 		}
 	}
 
@@ -855,5 +882,374 @@ func TestValidateRegradePayload_PreservesIDsAndSkipsDedup(t *testing.T) {
 	}`)
 	if _, errs := ValidateRegradePayload(badExpr); len(errs) == 0 || errs[0].Code != "expr_mismatch" {
 		t.Fatalf("expected expr_mismatch on invalid regrade payload, got %v", errs)
+	}
+}
+
+func TestOrdering_Issue3_OpaqueRelabelAndNeverIdentity(t *testing.T) {
+	raw3 := []byte(`{
+		"title": "Sequential LLM Ordering",
+		"type": "ordering",
+		"prompt": "Order DNS resolution steps.",
+		"items": [
+			{"id": "1", "text": "Stub resolver queries recursive resolver"},
+			{"id": "2", "text": "Recursive resolver queries root nameserver"},
+			{"id": "3", "text": "Recursive resolver queries TLD nameserver"}
+		],
+		"correct_order": ["1", "2", "3"],
+		"explanation": "Stub -> Root -> TLD."
+	}`)
+
+	for seed := uint64(1); seed <= 30; seed++ {
+		nq, errs := ValidateAndNormalize(raw3, nil, rand.New(rand.NewPCG(seed, seed+100)))
+		if len(errs) > 0 {
+			t.Fatalf("seed %d unexpected errors: %v", seed, errs)
+		}
+		if nq.Payload.Shuffle == nil || !*nq.Payload.Shuffle {
+			t.Fatalf("seed %d expected shuffle=true", seed)
+		}
+		displayIDs := []string{nq.Payload.Items[0].ID, nq.Payload.Items[1].ID, nq.Payload.Items[2].ID}
+		if !slices.Equal(displayIDs, []string{"A", "B", "C"}) {
+			t.Fatalf("seed %d expected opaque display IDs [A B C], got %v", seed, displayIDs)
+		}
+		if slices.Equal(nq.Payload.CorrectOrder, []string{"A", "B", "C"}) {
+			t.Fatalf("seed %d leaked identity order [A B C]", seed)
+		}
+
+		pub := nq.Payload.ToPublicDTO(1, 1, false)
+		pubBytes, _ := json.Marshal(pub)
+		pubJSON := string(pubBytes)
+		for _, leaked := range []string{`"1"`, `"2"`, `"3"`} {
+			if strings.Contains(pubJSON, `"id":`+leaked) {
+				t.Fatalf("seed %d PublicQuestionDTO leaked original ID %s: %s", seed, leaked, pubJSON)
+			}
+		}
+
+		textByID := map[string]string{}
+		for _, it := range pub.Items {
+			textByID[it.ID] = it.Text
+		}
+		gotTexts := []string{
+			textByID[nq.Payload.CorrectOrder[0]],
+			textByID[nq.Payload.CorrectOrder[1]],
+			textByID[nq.Payload.CorrectOrder[2]],
+		}
+		wantTexts := []string{
+			"Stub resolver queries recursive resolver",
+			"Recursive resolver queries root nameserver",
+			"Recursive resolver queries TLD nameserver",
+		}
+		if !slices.Equal(gotTexts, wantTexts) {
+			t.Fatalf("seed %d remapped CorrectOrder %v gave %v, want %v", seed, nq.Payload.CorrectOrder, gotTexts, wantTexts)
+		}
+	}
+
+	// 2-item ordering across many seeds must never end up as identity ["A", "B"].
+	raw2 := []byte(`{
+		"title": "Two-Step Ordering",
+		"type": "ordering",
+		"prompt": "Order two steps.",
+		"items": [
+			{"id": "1", "text": "First step"},
+			{"id": "2", "text": "Second step"}
+		],
+		"correct_order": ["1", "2"],
+		"explanation": "First then second."
+	}`)
+	for seed := uint64(1); seed <= 30; seed++ {
+		nq, errs := ValidateAndNormalize(raw2, nil, rand.New(rand.NewPCG(seed, 999)))
+		if len(errs) > 0 {
+			t.Fatalf("2-item seed %d unexpected errors: %v", seed, errs)
+		}
+		if !slices.Equal(nq.Payload.CorrectOrder, []string{"B", "A"}) {
+			t.Fatalf("2-item seed %d expected CorrectOrder [B A], got %v", seed, nq.Payload.CorrectOrder)
+		}
+	}
+
+	// Explicit shuffle: false keeps original IDs and order.
+	rawNoShuffle := []byte(`{
+		"title": "Fixed Ordering",
+		"type": "ordering",
+		"prompt": "Order two steps.",
+		"shuffle": false,
+		"items": [
+			{"id": "1", "text": "First step"},
+			{"id": "2", "text": "Second step"}
+		],
+		"correct_order": ["1", "2"],
+		"explanation": "First then second."
+	}`)
+	nqFixed, errs := ValidateAndNormalize(rawNoShuffle, nil, testRNG())
+	if len(errs) > 0 {
+		t.Fatalf("shuffle=false unexpected errors: %v", errs)
+	}
+	if nqFixed.Payload.Items[0].ID != "1" || !slices.Equal(nqFixed.Payload.CorrectOrder, []string{"1", "2"}) {
+		t.Fatalf("shuffle=false altered IDs or order: items=%+v correct=%v", nqFixed.Payload.Items, nqFixed.Payload.CorrectOrder)
+	}
+}
+
+func TestValidate_Issue8_ExpandedCrossRef(t *testing.T) {
+	crossRefTexts := []string{
+		"A, B, and C",
+		"A & C",
+		"A or C",
+		"Neither A nor B",
+		"All of these",
+		"None of these",
+		"Both A and B",
+		"Options A/B/C",
+		"Choices A/B/C",
+	}
+
+	for _, text := range crossRefTexts {
+		t.Run(text, func(t *testing.T) {
+			raw, _ := json.Marshal(map[string]any{
+				"title":  "Expanded CrossRef",
+				"type":   "single",
+				"prompt": "Which holds?",
+				"options": []map[string]string{
+					{"id": "A", "text": "First"},
+					{"id": "B", "text": "Second"},
+					{"id": "C", "text": "Third"},
+					{"id": "D", "text": text},
+				},
+				"correct":     []string{"D"},
+				"explanation": "D.",
+			})
+			nq, errs := ValidateAndNormalize(raw, nil, testRNG())
+			if len(errs) > 0 {
+				t.Fatalf("unexpected errors: %v", errs)
+			}
+			if nq.Payload.Shuffle == nil || *nq.Payload.Shuffle {
+				t.Fatalf("expected shuffle=false for %q", text)
+			}
+			if nq.Payload.Options[3].ID != "D" || nq.Payload.Options[3].Text != text || nq.Payload.Correct[0] != "D" {
+				t.Fatalf("expected order preserved for %q, got options=%+v correct=%v", text, nq.Payload.Options, nq.Payload.Correct)
+			}
+		})
+	}
+
+	// Normal options containing words starting with A-F must still shuffle.
+	rawNormal := []byte(`{
+		"title": "Normal Option Text",
+		"type": "single",
+		"prompt": "Which protocol?",
+		"options": [
+			{"id": "A", "text": "A records map hostnames to IPv4"},
+			{"id": "B", "text": "TCP and UDP both use ports"},
+			{"id": "C", "text": "BGP or OSPF routes packets"}
+		],
+		"correct": ["A"],
+		"explanation": "A records."
+	}`)
+	nq, errs := ValidateAndNormalize(rawNormal, nil, testRNG())
+	if len(errs) > 0 {
+		t.Fatalf("unexpected errors: %v", errs)
+	}
+	if nq.Payload.Shuffle == nil || !*nq.Payload.Shuffle {
+		t.Fatalf("expected shuffle=true for normal text without cross-refs")
+	}
+}
+
+func TestValidate_Issue8_ExpandedAntiLeakEmphasis(t *testing.T) {
+	leakTexts := []struct {
+		name string
+		text string
+	}{
+		{name: "double asterisk", text: "**TCP**"},
+		{name: "double underscore", text: "__TCP__"},
+		{name: "single asterisk", text: "*TCP*"},
+		{name: "single underscore", text: "Use _TCP_ here"},
+		{name: "html b tag", text: "<b>TCP</b>"},
+		{name: "html strong tag", text: "<STRONG>TCP</STRONG>"},
+	}
+
+	for _, tc := range leakTexts {
+		t.Run("Reject_"+tc.name, func(t *testing.T) {
+			raw, _ := json.Marshal(map[string]any{
+				"title":  "Emphasis Leak",
+				"type":   "single",
+				"prompt": "Which protocol?",
+				"options": []map[string]string{
+					{"id": "A", "text": tc.text},
+					{"id": "B", "text": "UDP"},
+					{"id": "C", "text": "ICMP"},
+				},
+				"correct":     []string{"A"},
+				"explanation": "TCP.",
+			})
+			_, errs := ValidateAndNormalize(raw, nil, testRNG())
+			if len(errs) == 0 || errs[0].Code != "answer_leak" {
+				t.Fatalf("expected answer_leak for %q, got %v", tc.text, errs)
+			}
+		})
+	}
+
+	// Math multiplication and snake_case identifiers must NOT trigger false-positive answer_leak.
+	safeTechTexts := []string{
+		"Bandwidth * RTT * 2",
+		"a*b + c*d",
+		"tcp_reno_fast_recovery",
+	}
+	for _, safeText := range safeTechTexts {
+		t.Run("Allow_"+safeText, func(t *testing.T) {
+			raw, _ := json.Marshal(map[string]any{
+				"title":  "Technical Non-Emphasis",
+				"type":   "single",
+				"prompt": "Pick the expression.",
+				"options": []map[string]string{
+					{"id": "A", "text": safeText},
+					{"id": "B", "text": "None"},
+					{"id": "C", "text": "Other"},
+				},
+				"correct":     []string{"A"},
+				"explanation": "Technical formula.",
+			})
+			if _, errs := ValidateAndNormalize(raw, nil, testRNG()); len(errs) > 0 {
+				t.Fatalf("unexpected error for %q: %v", safeText, errs)
+			}
+		})
+	}
+}
+
+func TestValidate_Issue8_WarningsLengthBiasAndVisualAlt(t *testing.T) {
+	// Length bias warning: median wrong >= 8 runes, avg correct > 2.2 * median wrong.
+	rawBiased := []byte(`{
+		"title": "Length Bias Test",
+		"type": "single",
+		"prompt": "Pick the accurate description.",
+		"options": [
+			{"id": "A", "text": "TCP congestion control halves cwnd upon three duplicate ACKs during fast recovery"},
+			{"id": "B", "text": "Drops packets"},
+			{"id": "C", "text": "Resets socket"},
+			{"id": "D", "text": "Ignores ACKs"}
+		],
+		"correct": ["A"],
+		"explanation": "Fast recovery halves cwnd."
+	}`)
+	nq, errs := ValidateAndNormalize(rawBiased, nil, testRNG())
+	if len(errs) > 0 {
+		t.Fatalf("expected non-fatal warning, got errors: %v", errs)
+	}
+	if !slices.Contains(nq.Warnings, "correct option(s) are noticeably longer than distractors") {
+		t.Fatalf("expected length bias warning, got %v", nq.Warnings)
+	}
+
+	// Missing visual.alt warning for non-text visual types.
+	rawMissingAlt := []byte(`{
+		"title": "Missing Alt",
+		"type": "single",
+		"prompt": "Inspect formula.",
+		"visual": {"type": "latex", "content": "$x = y$", "alt": "   "},
+		"options": [
+			{"id": "A", "text": "Equal values"},
+			{"id": "B", "text": "Unequal values"}
+		],
+		"correct": ["A"],
+		"explanation": "x equals y."
+	}`)
+	nqAlt, errs := ValidateAndNormalize(rawMissingAlt, nil, testRNG())
+	if len(errs) > 0 {
+		t.Fatalf("expected non-fatal warning, got errors: %v", errs)
+	}
+	if !slices.Contains(nqAlt.Warnings, "visual.alt missing for screen-reader accessibility") {
+		t.Fatalf("expected visual.alt warning, got %v", nqAlt.Warnings)
+	}
+
+	// Text visual without alt should NOT warn.
+	rawTextVisual := []byte(`{
+		"title": "Text Visual",
+		"type": "single",
+		"prompt": "Inspect log.",
+		"visual": {"type": "text", "content": "SYN -> SYN-ACK -> ACK"},
+		"options": [
+			{"id": "A", "text": "Handshake"},
+			{"id": "B", "text": "Teardown"}
+		],
+		"correct": ["A"],
+		"explanation": "Handshake."
+	}`)
+	nqText, errs := ValidateAndNormalize(rawTextVisual, nil, testRNG())
+	if len(errs) > 0 {
+		t.Fatalf("unexpected errors: %v", errs)
+	}
+	if len(nqText.Warnings) != 0 {
+		t.Fatalf("expected zero warnings for text visual, got %v", nqText.Warnings)
+	}
+}
+
+func TestValidate_Issue8_MermaidBalancedBrackets(t *testing.T) {
+	validDiagrams := []struct {
+		name    string
+		content string
+	}{
+		{
+			name:    "balanced flowchart with quotes and comments",
+			content: "flowchart TD\n    %% comment with unbalanced ( [ {\n    A[\"Node (with [unmatched] text)\"] --> B{Decision?}\n    B -->|Yes| C([Done])",
+		},
+		{
+			name:    "erDiagram with cardinality braces",
+			content: "erDiagram\n    CUSTOMER ||--o{ ORDER : places\n    ORDER }|..|{ LINE-ITEM : contains\n    CUSTOMER {\n        string name\n    }",
+		},
+		{
+			name:    "xychart-beta",
+			content: "xychart-beta\n    x-axis [1, 2, 3]\n    y-axis \"RTT (ms)\" 0 --> 100\n    line [10, 20, 30]",
+		},
+	}
+
+	for _, tc := range validDiagrams {
+		t.Run("Valid_"+tc.name, func(t *testing.T) {
+			raw, _ := json.Marshal(map[string]any{
+				"title":       "Valid Mermaid",
+				"type":        "single",
+				"prompt":      "Inspect diagram.",
+				"visual":      map[string]string{"type": "mermaid", "content": tc.content, "alt": "diagram"},
+				"options":     []map[string]string{{"id": "A", "text": "One"}, {"id": "B", "text": "Two"}},
+				"correct":     []string{"A"},
+				"explanation": "Valid.",
+			})
+			if _, errs := ValidateAndNormalize(raw, nil, testRNG()); len(errs) > 0 {
+				t.Fatalf("expected valid mermaid %q to pass, got %v", tc.name, errs)
+			}
+		})
+	}
+
+	invalidDiagrams := []struct {
+		name    string
+		content string
+	}{
+		{
+			name:    "unclosed square bracket",
+			content: "flowchart TD\n    A[Start --> B[End]",
+		},
+		{
+			name:    "mismatched paren and bracket",
+			content: "flowchart TD\n    A(Start] --> B",
+		},
+		{
+			name:    "unmatched closing brace",
+			content: "classDiagram\n    class TCP }",
+		},
+		{
+			name:    "unclosed paren outside quotes",
+			content: "flowchart TD\n    A(\"ok\") --> B(broken",
+		},
+	}
+
+	for _, tc := range invalidDiagrams {
+		t.Run("Reject_"+tc.name, func(t *testing.T) {
+			raw, _ := json.Marshal(map[string]any{
+				"title":       "Invalid Mermaid",
+				"type":        "single",
+				"prompt":      "Inspect diagram.",
+				"visual":      map[string]string{"type": "mermaid", "content": tc.content, "alt": "diagram"},
+				"options":     []map[string]string{{"id": "A", "text": "One"}, {"id": "B", "text": "Two"}},
+				"correct":     []string{"A"},
+				"explanation": "Invalid.",
+			})
+			_, errs := ValidateAndNormalize(raw, nil, testRNG())
+			if len(errs) == 0 || errs[0].Code != "invalid_mermaid_syntax" {
+				t.Fatalf("expected invalid_mermaid_syntax for %q, got %v", tc.name, errs)
+			}
+		})
 	}
 }

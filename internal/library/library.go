@@ -59,25 +59,57 @@ type Chunk struct {
 	Content  string `json:"content"`
 }
 
-// ExtractionConfig configures optional host-side extraction hooks.
+// ExtractionResult holds extracted document pages along with diagnostics such as
+// skipped blank pages, image upload metadata, and non-fatal extraction warnings.
+type ExtractionResult struct {
+	Pages             []ExtractedPage `json:"pages"`
+	EmptyPagesSkipped int             `json:"empty_pages_skipped"`
+	IsImage           bool            `json:"is_image"`
+	Warnings          []string        `json:"warnings,omitempty"`
+}
+
+// ExtractionConfig configures optional host-side extraction and Vision OCR hooks.
 type ExtractionConfig struct {
 	ExtractorCmd string
+	VisionFunc   func(ctx context.Context, filename, mime string, data []byte) (string, error)
 }
 
 var textExtensions = map[string]bool{
 	".txt":  true,
 	".md":   true,
+	".mdx":  true,
 	".go":   true,
 	".py":   true,
 	".js":   true,
+	".jsx":  true,
 	".ts":   true,
+	".tsx":  true,
 	".c":    true,
+	".h":    true,
 	".cpp":  true,
+	".hpp":  true,
 	".java": true,
+	".kt":   true,
 	".rs":   true,
+	".rb":   true,
+	".sh":   true,
+	".sql":  true,
 	".json": true,
+	".yml":  true,
+	".yaml": true,
+	".toml": true,
+	".xml":  true,
+	".html": true,
+	".css":  true,
 	".csv":  true,
 	".tex":  true,
+}
+
+var imageExtensions = map[string]string{
+	".png":  "image/png",
+	".jpg":  "image/jpeg",
+	".jpeg": "image/jpeg",
+	".webp": "image/webp",
 }
 
 var slidePathRe = regexp.MustCompile(`(?i)^ppt/slides/slide(\d+)\.xml$`)
@@ -179,7 +211,7 @@ func ExtractTXT(filename string, data []byte) ([]ExtractedPage, error) {
 	text = strings.TrimPrefix(text, "\ufeff")
 
 	ext := strings.ToLower(filepath.Ext(filename))
-	splitOnHeadings := ext == ".md" || ext == ".txt" || ext == ""
+	splitOnHeadings := ext == ".md" || ext == ".mdx" || ext == ".txt" || ext == ""
 
 	lines := strings.Split(text, "\n")
 	var pages []ExtractedPage
@@ -613,6 +645,17 @@ func readZipEntryBounded(f *zip.File, totalRead *int64) ([]byte, error) {
 // ParseClientPages parses browser pdf.js extraction JSON formatted as either
 // [{page, heading, text}] or [{page_ref, heading, text}].
 func ParseClientPages(rawJSON []byte) ([]ExtractedPage, error) {
+	res, err := ParseClientPagesResult(rawJSON)
+	if err != nil {
+		return nil, err
+	}
+	return res.Pages, nil
+}
+
+// ParseClientPagesResult parses browser pdf.js extraction JSON formatted as either
+// [{page, heading, text}] or [{page_ref, heading, text}], filtering empty pages,
+// tracking EmptyPagesSkipped, and emitting warnings or errors for scanned PDFs.
+func ParseClientPagesResult(rawJSON []byte) (*ExtractionResult, error) {
 	trimmed := bytes.TrimSpace(rawJSON)
 	if len(trimmed) == 0 {
 		return nil, errors.New("empty client pages JSON")
@@ -629,8 +672,12 @@ func ParseClientPages(rawJSON []byte) ([]ExtractedPage, error) {
 	if err := json.Unmarshal(trimmed, &items); err != nil {
 		return nil, fmt.Errorf("parse client pages JSON: %w", err)
 	}
+	if len(items) == 0 {
+		return nil, errors.New("client pages JSON contained no pages")
+	}
 
 	var pages []ExtractedPage
+	emptySkipped := 0
 	for idx, it := range items {
 		pageRef := strings.TrimSpace(it.PageRef)
 		if pageRef == "" && len(it.Page) > 0 && string(it.Page) != "null" {
@@ -657,11 +704,9 @@ func ParseClientPages(rawJSON []byte) ([]ExtractedPage, error) {
 
 		heading := strings.TrimSpace(it.Heading)
 		text := strings.TrimSpace(it.Text)
-		if heading == "" && text == "" {
-			continue
-		}
 		if text == "" {
-			text = heading
+			emptySkipped++
+			continue
 		}
 		pages = append(pages, ExtractedPage{
 			PageRef: pageRef,
@@ -671,82 +716,234 @@ func ParseClientPages(rawJSON []byte) ([]ExtractedPage, error) {
 	}
 
 	if len(pages) == 0 {
-		return nil, errors.New("client pages JSON contained no extractable text")
+		if len(items) > 1 {
+			return nil, fmt.Errorf("all %d PDF pages contain no extractable text; scanned PDFs require text extraction or Vision OCR", len(items))
+		}
+		return nil, errors.New("PDF page contains no extractable text; scanned PDFs require text extraction or Vision OCR")
 	}
-	return pages, nil
+
+	var warnings []string
+	if emptySkipped*2 > len(items) {
+		warnings = append(warnings, fmt.Sprintf("%d of %d PDF pages contained no extractable text (possibly scanned images) and were skipped", emptySkipped, len(items)))
+	}
+
+	return &ExtractionResult{
+		Pages:             pages,
+		EmptyPagesSkipped: emptySkipped,
+		Warnings:          warnings,
+	}, nil
 }
 
 // ExtractAuto selects the appropriate extraction strategy: browser-extracted
 // clientPagesJSON when provided, pure-Go extractors for text/code/DOCX/PPTX,
-// or the configured ExtractorCmd hook for PDFs.
+// image uploads (with optional VisionFunc), or the configured ExtractorCmd hook for PDFs.
 func ExtractAuto(ctx context.Context, filename, tag string, raw []byte, clientPagesJSON []byte, cfg ExtractionConfig) ([]ExtractedPage, error) {
+	res, err := ExtractAutoResult(ctx, filename, tag, raw, clientPagesJSON, cfg)
+	if err != nil {
+		return nil, err
+	}
+	return res.Pages, nil
+}
+
+// ExtractAutoResult performs document extraction and returns pages plus diagnostics
+// (skipped empty pages, image metadata, and extraction warnings).
+func ExtractAutoResult(ctx context.Context, filename, tag string, raw []byte, clientPagesJSON []byte, cfg ExtractionConfig) (*ExtractionResult, error) {
 	if len(bytes.TrimSpace(clientPagesJSON)) > 0 {
-		return ParseClientPages(clientPagesJSON)
+		return ParseClientPagesResult(clientPagesJSON)
 	}
 
 	ext := strings.ToLower(filepath.Ext(filename))
 	switch {
 	case textExtensions[ext]:
-		return ExtractTXT(filename, raw)
+		pages, err := ExtractTXT(filename, raw)
+		if err != nil {
+			return nil, err
+		}
+		return &ExtractionResult{Pages: pages}, nil
 	case ext == ".docx":
-		return ExtractDOCX(raw)
+		pages, err := ExtractDOCX(raw)
+		if err != nil {
+			return nil, err
+		}
+		return &ExtractionResult{Pages: pages}, nil
 	case ext == ".pptx":
-		return ExtractPPTX(raw)
+		pages, err := ExtractPPTX(raw)
+		if err != nil {
+			return nil, err
+		}
+		return &ExtractionResult{Pages: pages}, nil
+	case imageExtensions[ext] != "":
+		return extractImage(ctx, filename, imageExtensions[ext], raw, cfg)
 	case ext == ".pdf":
 		if strings.TrimSpace(cfg.ExtractorCmd) == "" {
 			return nil, errors.New("PDF uploaded without browser pdf.js extracted pages and no --extractor CLI hook configured; upload from the browser UI or configure ExtractionConfig.ExtractorCmd (e.g. pdftotext)")
 		}
 		return extractPDFViaCmd(ctx, filename, raw, cfg.ExtractorCmd)
 	default:
-		return nil, fmt.Errorf("unsupported file type %q (supported: text/code, .docx, .pptx, .pdf)", ext)
+		return nil, fmt.Errorf("unsupported file type %q (supported: text/code, .docx, .pptx, .pdf, .png, .jpg, .jpeg, .webp)", ext)
 	}
 }
 
-func extractPDFViaCmd(ctx context.Context, filename string, raw []byte, extractorCmd string) ([]ExtractedPage, error) {
+func extractImage(ctx context.Context, filename, mime string, raw []byte, cfg ExtractionConfig) (*ExtractionResult, error) {
+	if len(raw) == 0 {
+		return nil, errors.New("empty image file")
+	}
+	safeName := SanitizeFilename(filename)
+	if safeName == "" {
+		safeName = "image"
+	}
+
+	res := &ExtractionResult{IsImage: true}
+	var text string
+	if cfg.VisionFunc != nil {
+		ocrText, err := cfg.VisionFunc(ctx, safeName, mime, raw)
+		if err != nil {
+			return nil, fmt.Errorf("vision OCR for %s: %w", safeName, err)
+		}
+		text = strings.TrimSpace(ocrText)
+		if text == "" {
+			res.Warnings = append(res.Warnings, fmt.Sprintf("Vision OCR returned no text for %s; stored visual placeholder", safeName))
+		}
+	}
+	if text == "" {
+		text = fmt.Sprintf("[IMAGE SOURCE: %s — visual/OCR pending]", safeName)
+	}
+
+	res.Pages = []ExtractedPage{{
+		PageRef: "image",
+		Heading: safeName,
+		Text:    text,
+	}}
+	return res, nil
+}
+
+// splitShellArgs splits a command string into executable and argument tokens,
+// supporting single ('...') and double ("...") quotes while keeping backslashes
+// literal so Windows paths with spaces (e.g. "C:\Program Files\...") are preserved.
+func splitShellArgs(cmdStr string) ([]string, error) {
+	var args []string
+	var cur strings.Builder
+	inToken := false
+	var quote rune
+
+	flush := func() {
+		if inToken {
+			args = append(args, cur.String())
+			cur.Reset()
+			inToken = false
+		}
+	}
+
+	for _, r := range cmdStr {
+		switch {
+		case quote != 0:
+			if r == quote {
+				quote = 0
+			} else {
+				cur.WriteRune(r)
+			}
+		case r == '\'' || r == '"':
+			quote = r
+			inToken = true
+		case unicode.IsSpace(r):
+			flush()
+		default:
+			cur.WriteRune(r)
+			inToken = true
+		}
+	}
+	if quote != 0 {
+		return nil, fmt.Errorf("unterminated %c quote in extractor command", quote)
+	}
+	flush()
+	return args, nil
+}
+
+func isPDFToTextBinary(bin string) bool {
+	normalized := strings.ReplaceAll(bin, "\\", "/")
+	if idx := strings.LastIndex(normalized, "/"); idx >= 0 {
+		normalized = normalized[idx+1:]
+	}
+	base := strings.ToLower(strings.TrimSpace(normalized))
+	return base == "pdftotext" || base == "pdftotext.exe"
+}
+
+func buildExtractorArgs(extractorCmd, tmpPDF, tmpOut string) (string, []string, bool, error) {
+	fields, err := splitShellArgs(extractorCmd)
+	if err != nil {
+		return "", nil, false, err
+	}
+	if len(fields) == 0 || strings.TrimSpace(fields[0]) == "" {
+		return "", nil, false, errors.New("empty extractor command")
+	}
+
+	args := make([]string, 0, len(fields)+2)
+	hasIn := false
+	hasOut := false
+	for _, a := range fields[1:] {
+		replaced := a
+		if strings.Contains(replaced, "{in}") {
+			replaced = strings.ReplaceAll(replaced, "{in}", tmpPDF)
+			hasIn = true
+		}
+		if strings.Contains(replaced, "{file}") {
+			replaced = strings.ReplaceAll(replaced, "{file}", tmpPDF)
+			hasIn = true
+		}
+		if strings.Contains(replaced, "{out}") {
+			replaced = strings.ReplaceAll(replaced, "{out}", tmpOut)
+			hasOut = true
+		}
+		args = append(args, replaced)
+	}
+
+	isPdftotext := isPDFToTextBinary(fields[0])
+	hasTrailingDash := len(args) > 0 && args[len(args)-1] == "-"
+
+	if !hasIn {
+		if isPdftotext && !hasOut {
+			if hasTrailingDash {
+				args = append(args[:len(args)-1], tmpPDF, "-")
+			} else {
+				args = append(args, tmpPDF, "-")
+			}
+		} else {
+			args = append(args, tmpPDF)
+		}
+	} else if isPdftotext && !hasOut && !hasTrailingDash {
+		args = append(args, "-")
+	}
+
+	return fields[0], args, hasOut, nil
+}
+
+func extractPDFViaCmd(ctx context.Context, filename string, raw []byte, extractorCmd string) (*ExtractionResult, error) {
 	if len(raw) == 0 {
 		return nil, errors.New("empty PDF file")
 	}
-	fields := strings.Fields(extractorCmd)
-	if len(fields) == 0 {
-		return nil, errors.New("empty extractor command")
-	}
 
-	tmpFile, err := os.CreateTemp("", "grind-pdf-*.pdf")
+	tmpDir, err := os.MkdirTemp("", "grind-pdf-*")
 	if err != nil {
-		return nil, fmt.Errorf("create temp pdf: %w", err)
+		return nil, fmt.Errorf("create temp dir: %w", err)
 	}
-	tmpPath := tmpFile.Name()
-	defer os.Remove(tmpPath)
+	defer os.RemoveAll(tmpDir)
 
-	if _, err := tmpFile.Write(raw); err != nil {
-		tmpFile.Close()
+	tmpPDF := filepath.Join(tmpDir, "input.pdf")
+	tmpOut := filepath.Join(tmpDir, "output.txt")
+
+	if err := os.WriteFile(tmpPDF, raw, 0o600); err != nil {
 		return nil, fmt.Errorf("write temp pdf: %w", err)
 	}
-	if err := tmpFile.Close(); err != nil {
-		return nil, fmt.Errorf("close temp pdf: %w", err)
-	}
 
-	args := make([]string, 0, len(fields))
-	hasPlaceholder := false
-	for _, a := range fields[1:] {
-		if strings.Contains(a, "{file}") {
-			args = append(args, strings.ReplaceAll(a, "{file}", tmpPath))
-			hasPlaceholder = true
-		} else {
-			args = append(args, a)
-		}
-	}
-	if !hasPlaceholder {
-		args = append(args, tmpPath)
-		if strings.EqualFold(strings.TrimSuffix(filepath.Base(fields[0]), ".exe"), "pdftotext") && len(fields) == 1 {
-			args = append(args, "-")
-		}
+	bin, args, usesOutFile, err := buildExtractorArgs(extractorCmd, tmpPDF, tmpOut)
+	if err != nil {
+		return nil, err
 	}
 
 	runCtx, cancel := context.WithTimeout(ctx, extractorTimeout)
 	defer cancel()
 
-	cmd := exec.CommandContext(runCtx, fields[0], args...)
+	cmd := exec.CommandContext(runCtx, bin, args...)
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &limitedBuffer{buf: &stdout, limit: maxExtractorOutput}
 	cmd.Stderr = &limitedBuffer{buf: &stderr, limit: 64 << 10}
@@ -754,18 +951,42 @@ func extractPDFViaCmd(ctx context.Context, filename string, raw []byte, extracto
 	if err := cmd.Run(); err != nil {
 		msg := strings.TrimSpace(stderr.String())
 		if msg != "" {
-			return nil, fmt.Errorf("extractor %q failed: %w (%s)", fields[0], err, msg)
+			return nil, fmt.Errorf("extractor %q failed: %w (%s)", bin, err, msg)
 		}
-		return nil, fmt.Errorf("extractor %q failed: %w", fields[0], err)
+		return nil, fmt.Errorf("extractor %q failed: %w", bin, err)
 	}
 
-	out := stdout.Bytes()
+	var out []byte
+	if usesOutFile {
+		f, err := os.Open(tmpOut)
+		if err != nil {
+			return nil, fmt.Errorf("read extractor output %q: %w", tmpOut, err)
+		}
+		data, readErr := io.ReadAll(io.LimitReader(f, maxExtractorOutput+1))
+		_ = f.Close()
+		if readErr != nil {
+			return nil, fmt.Errorf("read extractor output %q: %w", tmpOut, readErr)
+		}
+		if len(data) > maxExtractorOutput {
+			return nil, fmt.Errorf("extractor output exceeded %d byte cap", maxExtractorOutput)
+		}
+		out = data
+	} else {
+		out = stdout.Bytes()
+	}
+
 	if bytes.Contains(out, []byte("\f")) {
 		rawPages := bytes.Split(out, []byte("\f"))
+		// pdftotext emits a trailing form-feed after the final page.
+		if len(rawPages) > 1 && len(bytes.TrimSpace(rawPages[len(rawPages)-1])) == 0 {
+			rawPages = rawPages[:len(rawPages)-1]
+		}
 		var pages []ExtractedPage
+		emptySkipped := 0
 		for idx, p := range rawPages {
 			txt := strings.TrimSpace(strings.ReplaceAll(string(p), "\r\n", "\n"))
 			if txt == "" {
+				emptySkipped++
 				continue
 			}
 			pages = append(pages, ExtractedPage{
@@ -774,11 +995,29 @@ func extractPDFViaCmd(ctx context.Context, filename string, raw []byte, extracto
 				Text:    txt,
 			})
 		}
-		if len(pages) > 0 {
-			return pages, nil
+		if len(pages) == 0 {
+			return nil, fmt.Errorf("all %d PDF pages contain no extractable text; scanned PDFs require text extraction or Vision OCR", len(rawPages))
 		}
+		var warnings []string
+		if emptySkipped*2 > len(rawPages) {
+			warnings = append(warnings, fmt.Sprintf("%d of %d PDF pages contained no extractable text (possibly scanned images) and were skipped", emptySkipped, len(rawPages)))
+		}
+		return &ExtractionResult{
+			Pages:             pages,
+			EmptyPagesSkipped: emptySkipped,
+			Warnings:          warnings,
+		}, nil
 	}
-	return ExtractTXT(filename+".txt", out)
+
+	if len(bytes.TrimSpace(out)) == 0 {
+		return nil, errors.New("PDF contains no extractable text; scanned PDFs require text extraction or Vision OCR")
+	}
+
+	pages, err := ExtractTXT(filename+".txt", out)
+	if err != nil {
+		return nil, err
+	}
+	return &ExtractionResult{Pages: pages}, nil
 }
 
 type limitedBuffer struct {
@@ -798,9 +1037,9 @@ func (l *limitedBuffer) Write(p []byte) (int, error) {
 	return l.buf.Write(p)
 }
 
-// ChunkPages splits extracted pages cleanly on paragraph and line boundaries up to
-// targetChars (defaulting to DefaultChunkTargetChars) with small paragraph/char overlap,
-// preserving each chunk's PageRef and Heading.
+// ChunkPages merges consecutive short pages/slides up to targetChars and splits
+// oversized pages cleanly on paragraph and line boundaries with small overlap,
+// preserving and combining PageRef (e.g. "slide 1-3" or "p.1-2") and Heading.
 func ChunkPages(pages []ExtractedPage, targetChars int) []Chunk {
 	if targetChars <= 0 {
 		targetChars = DefaultChunkTargetChars
@@ -811,64 +1050,150 @@ func ChunkPages(pages []ExtractedPage, targetChars int) []Chunk {
 	}
 
 	var chunks []Chunk
+	var accContent strings.Builder
+	var accFirstRef, accLastRef, accHeading string
+	accCount := 0
+
+	flushAcc := func() {
+		if accContent.Len() == 0 {
+			return
+		}
+		chunks = append(chunks, Chunk{
+			PageRef: combinePageRefs(accFirstRef, accLastRef),
+			Heading: accHeading,
+			Content: strings.TrimSpace(accContent.String()),
+		})
+		accContent.Reset()
+		accFirstRef = ""
+		accLastRef = ""
+		accHeading = ""
+		accCount = 0
+	}
+
 	for _, page := range pages {
+		heading := strings.TrimSpace(page.Heading)
+		pageRef := strings.TrimSpace(page.PageRef)
 		text := strings.TrimSpace(strings.ReplaceAll(page.Text, "\r\n", "\n"))
 		if text == "" {
-			if strings.TrimSpace(page.Heading) != "" {
-				chunks = append(chunks, Chunk{
-					PageRef: page.PageRef,
-					Heading: page.Heading,
-					Content: strings.TrimSpace(page.Heading),
-				})
+			if heading == "" {
+				continue
 			}
-			continue
+			text = heading
 		}
 
-		if len(text) <= targetChars {
-			chunks = append(chunks, Chunk{
-				PageRef: page.PageRef,
-				Heading: page.Heading,
-				Content: text,
-			})
-			continue
-		}
-
-		units := splitTextIntoUnits(text, targetChars)
-		var cur strings.Builder
-		for _, unit := range units {
-			sep := "\n\n"
-			if cur.Len() == 0 {
-				sep = ""
-			}
-			if cur.Len()+len(sep)+len(unit) > targetChars && cur.Len() > 0 {
-				emitted := strings.TrimSpace(cur.String())
-				chunks = append(chunks, Chunk{
-					PageRef: page.PageRef,
-					Heading: page.Heading,
-					Content: emitted,
-				})
-				cur.Reset()
-				if overlap > 0 {
-					tail := trailingOverlap(emitted, overlap)
-					if tail != "" && len(tail)+2+len(unit) <= targetChars {
-						cur.WriteString(tail)
-						cur.WriteString("\n\n")
-					}
+		if len(text) > targetChars {
+			flushAcc()
+			units := splitTextIntoUnits(text, targetChars)
+			var cur strings.Builder
+			for _, unit := range units {
+				sep := "\n\n"
+				if cur.Len() == 0 {
+					sep = ""
 				}
-			} else if sep != "" {
-				cur.WriteString(sep)
+				if cur.Len()+len(sep)+len(unit) > targetChars && cur.Len() > 0 {
+					emitted := strings.TrimSpace(cur.String())
+					chunks = append(chunks, Chunk{
+						PageRef: pageRef,
+						Heading: heading,
+						Content: emitted,
+					})
+					cur.Reset()
+					if overlap > 0 {
+						tail := trailingOverlap(emitted, overlap)
+						if tail != "" && len(tail)+2+len(unit) <= targetChars {
+							cur.WriteString(tail)
+							cur.WriteString("\n\n")
+						}
+					}
+				} else if sep != "" {
+					cur.WriteString(sep)
+				}
+				cur.WriteString(unit)
 			}
-			cur.WriteString(unit)
+			if cur.Len() > 0 {
+				chunks = append(chunks, Chunk{
+					PageRef: pageRef,
+					Heading: heading,
+					Content: strings.TrimSpace(cur.String()),
+				})
+			}
+			continue
 		}
-		if cur.Len() > 0 {
-			chunks = append(chunks, Chunk{
-				PageRef: page.PageRef,
-				Heading: page.Heading,
-				Content: strings.TrimSpace(cur.String()),
-			})
+
+		if accCount == 0 {
+			accFirstRef = pageRef
+			accLastRef = pageRef
+			accHeading = heading
+			accContent.WriteString(text)
+			accCount = 1
+			continue
 		}
+
+		addition := text
+		if heading != "" && !strings.HasPrefix(text, heading) {
+			addition = heading + "\n" + text
+		}
+		if accContent.Len()+2+len(addition) <= targetChars {
+			accContent.WriteString("\n\n")
+			accContent.WriteString(addition)
+			if accFirstRef == "" {
+				accFirstRef = pageRef
+			}
+			if pageRef != "" {
+				accLastRef = pageRef
+			}
+			if accHeading == "" {
+				accHeading = heading
+			}
+			accCount++
+			continue
+		}
+
+		flushAcc()
+		accFirstRef = pageRef
+		accLastRef = pageRef
+		accHeading = heading
+		accContent.WriteString(text)
+		accCount = 1
 	}
+
+	flushAcc()
 	return chunks
+}
+
+func combinePageRefs(first, last string) string {
+	first = strings.TrimSpace(first)
+	last = strings.TrimSpace(last)
+	if first == "" {
+		return last
+	}
+	if last == "" || first == last {
+		return first
+	}
+	p1, n1, ok1 := splitPageRefNumber(first)
+	p2, n2, ok2 := splitPageRefNumber(last)
+	if ok1 && ok2 && p1 == p2 {
+		if n1 == n2 {
+			return first
+		}
+		return fmt.Sprintf("%s%d-%d", p1, n1, n2)
+	}
+	return first + "-" + last
+}
+
+func splitPageRefNumber(ref string) (prefix string, num int, ok bool) {
+	i := len(ref)
+	for i > 0 && ref[i-1] >= '0' && ref[i-1] <= '9' {
+		i--
+	}
+	if i == len(ref) {
+		return "", 0, false
+	}
+	n, err := strconv.Atoi(ref[i:])
+	if err != nil {
+		return "", 0, false
+	}
+	return ref[:i], n, true
 }
 
 func splitTextIntoUnits(text string, maxChars int) []string {

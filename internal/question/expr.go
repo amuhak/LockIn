@@ -4,10 +4,13 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"regexp"
 	"strconv"
 	"strings"
 	"unicode"
 )
+
+var validThousandsNumberRe = regexp.MustCompile(`^[+-]?\d{1,3}(,\d{3})+(\.\d+)?([eE][+-]?\d+)?$`)
 
 const maxExprDepth = 64
 
@@ -481,10 +484,6 @@ func ParseNumericInput(raw string, unit string, acceptFractions bool) (float64, 
 	if strings.ContainsAny(s, "_") {
 		return 0, errors.New("invalid character '_' in numeric input")
 	}
-	if strings.Contains(s, ",,") || strings.HasPrefix(s, ",") || strings.HasSuffix(s, ",") {
-		return 0, errors.New("malformed comma in numeric input")
-	}
-	s = strings.ReplaceAll(s, ",", "")
 
 	if acceptFractions && strings.Contains(s, "/") {
 		parts := strings.Split(s, "/")
@@ -515,6 +514,12 @@ func ParseNumericInput(raw string, unit string, acceptFractions bool) (float64, 
 func parseCleanFloat(s string) (float64, error) {
 	if s == "" {
 		return 0, errors.New("empty numeric value")
+	}
+	if strings.Contains(s, ",") {
+		if !validThousandsNumberRe.MatchString(s) {
+			return 0, errors.New("malformed comma or decimal comma in numeric input; use '.' for decimals")
+		}
+		s = strings.ReplaceAll(s, ",", "")
 	}
 	lower := strings.ToLower(s)
 	if strings.Contains(lower, "0x") || strings.Contains(lower, "nan") || strings.Contains(lower, "inf") {
