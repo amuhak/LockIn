@@ -427,6 +427,11 @@ func ExtractAndRepairJSON(raw string) ([]byte, error) {
 func extractAndRepairJSON(raw string) ([]byte, bool, error) {
 	trimmedRaw := strings.TrimSpace(raw)
 	if trimmedRaw != "" && (trimmedRaw[0] == '{' || trimmedRaw[0] == '[') && json.Valid([]byte(trimmedRaw)) {
+		// Valid JSON can still hold single-backslash LaTeX that decodes to control
+		// characters (\frac -> form feed + "rac"), so run the escape repair anyway.
+		if fixed := repairJSONStringEscapes(trimmedRaw); fixed != trimmedRaw && json.Valid([]byte(fixed)) {
+			return []byte(fixed), true, nil
+		}
 		return []byte(trimmedRaw), false, nil
 	}
 
@@ -440,10 +445,6 @@ func extractAndRepairJSON(raw string) ([]byte, bool, error) {
 		return nil, false, errors.New("llm: no JSON object or array found in completion")
 	}
 
-	if json.Valid([]byte(candidate)) {
-		return []byte(candidate), true, nil
-	}
-
 	repaired := repairJSONStringEscapes(candidate)
 	if json.Valid([]byte(repaired)) {
 		return []byte(repaired), true, nil
@@ -452,6 +453,9 @@ func extractAndRepairJSON(raw string) ([]byte, bool, error) {
 	noTrailing := stripTrailingCommas(repaired)
 	if json.Valid([]byte(noTrailing)) {
 		return []byte(noTrailing), true, nil
+	}
+	if json.Valid([]byte(candidate)) {
+		return []byte(candidate), true, nil
 	}
 
 	return nil, false, errors.New("llm: failed to parse or repair JSON completion")
@@ -555,8 +559,49 @@ func extractFirstJSONSpan(s string) (string, bool) {
 	return s[start:], true
 }
 
+// latexCommandsShadowingEscapes lists LaTeX command names that begin with a JSON
+// escape letter (b, f, n, r, t). A single-backslash "\frac" in model output is a
+// valid JSON escape (form feed + "rac"), so these are repaired to "\\frac".
+var latexCommandsShadowingEscapes = func() map[string]bool {
+	m := make(map[string]bool)
+	for _, name := range strings.Fields(`
+		backslash backepsilon bar barwedge because begin beta beth bf bfseries big bigcap bigcirc
+		bigcup bigg biggl biggm biggr bigl bigm bigodot bigoplus bigotimes bigr bigsqcup
+		bigstar bigtriangledown bigtriangleup biguplus bigvee bigwedge binom blacklozenge
+		blacksquare blacktriangle blacktriangledown blacktriangleleft blacktriangleright bm
+		bmatrix bmod boldsymbol bot bowtie box boxdot boxed boxminus boxplus boxtimes
+		brace brack breve bullet bumpeq
+		fallingdotseq fbox flat footnote footnotesize forall frac frak frown
+		nabla natural ncong ne nearrow neg neq nequiv newline nexists ngeq ngtr nleftarrow
+		nLeftarrow nleftrightarrow nleq nless nmid nolimits noindent normalsize not notin nparallel
+		nprec nrightarrow nRightarrow nsim nsubseteq nsucc nsupseteq ntriangleleft ntriangleright
+		nu nvdash nwarrow
+		raisebox rangle rbrace rbrack rceil ref restriction rfloor rgroup rho rightarrow rightharpoondown
+		rightharpoonup rightleftarrows rightleftharpoons rightrightarrows rightsquigarrow
+		rightthreetimes right risingdotseq rm rmoustache rtimes rvert rVert
+		tag tan tanh tau tbinom text textbf textcolor textit textnormal textrm textsc textsf
+		textstyle texttt textup tfrac therefore theta thetasym thickapprox thicksim thinspace
+		tilde times tiny to top triangle triangledown triangleleft trianglelefteq triangleq
+		triangleright trianglerighteq tt twoheadleftarrow twoheadrightarrow`) {
+		m[name] = true
+	}
+	return m
+}()
+
+// isLaTeXCommandAt reports whether s[i] is a backslash followed by an ASCII-letter
+// run that is exactly a known LaTeX command shadowing a JSON escape. A run that
+// is not a known command (e.g. "\nThe") is left as the JSON escape it encodes.
+func isLaTeXCommandAt(s string, i int) bool {
+	j := i + 1
+	for j < len(s) && ((s[j] >= 'a' && s[j] <= 'z') || (s[j] >= 'A' && s[j] <= 'Z')) {
+		j++
+	}
+	return latexCommandsShadowingEscapes[s[i+1:j]]
+}
+
 // repairJSONStringEscapes doubles single backslashes inside JSON string literals
-// whenever the following character is not a valid JSON escape (", \, /, b, f, n, r, t, or uXXXX).
+// whenever the following character is not a valid JSON escape (", \, /, b, f, n, r, t, or uXXXX),
+// or when a b/f/n/r/t escape actually starts a known LaTeX command (\frac, \theta, \nabla).
 func repairJSONStringEscapes(s string) string {
 	var b strings.Builder
 	b.Grow(len(s) + 16)
@@ -603,7 +648,15 @@ func repairJSONStringEscapes(s string) string {
 
 		next := s[i+1]
 		switch next {
-		case '"', '\\', '/', 'b', 'f', 'n', 'r', 't':
+		case 'b', 'f', 'n', 'r', 't':
+			if isLaTeXCommandAt(s, i) {
+				b.WriteString(`\\`)
+			} else {
+				b.WriteByte('\\')
+				b.WriteByte(next)
+				i++
+			}
+		case '"', '\\', '/':
 			b.WriteByte('\\')
 			b.WriteByte(next)
 			i++
