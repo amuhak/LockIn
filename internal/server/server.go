@@ -20,6 +20,7 @@ import (
 	"mime"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"path"
 	"path/filepath"
@@ -47,6 +48,7 @@ const (
 	maxAPIBodyBytes   = 256 << 10
 	maxImportBytes    = 2 << 20 // 2 MiB
 	sseKeepalive      = 15 * time.Second
+	loginRateLimit    = 10 // attempts per minute, per client IP and per username
 	defaultAppVersion = "0.4.0"
 )
 
@@ -311,7 +313,7 @@ func (s *Server) registerRoutes() {
 
 	// Per-room HTML SPA shell
 	s.mux.HandleFunc("GET /r/{id}", s.handleRoomHTML)
-	s.mux.HandleFunc("GET /r/{id}/{$}", s.handleRoomHTML)
+	s.mux.HandleFunc("GET /r/{id}/{$}", s.handleRoomHTMLTrailingSlash)
 
 	// Player API (multi-room aware)
 	s.mux.HandleFunc("GET /api/r/{id}/meta", s.handleMeta)
@@ -436,16 +438,48 @@ func (s *Server) requireRoomMemberOrOwner(w http.ResponseWriter, r *http.Request
 		}
 		return user, "host", true
 	}
-	if !hub.HasPlayer(user.ID) {
+	role, member := hub.PlayerRole(user.ID)
+	if !member {
 		writeErrorJSON(w, r, http.StatusForbidden, "join the room before accessing room resources")
 		return nil, "", false
 	}
-	snap := hub.Snapshot(user.ID)
-	role := "player"
-	if snap.Me != nil && snap.Me.Role != "" {
-		role = snap.Me.Role
+	if role == "" {
+		role = "player"
+	}
+	if s.isTrustedLocalOperator(r) {
+		role = "host"
 	}
 	return user, role, true
+}
+
+// isTrustedLocalOperator reports a local-mode request from the machine running the server.
+// Loopback requests carrying proxy forwarding headers (e.g. Tailscale Funnel) are not trusted.
+func (s *Server) isTrustedLocalOperator(r *http.Request) bool {
+	return !s.opts.Hosted &&
+		isLoopbackRemote(r.RemoteAddr) &&
+		len(r.Header.Values("X-Forwarded-For")) == 0 &&
+		len(r.Header.Values("Forwarded")) == 0
+}
+
+// requireRoomReader gates read-only room routes. Hosted rooms with allow_guests=false are
+// readable only by signed-in accounts (who may join them) and existing members.
+func (s *Server) requireRoomReader(w http.ResponseWriter, r *http.Request, hub *room.Hub) (*db.User, bool) {
+	user, _, err := s.auth.AuthenticateRequest(r)
+	if err != nil {
+		user = nil
+	}
+	if !s.opts.Hosted {
+		return user, true
+	}
+	meta := hub.RoomMetaSnapshot()
+	if meta.AllowGuests {
+		return user, true
+	}
+	if user != nil && (!user.IsGuest || hub.HasPlayer(user.ID)) {
+		return user, true
+	}
+	writeErrorJSON(w, r, http.StatusForbidden, "guest access is disabled for this room; sign in first")
+	return nil, false
 }
 
 // resolveAgentOrMember authenticates either a room agent bearer token OR a joined room member/owner.
@@ -670,6 +704,13 @@ func (s *Server) handleAuthLogin(w http.ResponseWriter, r *http.Request) {
 	}
 	if err := decodeJSONBody(r, &req, maxAPIBodyBytes); err != nil {
 		writeErrorJSON(w, r, http.StatusBadRequest, err.Error())
+		return
+	}
+
+	// Per-client-IP and per-username sliding windows bound online password guessing.
+	if !s.auth.AllowRate("login:ip:"+remoteIP(r), loginRateLimit, time.Minute) ||
+		!s.auth.AllowRate("login:user:"+strings.ToLower(strings.TrimSpace(req.Username)), loginRateLimit, time.Minute) {
+		writeErrorJSON(w, r, http.StatusTooManyRequests, auth.ErrRateLimited.Error())
 		return
 	}
 
@@ -1017,6 +1058,23 @@ func (s *Server) handleRoomHTML(w http.ResponseWriter, r *http.Request) {
 	_, _ = w.Write(rewritten)
 }
 
+// handleRoomHTMLTrailingSlash redirects /r/{id}/ to /r/{id}: the room shell uses ../ asset
+// paths, which would resolve under /r/ when served with a trailing slash.
+func (s *Server) handleRoomHTMLTrailingSlash(w http.ResponseWriter, r *http.Request) {
+	roomID := strings.TrimSpace(r.PathValue("id"))
+	if roomID == "" {
+		http.NotFound(w, r)
+		return
+	}
+	// Relative target ("../{id}") resolves against /r/{id}/ and also survives path-prefix proxies.
+	target := "../" + url.PathEscape(roomID)
+	if r.URL.RawQuery != "" {
+		target += "?" + r.URL.RawQuery
+	}
+	w.Header().Set("Location", target)
+	w.WriteHeader(http.StatusMovedPermanently)
+}
+
 func rewriteRoomHTML(raw []byte) []byte {
 	replacer := strings.NewReplacer(
 		"./vendor/", "../vendor/",
@@ -1036,9 +1094,12 @@ func (s *Server) handleMeta(w http.ResponseWriter, r *http.Request) {
 	}
 	roomMeta := hub.RoomMetaSnapshot()
 
+	user, ok := s.requireRoomReader(w, r, hub)
+	if !ok {
+		return
+	}
 	var uid string
-	user, _, err := s.auth.AuthenticateRequest(r)
-	if err == nil && user != nil {
+	if user != nil {
 		uid = user.ID
 		if s.opts.Hosted && !user.IsGuest && !hub.HasPlayer(user.ID) {
 			_, _ = hub.JoinAccount(user, "")
@@ -1047,10 +1108,8 @@ func (s *Server) handleMeta(w http.ResponseWriter, r *http.Request) {
 	snap := hub.Snapshot(uid)
 	baseURL := requestBaseURL(r)
 
-	// Never trust loopback requests carrying proxy forwarding headers (e.g. Tailscale Funnel).
-	isHost := isLoopbackRemote(r.RemoteAddr) &&
-		len(r.Header.Values("X-Forwarded-For")) == 0 &&
-		len(r.Header.Values("Forwarded")) == 0
+	// Local mode: the operator on loopback is host. Hosted mode: only the owner/host member.
+	isHost := s.isTrustedLocalOperator(r)
 	if snap.Me != nil && snap.Me.Role == "host" {
 		isHost = true
 	}
@@ -1092,8 +1151,12 @@ func (s *Server) handleSnapshot(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
+	user, ok := s.requireRoomReader(w, r, hub)
+	if !ok {
+		return
+	}
 	var uid string
-	if user, _, err := s.auth.AuthenticateRequest(r); err == nil && user != nil {
+	if user != nil {
 		uid = user.ID
 	}
 	writeJSON(w, r, http.StatusOK, hub.Snapshot(uid))
@@ -1157,7 +1220,13 @@ func (s *Server) handleJoin(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	userView, err := hub.Join(req.DisplayName)
+	// Anonymous joiners are guests in hosted mode; in local mode only the loopback operator may
+	// claim a vacant host seat (never simply whoever joins first).
+	joinRole := "player"
+	if s.opts.Hosted {
+		joinRole = "guest"
+	}
+	userView, err := hub.JoinWithRole(req.DisplayName, joinRole, s.isTrustedLocalOperator(r))
 	if err != nil {
 		status := http.StatusInternalServerError
 		if errors.Is(err, room.ErrBadInput) {
@@ -1179,11 +1248,11 @@ func (s *Server) handleJoin(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handlePairCreate(w http.ResponseWriter, r *http.Request) {
-	roomID, _, ok := s.resolveHub(w, r)
+	roomID, hub, ok := s.resolveHub(w, r)
 	if !ok {
 		return
 	}
-	user, _, ok := s.requireUser(w, r)
+	user, _, ok := s.requireRoomMemberOrOwner(w, r, hub)
 	if !ok {
 		return
 	}
@@ -1212,8 +1281,12 @@ func (s *Server) handlePairClaim(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	targetUID, err := s.auth.ClaimPairCode(roomID, req.Code)
+	targetUID, err := s.auth.ClaimPairCodeWithLimit(roomID, req.Code, remoteIP(r))
 	if err != nil {
+		if errors.Is(err, auth.ErrRateLimited) {
+			writeErrorJSON(w, r, http.StatusTooManyRequests, err.Error())
+			return
+		}
 		writeErrorJSON(w, r, http.StatusGone, "invalid, already used, or expired pair code")
 		return
 	}
@@ -1258,8 +1331,12 @@ func (s *Server) handleSSE(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	user, ok := s.requireRoomReader(w, r, hub)
+	if !ok {
+		return
+	}
 	var uid string
-	if user, _, err := s.auth.AuthenticateRequest(r); err == nil && user != nil {
+	if user != nil {
 		uid = user.ID
 	}
 
@@ -1319,7 +1396,7 @@ func (s *Server) handlePresence(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	user, _, ok := s.requireUser(w, r)
+	user, _, ok := s.requireRoomMemberOrOwner(w, r, hub)
 	if !ok {
 		return
 	}
@@ -1339,7 +1416,7 @@ func (s *Server) handleDraft(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	user, _, ok := s.requireUser(w, r)
+	user, _, ok := s.requireRoomMemberOrOwner(w, r, hub)
 	if !ok {
 		return
 	}
@@ -1360,7 +1437,7 @@ func (s *Server) handleLockIn(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	user, _, ok := s.requireUser(w, r)
+	user, _, ok := s.requireRoomMemberOrOwner(w, r, hub)
 	if !ok {
 		return
 	}
@@ -1381,7 +1458,7 @@ func (s *Server) handleSubmitOrReveal(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	user, _, ok := s.requireUser(w, r)
+	user, _, ok := s.requireRoomMemberOrOwner(w, r, hub)
 	if !ok {
 		return
 	}
@@ -1409,7 +1486,7 @@ func (s *Server) handleSkip(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	user, _, ok := s.requireUser(w, r)
+	user, _, ok := s.requireRoomMemberOrOwner(w, r, hub)
 	if !ok {
 		return
 	}
@@ -1425,7 +1502,7 @@ func (s *Server) handleVoteNext(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	user, _, ok := s.requireUser(w, r)
+	user, _, ok := s.requireRoomMemberOrOwner(w, r, hub)
 	if !ok {
 		return
 	}
@@ -1441,7 +1518,7 @@ func (s *Server) handleForceNext(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	user, _, ok := s.requireUser(w, r)
+	user, _, ok := s.requireRoomMemberOrOwner(w, r, hub)
 	if !ok {
 		return
 	}
@@ -1457,7 +1534,7 @@ func (s *Server) handleNext(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	user, _, ok := s.requireUser(w, r)
+	user, _, ok := s.requireRoomMemberOrOwner(w, r, hub)
 	if !ok {
 		return
 	}
@@ -1488,7 +1565,7 @@ func (s *Server) handleSelfGrade(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	user, _, ok := s.requireUser(w, r)
+	user, _, ok := s.requireRoomMemberOrOwner(w, r, hub)
 	if !ok {
 		return
 	}
@@ -1512,8 +1589,12 @@ func (s *Server) handleFallbackAPI(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	user, _, ok := s.requireRoomMemberOrOwner(w, r, hub)
+	user, role, ok := s.requireRoomMemberOrOwner(w, r, hub)
 	if !ok {
+		return
+	}
+	if role != "host" {
+		writeErrorJSON(w, r, http.StatusForbidden, "only the room host can switch the room to the fallback API")
 		return
 	}
 	if !s.hasFallbackLLM() {
@@ -1541,7 +1622,7 @@ func (s *Server) handleClarify(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	user, _, ok := s.requireUser(w, r)
+	user, _, ok := s.requireRoomMemberOrOwner(w, r, hub)
 	if !ok {
 		return
 	}
@@ -1567,8 +1648,11 @@ func (s *Server) handleAddDirective(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	user, _, ok := s.requireUser(w, r)
+	user, role, ok := s.requireRoomMemberOrOwner(w, r, hub)
 	if !ok {
+		return
+	}
+	if !s.guestMayPostUntrusted(w, r, hub, role) {
 		return
 	}
 	var req struct {
@@ -1592,8 +1676,11 @@ func (s *Server) handleDeleteDirective(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	user, _, ok := s.requireUser(w, r)
+	user, role, ok := s.requireRoomMemberOrOwner(w, r, hub)
 	if !ok {
+		return
+	}
+	if !s.guestMayPostUntrusted(w, r, hub, role) {
 		return
 	}
 	dirID, err := strconv.ParseInt(r.PathValue("dir_id"), 10, 64)
@@ -1608,13 +1695,27 @@ func (s *Server) handleDeleteDirective(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, r, http.StatusOK, map[string]any{"ok": true})
 }
 
+// guestMayPostUntrusted blocks guest-role steering directives unless the room trusts guest
+// content (allow_guest_uploads), matching DESIGN.md §4 "guests ... optionally cannot post directives".
+func (s *Server) guestMayPostUntrusted(w http.ResponseWriter, r *http.Request, hub *room.Hub, role string) bool {
+	if role == "guest" && !hub.RoomMetaSnapshot().AllowGuestUploads {
+		writeErrorJSON(w, r, http.StatusForbidden, "guests cannot post directives in this room")
+		return false
+	}
+	return true
+}
+
 func (s *Server) handleHistoryList(w http.ResponseWriter, r *http.Request) {
 	_, hub, ok := s.resolveHub(w, r)
 	if !ok {
 		return
 	}
+	user, ok := s.requireRoomReader(w, r, hub)
+	if !ok {
+		return
+	}
 	var uid string
-	if user, _, err := s.auth.AuthenticateRequest(r); err == nil && user != nil {
+	if user != nil {
 		uid = user.ID
 	}
 	items, err := hub.ListHistory(uid, 50)
@@ -1635,8 +1736,12 @@ func (s *Server) handleHistoryDetail(w http.ResponseWriter, r *http.Request) {
 		writeErrorJSON(w, r, http.StatusBadRequest, "invalid question id")
 		return
 	}
+	user, ok := s.requireRoomReader(w, r, hub)
+	if !ok {
+		return
+	}
 	var uid string
-	if user, _, err := s.auth.AuthenticateRequest(r); err == nil && user != nil {
+	if user != nil {
 		uid = user.ID
 	}
 	detail, err := hub.GetHistoryDetail(uid, qID)
@@ -2230,7 +2335,12 @@ func (s *Server) handleImportPack(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	if _, _, ok := s.requireRoomMemberOrOwner(w, r, hub); !ok {
+	_, role, ok := s.requireRoomMemberOrOwner(w, r, hub)
+	if !ok {
+		return
+	}
+	if role != "host" {
+		writeErrorJSON(w, r, http.StatusForbidden, "only the room host can import replay packs")
 		return
 	}
 
@@ -2635,6 +2745,16 @@ func requestBaseURL(r *http.Request) string {
 	return scheme + "://" + host
 }
 
+// remoteIP returns the TCP peer IP. Forwarding headers are deliberately ignored: they are
+// client-controlled and the server has no trusted-proxy configuration.
+func remoteIP(r *http.Request) string {
+	host, _, err := net.SplitHostPort(r.RemoteAddr)
+	if err != nil {
+		host = r.RemoteAddr
+	}
+	return strings.TrimSpace(host)
+}
+
 func isLoopbackRemote(remoteAddr string) bool {
 	host, _, err := net.SplitHostPort(remoteAddr)
 	if err != nil {
@@ -2685,7 +2805,8 @@ func generateRoomSlug(title string) (string, error) {
 		base = "room"
 	}
 
-	rnd := make([]byte, 2)
+	// 64 random bits: room links double as capabilities for allow_guests rooms.
+	rnd := make([]byte, 8)
 	if _, err := rand.Read(rnd); err != nil {
 		return "", fmt.Errorf("generate room slug: %w", err)
 	}

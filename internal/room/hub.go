@@ -646,6 +646,17 @@ func (h *Hub) HasPlayer(userID string) bool {
 	return ok
 }
 
+// PlayerRole returns userID's role in this room and whether they are a member.
+func (h *Hub) PlayerRole(userID string) (string, bool) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	pr, ok := h.players[userID]
+	if !ok {
+		return "", false
+	}
+	return pr.role, true
+}
+
 // RoomMetaSnapshot returns a copy of the room's durable metadata/settings row.
 func (h *Hub) RoomMetaSnapshot() db.Room {
 	h.mu.Lock()
@@ -725,9 +736,22 @@ func (h *Hub) ensurePlayerLocked(userID, displayName, role string) *playerRuntim
 	return pr
 }
 
-// Join registers or merges a participant in the room.
+// Join registers or merges a participant in the room with the "player" role.
 // If TrustNames is false (default), a new browser gets its own user_id to prevent impersonation.
 func (h *Hub) Join(displayName string) (*UserView, error) {
+	return h.JoinWithRole(displayName, "player", false)
+}
+
+// JoinWithRole registers a new anonymous participant with role ("player" or "guest").
+// When claimHostIfVacant is set and no current member is host, the joiner becomes host instead;
+// callers must only set it for a trusted operator (never merely for the first joiner).
+func (h *Hub) JoinWithRole(displayName, role string, claimHostIfVacant bool) (*UserView, error) {
+	if role == "" {
+		role = "player"
+	}
+	if role != "player" && role != "guest" {
+		return nil, fmt.Errorf("%w: invalid join role %q", ErrBadInput, role)
+	}
 	name := strings.TrimSpace(displayName)
 	if name == "" || len([]rune(name)) > 40 {
 		return nil, fmt.Errorf("%w: display_name must be 1..40 characters", ErrBadInput)
@@ -740,7 +764,6 @@ func (h *Hub) Join(displayName string) (*UserView, error) {
 
 	h.mu.Lock()
 	var user *db.User
-	role := "player"
 
 	if h.cfg.TrustNames {
 		existing, err := h.db.FindUserByNameInRoom(h.cfg.RoomID, name)
@@ -757,7 +780,7 @@ func (h *Hub) Join(displayName string) (*UserView, error) {
 	}
 
 	if user == nil {
-		if len(h.players) == 0 {
+		if claimHostIfVacant && !h.hasHostLocked() {
 			role = "host"
 		}
 		created, err := h.db.CreateUser(name, true)
@@ -784,6 +807,15 @@ func (h *Hub) Join(displayName string) (*UserView, error) {
 	deliverSSE(msgs)
 	h.emitUserActivity()
 	return &UserView{ID: user.ID, DisplayName: user.DisplayName, Role: role}, nil
+}
+
+func (h *Hub) hasHostLocked() bool {
+	for _, p := range h.players {
+		if p.role == "host" {
+			return true
+		}
+	}
+	return false
 }
 
 // JoinAccount joins an authenticated (--hosted) user to the room using their durable user ID
@@ -1356,8 +1388,21 @@ func (h *Hub) SubmitGrades(qID int64, grades []GradeSubmissionInput) error {
 		seq = *qRow.SeqNum
 	}
 
+	// Late agent grades must not override (or double-count mastery on top of) a learner's self-grade.
+	selfGraded := make(map[string]bool)
+	if subs, err := h.db.ListSubmissionsForQuestion(qID); err == nil {
+		for _, sub := range subs {
+			if sub.Score != nil && sub.Feedback != nil && *sub.Feedback == selfGradedFeedback {
+				selfGraded[sub.UserID] = true
+			}
+		}
+	}
+
 	for _, g := range grades {
 		uid := strings.TrimSpace(g.UserID)
+		if selfGraded[uid] {
+			continue
+		}
 		fb := strings.TrimSpace(g.Feedback)
 		if err := h.db.UpdateSubmissionGrade(qID, uid, g.Score, fb); err != nil {
 			h.mu.Unlock()
@@ -1394,7 +1439,11 @@ func (h *Hub) SubmitGrades(qID int64, grades []GradeSubmissionInput) error {
 	return nil
 }
 
-// SubmitSelfGrade records a learner's 0 / 0.5 / 1.0 self-evaluation on a revealed short_answer submission.
+// selfGradedFeedback marks a submission whose score came from SubmitSelfGrade.
+const selfGradedFeedback = "Self-graded."
+
+// SubmitSelfGrade records a learner's 0 / 0.5 / 1.0 self-evaluation on a revealed short_answer
+// submission that is still ungraded. Each submission can be self-graded at most once.
 func (h *Hub) SubmitSelfGrade(userID string, qID int64, score float64) error {
 	var normScore float64
 	switch {
@@ -1431,8 +1480,34 @@ func (h *Hub) SubmitSelfGrade(userID string, qID int64, score float64) error {
 		h.mu.Unlock()
 		return ErrInvalidState
 	}
+	if qRow.QType != "short_answer" {
+		h.mu.Unlock()
+		return fmt.Errorf("%w: self-grading only applies to short_answer questions", ErrInvalidState)
+	}
+	// Only a submission still awaiting a grade (score IS NULL, i.e. self_grade_required) may be
+	// self-graded, and only once: otherwise any score could be overwritten and mastery pumped.
+	subs, err := h.db.ListSubmissionsForQuestion(targetQID)
+	if err != nil {
+		h.mu.Unlock()
+		return err
+	}
+	found := false
+	for _, sub := range subs {
+		if sub.UserID != userID {
+			continue
+		}
+		found = true
+		if sub.Score != nil {
+			h.mu.Unlock()
+			return fmt.Errorf("%w: submission is already graded", ErrInvalidState)
+		}
+	}
+	if !found {
+		h.mu.Unlock()
+		return ErrNotFound
+	}
 
-	if err := h.db.UpdateSubmissionGrade(targetQID, userID, normScore, "Self-graded."); err != nil {
+	if err := h.db.UpdateSubmissionGrade(targetQID, userID, normScore, selfGradedFeedback); err != nil {
 		h.mu.Unlock()
 		if errors.Is(err, sql.ErrNoRows) {
 			return ErrNotFound
@@ -1677,6 +1752,17 @@ func (h *Hub) PostClarify(userID string, qID int64, content string, isDispute bo
 	if targetQID == 0 {
 		h.mu.Unlock()
 		return nil, ErrInvalidState
+	}
+	// Ask Why / disputes hand the canonical explanation to the agent/LLM and broadcast the reply,
+	// so they are only allowed once the target question has been revealed.
+	qRow, err := h.db.GetQuestion(targetQID)
+	if err != nil || qRow.RoomID != h.cfg.RoomID {
+		h.mu.Unlock()
+		return nil, ErrNotFound
+	}
+	if qRow.Status != "revealed" {
+		h.mu.Unlock()
+		return nil, fmt.Errorf("%w: ask why is only available after the question is revealed", ErrInvalidState)
 	}
 
 	uid := userID
