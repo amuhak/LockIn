@@ -690,6 +690,7 @@
     const loadingTask = pdfjs.getDocument({ data: buf, isEvalSupported: false });
     const doc = await loadingTask.promise;
     const pages = [];
+    let emptyPages = 0;
     for (let p = 1; p <= doc.numPages; p++) {
       if (onProgress) onProgress(p, doc.numPages);
       const page = await doc.getPage(p);
@@ -709,6 +710,11 @@
         }
       }
       const cleanText = text.replace(/\n{3,}/g, '\n\n').trim();
+      if (!cleanText) {
+        // No text layer (likely a scanned image): never index a bare "Page N" chunk.
+        emptyPages++;
+        continue;
+      }
       const firstLine = (cleanText.split('\n')[0] || '').trim();
       const heading = firstLine && firstLine.length <= 90 ? firstLine : ('Page ' + p);
       pages.push({
@@ -717,7 +723,7 @@
         text: cleanText
       });
     }
-    return pages;
+    return { pages: pages, emptyPages: emptyPages, totalPages: doc.numPages };
   }
 
   /**
@@ -1521,9 +1527,9 @@
     const qType = String(q.type || q.q_type || 'single').toLowerCase();
 
     // Self-grade bar for ungraded short_answer or when backend signals self_grade_required
+    // Server accepts self-grade only once, for the caller's own ungraded short_answer.
     const needsSelfGrade = Boolean(
-      (state && state.self_grade_required) ||
-      (qType === 'short_answer' && mySub && (mySub.score === null || mySub.score === undefined))
+      qType === 'short_answer' && mySub && (mySub.score === null || mySub.score === undefined)
     );
     dom.selfGradeBar.hidden = !needsSelfGrade;
     dom.selfGradeGroup.querySelectorAll('button').forEach((b) => { b.disabled = false; });
@@ -1629,7 +1635,7 @@
         ? ('BRAIN OFFLINE — ' + spacedDue + ' SPACED-REP ITEM(S) DUE FOR ZERO-COST REPLAY.')
         : 'BRAIN OFFLINE — NO RECENT HEARTBEAT. SPACED-REP REPLAY AVAILABLE WHEN ITEMS ARE DUE.';
       dom.btnPlaySpacedRep.hidden = false;
-      dom.btnFallbackApi.hidden = !hasFallback;
+      dom.btnFallbackApi.hidden = !hasFallback || !isRoomHost();
     } else {
       dom.brainOfflineWarn.hidden = true;
       dom.btnFallbackApi.hidden = true;
@@ -2046,6 +2052,8 @@
     const quotaBytes = (res && res.quota_bytes) ? Number(res.quota_bytes) : (100 * 1024 * 1024);
 
     dom.railSourcesCount.textContent = items.length + ' SOURCES';
+    dom.btnImportPack.hidden = !isRoomHost();
+
     dom.sourcesQuotaText.textContent = 'USED ' + formatBytes(usedBytes) + ' / ' + formatBytes(quotaBytes);
     const pct = Math.min(100, Math.max(0, quotaBytes > 0 ? (usedBytes / quotaBytes) * 100 : 0));
     dom.sourcesQuotaFill.style.width = pct.toFixed(1) + '%';
@@ -2056,6 +2064,9 @@
       : false;
     const isGuestBlocked = Boolean(me && String(me.role || '').toLowerCase() === 'guest' && !allowGuestUploads);
     dom.sourcesGuestNote.hidden = !isGuestBlocked;
+    // Guests may steer only when the host allows guest contributions (server enforces the same).
+    dom.directiveInput.disabled = isGuestBlocked;
+    document.querySelectorAll('[data-directive-chip]').forEach((chip) => { chip.disabled = isGuestBlocked; });
     dom.sourcesUploadWrap.hidden = isGuestBlocked;
 
     dom.sourcesList.textContent = '';
@@ -2195,25 +2206,40 @@
       const fd = new FormData();
       fd.append('file', file);
       fd.append('tag', tag);
+      const warnings = [];
 
       if (file.name.toLowerCase().endsWith('.pdf')) {
         dom.sourcesUploadStatus.textContent = 'LOADING PDF.JS EXTRACTOR...';
-        const pages = await extractPdfPages(file, (p, total) => {
+        const pdf = await extractPdfPages(file, (p, total) => {
           dom.sourcesUploadStatus.textContent = 'EXTRACTING PDF PAGE ' + p + ' / ' + total + '...';
         });
-        fd.append('extracted_pages', JSON.stringify(pages));
+        if (pdf.pages.length === 0) {
+          throw new Error('NONE OF THE ' + pdf.totalPages + ' PDF PAGES HAS EXTRACTABLE TEXT (SCANNED?). UPLOAD A TEXT-LAYER PDF.');
+        }
+        if (pdf.emptyPages * 2 > pdf.totalPages) {
+          warnings.push(pdf.emptyPages + ' OF ' + pdf.totalPages + ' PDF PAGES HAD NO EXTRACTABLE TEXT (SCANNED?) AND WERE SKIPPED');
+        }
+        fd.append('extracted_pages', JSON.stringify(pdf.pages));
       }
 
       dom.sourcesUploadStatus.textContent = 'UPLOADING & INDEXING IN FTS5...';
-      await apiRequest('/sources', {
+      const created = await apiRequest('/sources', {
         method: 'POST',
         body: fd
       });
+      if (created && Array.isArray(created.warnings)) {
+        created.warnings.forEach((w) => warnings.push(String(w).toUpperCase()));
+      }
 
       setSelectedSourceFile(null);
       dom.sourcesFileInput.value = '';
-      dom.sourcesUploadStatus.hidden = true;
-      showToast('SOURCE UPLOADED & INDEXED', 'ok');
+      if (warnings.length) {
+        dom.sourcesUploadStatus.textContent = 'UPLOADED WITH WARNINGS: ' + warnings.join('; ');
+        showToast('SOURCE UPLOADED — ' + warnings[0], 'warn');
+      } else {
+        dom.sourcesUploadStatus.hidden = true;
+        showToast('SOURCE UPLOADED & INDEXED', 'ok');
+      }
       await refreshSourcesList();
     } catch (err) {
       dom.sourcesUploadStatus.textContent = 'UPLOAD FAILED: ' + err.message;

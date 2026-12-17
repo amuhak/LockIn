@@ -26,7 +26,7 @@ It is designed around four core principles:
 ### Server Modes
 | Flag | Target Use Case | Auth & Rooms |
 |---|---|---|
-| `grind serve` *(default)* | Ephemeral cram session with friends or solo algo grinding | Zero login wall. Auto-creates one default room at `/`. Device cookie + 4-digit/QR pair code for phone handoff (optional `--trust-names` for casual LAN). |
+| `grind serve` *(default)* | Ephemeral cram session with friends or solo algo grinding | Zero login wall. Auto-creates one default room at `/`. Device cookie + 4-digit pair code for phone handoff (optional `--trust-names` for casual LAN). |
 | `grind serve --hosted` | Always-on server hosted for friends (e.g., over Tailscale / custom domain) | Accounts in SQLite (Argon2id passwords + `sessions` table + optional `--invite-code`), user dashboard, multi-room creation, persistent per-user mastery across sessions. **Guest-join links** remain supported per room (read/play only by default). |
 
 ### Per-Room Brain Modes
@@ -79,7 +79,7 @@ flowchart TB
 ```
 
 ### Network & Client Portability Guarantees
-- **Single SSE stream per browser origin:** `app.js` coordinates tabs via `BroadcastChannel` (falling back to per-tab SSE if unavailable) so opening multiple tabs never exhausts HTTP/1.1's 6-connection-per-origin limit.
+- **Single SSE stream per room per browser:** `app.js` elects one leader tab per room via a `BroadcastChannel` named after the room (falling back to per-tab SSE if unavailable), so extra tabs of the same room open no extra connections. Each distinct room open in a browser holds its own stream.
 - **Proxy-safe SSE:** Always emits `X-Accel-Buffering: no`, `Cache-Control: no-cache`, explicit `http.Flusher` flushes, and 15s heartbeats (survives nginx, Tailscale Funnel, `cloudflared`, ngrok, and mobile sleep).
 - **Relative URLs & bundled offline assets:** Zero hardcoded origins; KaTeX, Mermaid.js, and `pdf.js` are bundled in the binary for flaky Wi-Fi or local-only LANs.
 - **Accessibility & Speed:** All `visual` blocks include an `alt` description for screen readers. Full keyboard shortcuts during timed rounds (`1–5` select option, `Enter` lock in, `N` vote next).
@@ -100,12 +100,12 @@ flowchart TB
      - `RevealedQuestionDTO` (sent only after transition to `REVEALED`): exposes canonical answers, explanations, rubrics, and graded scores.
 3. **Device Identity & Safe Phone Handoff:**
    - Each participant is identified by a signed `HttpOnly` device cookie (or authenticated account in `--hosted` mode) rather than raw display name, preventing impersonation.
-   - Moving to a phone uses a short-lived **4-digit / QR Pair Device** code shown on the existing device (joining both devices to the same logical `user_id`). Casual trusted LAN rooms can opt into `--trust-names` for zero-code name merging.
+   - Moving to a phone uses a short-lived **4-digit Pair Device** code shown on the existing device (joining both devices to the same logical `user_id`). Casual trusted LAN rooms can opt into `--trust-names` for zero-code name merging.
 4. **Rendering Safety & Strict CSP:**
    - **SVGs are never injected inline into the DOM.** Validated SVGs are rendered strictly via `<img src="data:image/svg+xml;base64,...">` (where browsers completely disable JavaScript and event handlers), paired with a server-side XML allowlist check.
    - Mermaid runs with `securityLevel: 'strict'`; KaTeX runs with `trust: false`.
-   - Clarify/explanation Markdown is sanitized (allowlist HTML sanitizer).
-   - Strict `Content-Security-Policy` header: `default-src 'self'; script-src 'self'; img-src 'self' data:; object-src 'none'; base-uri 'none'`.
+   - No Markdown renderer: clarify/explanation text is HTML-escaped, and only `$…$`/`$$…$$` (KaTeX), `` `code` `` and `**bold**` are rendered. Lists and links show literally.
+   - Strict `Content-Security-Policy` header: `default-src 'self'; script-src 'self'; worker-src 'self'; style-src 'self' 'unsafe-inline'; font-src 'self' data:; img-src 'self' data:; connect-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'`.
 5. **Upload & GPU Abuse Hardening:**
    - `.pptx`/`.docx` zip readers enforce strict **decompressed byte caps** (e.g., 50 MB max decompressed, max 500 entries) to block zip bombs.
    - Hosted mode enforces per-file (e.g., 25 MB) and per-room (e.g., 100 MB) storage quotas.
@@ -122,6 +122,9 @@ stateDiagram-v2
     WAITING_FOR_Q --> ACTIVE: Validated Q popped (or Spaced-Rep replay)
     ACTIVE --> PAUSED: 0 active players connected (freeze timer_remaining)
     PAUSED --> ACTIVE: >=1 active player returns (resume timer)
+    PAUSED --> REVEALED: Submit while paused (via GRADING for short_answer)
+    WAITING_FOR_Q --> PAUSED: Q activated with 0 active players
+    REVEALED --> PAUSED: Next Q activated with 0 active players
     ACTIVE --> GRADING: Submit triggered & type == short_answer (ai/agent)
     ACTIVE --> REVEALED: Submit triggered & deterministic grading
     GRADING --> REVEALED: Grades received (or timeout -> self-grade fallback)
@@ -152,13 +155,13 @@ stateDiagram-v2
 ## 6. Adaptation, Per-User Mastery & Spaced Repetition
 
 ### Per-User Mastery & Room Targeting
-Because learners have individual skill levels even inside a shared room, mastery is stored **per `(user_id, room_id, skill_key)`** (with cross-room user rollups in `--hosted` mode):
+Because learners have individual skill levels even inside a shared room, mastery is stored **per `(user_id, room_id, skill_key)`** (the `--hosted` dashboard rolls these up across rooms in the browser: attempt-weighted mean mastery, max difficulty):
 
 - **Mastery Update Rule (EMA):** After each scored submission (`score ∈ [0.0, 1.0]`):
   $$m_{\text{new}} = (1 - \alpha)\,m_{\text{old}} + \alpha \cdot \text{score} \quad (\alpha = 0.25,\ m_0 = 0.30)$$
 - **Difficulty Hysteresis (`1..5`):**
-  - Increase difficulty by `+1` (max `5`) when `m >= 0.80` or after 2 consecutive `score >= 0.9` at the current level.
-  - Decrease difficulty by `-1` (min `1`) when `m <= 0.35` or after 2 consecutive misses (`score < 0.5`).
+  - Increase difficulty by `+1` (max `5`) when `m >= 0.80` and this `score >= 0.5`, or after 2 consecutive `score >= 0.9` at the current level.
+  - Otherwise decrease by `-1` (min `1`) when `m <= 0.35` and this `score < 0.9`, or after 2 consecutive misses (`score < 0.5`).
 - **Configurable Group Targeting Policy (per room):**
   1. `weakest_active` *(default)*: Targets the lowest-mastery skill among active (non-`:zzz:`) players, weighted toward skills where at least one active player is below `0.65`.
   2. `rotating_focus`: Round-robins whose personal weakest skill drives each turn so nobody gets permanently bored or drowned.
@@ -209,7 +212,7 @@ Because learners have individual skill levels even inside a shared room, mastery
 |---|---|---|
 | `single` | `options: [{id, text}]`, `correct: ["B"]`, `shuffle: true` | Deterministic (`1.0` / `0.0`). Server shuffles `A–E` unless `shuffle: false`. |
 | `multiple` | `options`, `correct: ["A","C"]`, `exact_count: 2`, `scoring: "partial_half" \| "exact"` | Deterministic. `partial_half`: all right = `1.0`, clean subset = `0.5`, any wrong = `0.0`. |
-| `numeric` | `answer: {value, accepted_values?, expr?, tolerance, unit, accept_fractions}` | Deterministic in Go (decimals, scientific notation, fractions `3/8`, optional units). `expr` is evaluated by a safe Go math parser at push time to verify `value`. |
+| `numeric` | `answer: {value, accepted_values?, expr?, tolerance, unit, accept_fractions}` | Deterministic in Go (decimals, scientific notation, fractions `3/8`, optional units). `expr` is optional; when given, a safe Go math parser evaluates it at push time to verify `value` (without it, `value` is accepted unchecked). |
 | `short_answer` | `rubric: [...]`, `sample_answer`, `grading_mode: "ai" \| "self"` | Transitions room through `GRADING` while rubric grader runs (LLM or Agent `grade_request`; auto-falls back to `self` on 30s timeout). |
 | `ordering` | `items: [{id, text}]`, `correct_order: [...]` | Deterministic (exact or Kendall-tau partial credit). |
 
@@ -244,13 +247,13 @@ A unified **Sources** drawer lets authorized users upload PDFs, `.pptx`, `.docx`
 
 Incorporating empirical results from [finding.md](./finding.md):
 
-- **Flat Prompt Architecture:** Reconstructs a fresh `<1,100` token state prompt (+ `<=1,400` token source chunks when files exist) every turn from SQLite—never appends raw multi-turn transcripts.
+- **Flat Prompt Architecture:** Reconstructs a fresh state prompt every turn from SQLite—never appends raw multi-turn transcripts. Source excerpts are capped at `4,800` chars; every active directive is included; total prompt size is not measured.
 - **Reasoning-First JSON Schema:** Requires `"explanation"` before `"correct"` so the model derives the solution before committing.
 - **Verification Gate (`~0.6–5s`):**
-  - `numeric` questions: deterministic Go `answer.expr` evaluation (0ms, catches arithmetic bugs).
+  - `numeric` questions: deterministic Go `answer.expr` evaluation when `expr` is present (0ms, catches arithmetic bugs); without it, unchecked.
   - `single`/`multiple` questions: blind verification without revealing the generator's answer (`temperature=0.2`). In `hybrid` mode, routes verification to the **second model** to eliminate correlated same-model blind spots.
 - **Async Prefetch Buffer (`buffered_ahead = 2`):** Hides 40–85s L4/L5 reasoning latency behind reading/answering time.
-- **Resilient API Client & Fair GPU Queue:** 5 retries with backoff + LaTeX backslash JSON repair sanitizer; global round-robin semaphore (`--llm-max-concurrency 2`) across active hosted rooms; auto-pause on idle rooms.
+- **Resilient API Client & Fair GPU Queue:** 5 attempts total with backoff + LaTeX backslash JSON repair sanitizer; global round-robin semaphore (`--llm-max-concurrency 2`) across active hosted rooms; auto-pause on idle rooms.
 
 ---
 
@@ -280,7 +283,7 @@ You are running a live multiplayer study room using the course materials in this
 ### Single-Binary CLI Subcommands
 ```bash
 grind serve [--port 8080] [--hosted] [--invite-code CODE] [--llm-url URL] [--llm-model MODEL] [--ui-dir ./ui]
-grind eject-ui [--out ./ui]                          # Extract embedded HTML/CSS/JS for live editing
+grind eject-ui [--out ./ui] [--force]                # Extract embedded HTML/CSS/JS + vendor assets for live editing
 grind wait  --url URL --token TOK                    # Shell wrapper for GET /wait
 grind push  --url URL --token TOK < question.json    # Shell wrapper for POST /push
 grind reply --url URL --token TOK --q 42 "..."       # Shell wrapper for POST /reply
@@ -505,7 +508,7 @@ Grind uses an **industrial control-surface** aesthetic inspired by vintage Braun
 Every UI screen, ejected override, and contributor PR must obey:
 - **Zero floating cards inside cards** — the viewport itself is a continuous edge-to-edge control surface sliced by `1px` engraved seams (`--rule`).
 - **Zero pill badges (`border-radius: 999px`)** and **zero rounded containers (`border-radius: 0` everywhere except `7px` circular hardware LED dots)**.
-- **Zero drop shadows, gradients, glassmorphism, or emoji status icons** (status is conveyed by crisp `7px` hardware LEDs + monospace micro-labels).
+- **Zero drop shadows, gradients, glassmorphism, or emoji status icons** (the `3px` selection stripe is a flat `box-shadow: inset 3px 0 0 0`, not a shadow; status is conveyed by crisp `7px` hardware LEDs + monospace micro-labels).
 - **Zero blazing neon flood-fills** — accent color is applied with physical restraint (`3px` left selection stripe, soft tinted switch, `2px` top actuator edge, `7px` LED dot, and countdown numerals).
 
 ### Polarities & Canonical Tokens (`ui/tokens.css`)
@@ -542,11 +545,11 @@ All themes share one CSS variable contract so switching polarity re-themes the e
 
 ---
 
-## 13. Proposed Repository Structure
+## 13. Repository Structure
 
 ```text
 grind/
-├── cmd/grind/main.go             # Unified CLI (serve, eject-ui, wait, push, reply, mcp, bench, export)
+├── cmd/grind/main.go             # Unified CLI (serve, eject-ui, state, wait, push, reply, grade, regrade, mcp, bench, export, import)
 ├── internal/
 │   ├── db/                       # Pure-Go SQLite (WAL + FK ON), migrations, FTS5 triggers
 │   ├── room/                     # In-memory Hub, state machine (ACTIVE/PAUSED/GRADING/REVEALED), SSE broker
@@ -555,14 +558,19 @@ grind/
 │   ├── library/                  # Browser pdf.js intake, pure-Go PPTX/DOCX (zip-bomb safe), FTS5 chunker
 │   ├── llm/                      # OpenAI-compat client, retry/JSON repair, verifier gate, fair GPU queue
 │   ├── agent/                    # /agent.md (with untrusted-data framing), /wait heartbeat broker, MCP server
-│   ├── auth/                     # Argon2id accounts, sessions, invite codes, device cookies & QR pair codes
+│   ├── auth/                     # Argon2id accounts, sessions, invite codes, device cookies & pair codes
+│   ├── server/                   # HTTP/SSE router, CSP/security headers, static UI caching, API handlers
 │   └── export/                   # Misses Markdown/LaTeX exporter & .grind.json replay packs
 ├── ui/                           # Embedded via go:embed (ejectable via `grind eject-ui`)
+│   ├── embed.go                  # DistFS (dist/) + SourceFS (readable sources for eject-ui)
 │   ├── index.html
 │   ├── tokens.css                # Braun / Dieter Rams polarities (2 AM Anodized, #000000, Matte Putty)
 │   ├── style.css                 # Engraved hairline grid & mobile drawer/sticky-bar layout
 │   ├── app.js                    # BroadcastChannel SSE, keyboard shortcuts, safe SVG <img> rendering
-│   └── vendor/                   # Bundled offline KaTeX, Mermaid (strict), pdf.js
+│   ├── vendor/katex/             # Bundled offline KaTeX (source for the build)
+│   └── dist/                     # Built & committed: minified shell + vendor/{katex,mermaid,pdfjs}
+├── scripts/build-ui.mjs          # esbuild minify; copies Mermaid & pdf.js from node_modules into dist/vendor
+├── Dockerfile, docker-compose.yml
 ├── AGENT.md                      # Quickstart guide for coding agents working with or modifying the repo
 ├── DESIGN.md                     # This specification
 └── .github/workflows/release.yml # Cross-compile releases (win/mac/linux x amd64/arm64)
@@ -573,7 +581,7 @@ grind/
 ## 14. Phased Implementation Roadmap
 
 1. **v0.1 — Tight Playable MVP (Local Mode + Agent Bridge):**
-   - Pure-Go SQLite (`WAL` + `FK ON`), `grind serve`, in-memory `room.Hub`, `BroadcastChannel` SSE (`X-Accel-Buffering: no`), device-cookie identity + 4-digit/QR pair code, `ACTIVE`/`PAUSED`/`REVEALED`, adaptive timer, lock-in failsafe, smart `:zzz:` idle, vote-to-next, keyboard shortcuts (`1–5`, `Enter`).
+   - Pure-Go SQLite (`WAL` + `FK ON`), `grind serve`, in-memory `room.Hub`, `BroadcastChannel` SSE (`X-Accel-Buffering: no`), device-cookie identity + 4-digit pair code, `ACTIVE`/`PAUSED`/`REVEALED`, adaptive timer, lock-in failsafe, smart `:zzz:` idle, vote-to-next, keyboard shortcuts (`1–5`, `Enter`).
    - `single` + `numeric` (with Go `answer.expr` verification) + bundled KaTeX (`trust: false`) + strict `PublicQuestionDTO` stripping + cross-ref-safe shuffler.
    - `/agent.md` (with `<untrusted_room_data>` guardrails), `GET /wait` (with brain heartbeat), `POST /push`, `POST /reply`, shared "Ask Why" reveal chat, and `grind eject-ui`.
 2. **v0.2 — Multi-Type Questions, Rich Visuals, Steering & Room Library:**

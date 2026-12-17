@@ -16,9 +16,11 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"log"
 	"mime"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"path"
 	"path/filepath"
@@ -46,6 +48,7 @@ const (
 	maxAPIBodyBytes   = 256 << 10
 	maxImportBytes    = 2 << 20 // 2 MiB
 	sseKeepalive      = 15 * time.Second
+	loginRateLimit    = 10 // attempts per minute, per client IP and per username
 	defaultAppVersion = "0.4.0"
 )
 
@@ -110,6 +113,10 @@ type sourceDTO struct {
 	UploadedByName string  `json:"uploaded_by_name"`
 	CreatedAt      int64   `json:"created_at"`
 	ChunkCount     int     `json:"chunk_count"`
+
+	// Upload-only diagnostics (e.g. most PDF pages had no extractable text).
+	EmptyPagesSkipped int      `json:"empty_pages_skipped,omitempty"`
+	Warnings          []string `json:"warnings,omitempty"`
 }
 
 // Server serves the Grind web app, SSE event streams, player/hosted REST API,
@@ -203,10 +210,9 @@ func newServer(database *db.DB, authMgr *auth.Manager, mgr *room.Manager, defaul
 		version:      ver,
 	}
 
-	if opts.UIDir == "" {
-		if err := s.preloadEmbeddedUI(); err != nil {
-			return nil, fmt.Errorf("server.New: preload embedded ui: %w", err)
-		}
+	// Embedded assets are always loaded: --ui-dir layers over them per file.
+	if err := s.preloadEmbeddedUI(); err != nil {
+		return nil, fmt.Errorf("server.New: preload embedded ui: %w", err)
 	}
 
 	s.registerRoutes()
@@ -307,7 +313,7 @@ func (s *Server) registerRoutes() {
 
 	// Per-room HTML SPA shell
 	s.mux.HandleFunc("GET /r/{id}", s.handleRoomHTML)
-	s.mux.HandleFunc("GET /r/{id}/{$}", s.handleRoomHTML)
+	s.mux.HandleFunc("GET /r/{id}/{$}", s.handleRoomHTMLTrailingSlash)
 
 	// Player API (multi-room aware)
 	s.mux.HandleFunc("GET /api/r/{id}/meta", s.handleMeta)
@@ -432,16 +438,48 @@ func (s *Server) requireRoomMemberOrOwner(w http.ResponseWriter, r *http.Request
 		}
 		return user, "host", true
 	}
-	if !hub.HasPlayer(user.ID) {
+	role, member := hub.PlayerRole(user.ID)
+	if !member {
 		writeErrorJSON(w, r, http.StatusForbidden, "join the room before accessing room resources")
 		return nil, "", false
 	}
-	snap := hub.Snapshot(user.ID)
-	role := "player"
-	if snap.Me != nil && snap.Me.Role != "" {
-		role = snap.Me.Role
+	if role == "" {
+		role = "player"
+	}
+	if s.isTrustedLocalOperator(r) {
+		role = "host"
 	}
 	return user, role, true
+}
+
+// isTrustedLocalOperator reports a local-mode request from the machine running the server.
+// Loopback requests carrying proxy forwarding headers (e.g. Tailscale Funnel) are not trusted.
+func (s *Server) isTrustedLocalOperator(r *http.Request) bool {
+	return !s.opts.Hosted &&
+		isLoopbackRemote(r.RemoteAddr) &&
+		len(r.Header.Values("X-Forwarded-For")) == 0 &&
+		len(r.Header.Values("Forwarded")) == 0
+}
+
+// requireRoomReader gates read-only room routes. Hosted rooms with allow_guests=false are
+// readable only by signed-in accounts (who may join them) and existing members.
+func (s *Server) requireRoomReader(w http.ResponseWriter, r *http.Request, hub *room.Hub) (*db.User, bool) {
+	user, _, err := s.auth.AuthenticateRequest(r)
+	if err != nil {
+		user = nil
+	}
+	if !s.opts.Hosted {
+		return user, true
+	}
+	meta := hub.RoomMetaSnapshot()
+	if meta.AllowGuests {
+		return user, true
+	}
+	if user != nil && (!user.IsGuest || hub.HasPlayer(user.ID)) {
+		return user, true
+	}
+	writeErrorJSON(w, r, http.StatusForbidden, "guest access is disabled for this room; sign in first")
+	return nil, false
 }
 
 // resolveAgentOrMember authenticates either a room agent bearer token OR a joined room member/owner.
@@ -666,6 +704,13 @@ func (s *Server) handleAuthLogin(w http.ResponseWriter, r *http.Request) {
 	}
 	if err := decodeJSONBody(r, &req, maxAPIBodyBytes); err != nil {
 		writeErrorJSON(w, r, http.StatusBadRequest, err.Error())
+		return
+	}
+
+	// Per-client-IP and per-username sliding windows bound online password guessing.
+	if !s.auth.AllowRate("login:ip:"+remoteIP(r), loginRateLimit, time.Minute) ||
+		!s.auth.AllowRate("login:user:"+strings.ToLower(strings.TrimSpace(req.Username)), loginRateLimit, time.Minute) {
+		writeErrorJSON(w, r, http.StatusTooManyRequests, auth.ErrRateLimited.Error())
 		return
 	}
 
@@ -986,15 +1031,9 @@ func (s *Server) handleRoomHTML(w http.ResponseWriter, r *http.Request) {
 
 	var raw []byte
 	if s.opts.UIDir != "" {
-		cleanBase, _ := filepath.Abs(s.opts.UIDir)
-		target := filepath.Join(cleanBase, "index.html")
-		data, err := os.ReadFile(target)
-		if err != nil {
-			http.NotFound(w, r)
-			return
-		}
-		raw = data
-	} else {
+		raw, _ = s.readDiskUI("/index.html")
+	}
+	if raw == nil {
 		asset, ok := s.assets["/index.html"]
 		if !ok {
 			http.NotFound(w, r)
@@ -1019,6 +1058,23 @@ func (s *Server) handleRoomHTML(w http.ResponseWriter, r *http.Request) {
 	_, _ = w.Write(rewritten)
 }
 
+// handleRoomHTMLTrailingSlash redirects /r/{id}/ to /r/{id}: the room shell uses ../ asset
+// paths, which would resolve under /r/ when served with a trailing slash.
+func (s *Server) handleRoomHTMLTrailingSlash(w http.ResponseWriter, r *http.Request) {
+	roomID := strings.TrimSpace(r.PathValue("id"))
+	if roomID == "" {
+		http.NotFound(w, r)
+		return
+	}
+	// Relative target ("../{id}") resolves against /r/{id}/ and also survives path-prefix proxies.
+	target := "../" + url.PathEscape(roomID)
+	if r.URL.RawQuery != "" {
+		target += "?" + r.URL.RawQuery
+	}
+	w.Header().Set("Location", target)
+	w.WriteHeader(http.StatusMovedPermanently)
+}
+
 func rewriteRoomHTML(raw []byte) []byte {
 	replacer := strings.NewReplacer(
 		"./vendor/", "../vendor/",
@@ -1038,9 +1094,12 @@ func (s *Server) handleMeta(w http.ResponseWriter, r *http.Request) {
 	}
 	roomMeta := hub.RoomMetaSnapshot()
 
+	user, ok := s.requireRoomReader(w, r, hub)
+	if !ok {
+		return
+	}
 	var uid string
-	user, _, err := s.auth.AuthenticateRequest(r)
-	if err == nil && user != nil {
+	if user != nil {
 		uid = user.ID
 		if s.opts.Hosted && !user.IsGuest && !hub.HasPlayer(user.ID) {
 			_, _ = hub.JoinAccount(user, "")
@@ -1049,10 +1108,8 @@ func (s *Server) handleMeta(w http.ResponseWriter, r *http.Request) {
 	snap := hub.Snapshot(uid)
 	baseURL := requestBaseURL(r)
 
-	// Never trust loopback requests carrying proxy forwarding headers (e.g. Tailscale Funnel).
-	isHost := isLoopbackRemote(r.RemoteAddr) &&
-		len(r.Header.Values("X-Forwarded-For")) == 0 &&
-		len(r.Header.Values("Forwarded")) == 0
+	// Local mode: the operator on loopback is host. Hosted mode: only the owner/host member.
+	isHost := s.isTrustedLocalOperator(r)
 	if snap.Me != nil && snap.Me.Role == "host" {
 		isHost = true
 	}
@@ -1078,7 +1135,7 @@ func (s *Server) handleMeta(w http.ResponseWriter, r *http.Request) {
 		"trust_names":           s.opts.TrustNames,
 		"me":                    snap.Me,
 		"is_host":               isHost,
-		"agent_md_url":          baseURL + "/agent.md",
+		"agent_md_url":          agent.AgentMDURL(baseURL, roomID),
 		"room_url":              baseURL + "/api/r/" + roomID,
 		"agent_prompt_template": agent.BuildAgentPrompt(baseURL, roomID, tokForPrompt),
 		"room_state":            snap,
@@ -1094,8 +1151,12 @@ func (s *Server) handleSnapshot(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
+	user, ok := s.requireRoomReader(w, r, hub)
+	if !ok {
+		return
+	}
 	var uid string
-	if user, _, err := s.auth.AuthenticateRequest(r); err == nil && user != nil {
+	if user != nil {
 		uid = user.ID
 	}
 	writeJSON(w, r, http.StatusOK, hub.Snapshot(uid))
@@ -1159,7 +1220,13 @@ func (s *Server) handleJoin(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	userView, err := hub.Join(req.DisplayName)
+	// Anonymous joiners are guests in hosted mode; in local mode only the loopback operator may
+	// claim a vacant host seat (never simply whoever joins first).
+	joinRole := "player"
+	if s.opts.Hosted {
+		joinRole = "guest"
+	}
+	userView, err := hub.JoinWithRole(req.DisplayName, joinRole, s.isTrustedLocalOperator(r))
 	if err != nil {
 		status := http.StatusInternalServerError
 		if errors.Is(err, room.ErrBadInput) {
@@ -1181,11 +1248,11 @@ func (s *Server) handleJoin(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handlePairCreate(w http.ResponseWriter, r *http.Request) {
-	roomID, _, ok := s.resolveHub(w, r)
+	roomID, hub, ok := s.resolveHub(w, r)
 	if !ok {
 		return
 	}
-	user, _, ok := s.requireUser(w, r)
+	user, _, ok := s.requireRoomMemberOrOwner(w, r, hub)
 	if !ok {
 		return
 	}
@@ -1214,8 +1281,12 @@ func (s *Server) handlePairClaim(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	targetUID, err := s.auth.ClaimPairCode(roomID, req.Code)
+	targetUID, err := s.auth.ClaimPairCodeWithLimit(roomID, req.Code, remoteIP(r))
 	if err != nil {
+		if errors.Is(err, auth.ErrRateLimited) {
+			writeErrorJSON(w, r, http.StatusTooManyRequests, err.Error())
+			return
+		}
 		writeErrorJSON(w, r, http.StatusGone, "invalid, already used, or expired pair code")
 		return
 	}
@@ -1260,8 +1331,12 @@ func (s *Server) handleSSE(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	user, ok := s.requireRoomReader(w, r, hub)
+	if !ok {
+		return
+	}
 	var uid string
-	if user, _, err := s.auth.AuthenticateRequest(r); err == nil && user != nil {
+	if user != nil {
 		uid = user.ID
 	}
 
@@ -1321,7 +1396,7 @@ func (s *Server) handlePresence(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	user, _, ok := s.requireUser(w, r)
+	user, _, ok := s.requireRoomMemberOrOwner(w, r, hub)
 	if !ok {
 		return
 	}
@@ -1341,7 +1416,7 @@ func (s *Server) handleDraft(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	user, _, ok := s.requireUser(w, r)
+	user, _, ok := s.requireRoomMemberOrOwner(w, r, hub)
 	if !ok {
 		return
 	}
@@ -1362,7 +1437,7 @@ func (s *Server) handleLockIn(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	user, _, ok := s.requireUser(w, r)
+	user, _, ok := s.requireRoomMemberOrOwner(w, r, hub)
 	if !ok {
 		return
 	}
@@ -1383,7 +1458,7 @@ func (s *Server) handleSubmitOrReveal(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	user, _, ok := s.requireUser(w, r)
+	user, _, ok := s.requireRoomMemberOrOwner(w, r, hub)
 	if !ok {
 		return
 	}
@@ -1411,7 +1486,7 @@ func (s *Server) handleSkip(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	user, _, ok := s.requireUser(w, r)
+	user, _, ok := s.requireRoomMemberOrOwner(w, r, hub)
 	if !ok {
 		return
 	}
@@ -1427,7 +1502,7 @@ func (s *Server) handleVoteNext(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	user, _, ok := s.requireUser(w, r)
+	user, _, ok := s.requireRoomMemberOrOwner(w, r, hub)
 	if !ok {
 		return
 	}
@@ -1443,7 +1518,7 @@ func (s *Server) handleForceNext(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	user, _, ok := s.requireUser(w, r)
+	user, _, ok := s.requireRoomMemberOrOwner(w, r, hub)
 	if !ok {
 		return
 	}
@@ -1459,7 +1534,7 @@ func (s *Server) handleNext(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	user, _, ok := s.requireUser(w, r)
+	user, _, ok := s.requireRoomMemberOrOwner(w, r, hub)
 	if !ok {
 		return
 	}
@@ -1490,7 +1565,7 @@ func (s *Server) handleSelfGrade(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	user, _, ok := s.requireUser(w, r)
+	user, _, ok := s.requireRoomMemberOrOwner(w, r, hub)
 	if !ok {
 		return
 	}
@@ -1514,8 +1589,12 @@ func (s *Server) handleFallbackAPI(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	user, _, ok := s.requireRoomMemberOrOwner(w, r, hub)
+	user, role, ok := s.requireRoomMemberOrOwner(w, r, hub)
 	if !ok {
+		return
+	}
+	if role != "host" {
+		writeErrorJSON(w, r, http.StatusForbidden, "only the room host can switch the room to the fallback API")
 		return
 	}
 	if !s.hasFallbackLLM() {
@@ -1543,7 +1622,7 @@ func (s *Server) handleClarify(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	user, _, ok := s.requireUser(w, r)
+	user, _, ok := s.requireRoomMemberOrOwner(w, r, hub)
 	if !ok {
 		return
 	}
@@ -1569,8 +1648,11 @@ func (s *Server) handleAddDirective(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	user, _, ok := s.requireUser(w, r)
+	user, role, ok := s.requireRoomMemberOrOwner(w, r, hub)
 	if !ok {
+		return
+	}
+	if !s.guestMayPostUntrusted(w, r, hub, role) {
 		return
 	}
 	var req struct {
@@ -1594,8 +1676,11 @@ func (s *Server) handleDeleteDirective(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	user, _, ok := s.requireUser(w, r)
+	user, role, ok := s.requireRoomMemberOrOwner(w, r, hub)
 	if !ok {
+		return
+	}
+	if !s.guestMayPostUntrusted(w, r, hub, role) {
 		return
 	}
 	dirID, err := strconv.ParseInt(r.PathValue("dir_id"), 10, 64)
@@ -1610,13 +1695,27 @@ func (s *Server) handleDeleteDirective(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, r, http.StatusOK, map[string]any{"ok": true})
 }
 
+// guestMayPostUntrusted blocks guest-role steering directives unless the room trusts guest
+// content (allow_guest_uploads), matching DESIGN.md §4 "guests ... optionally cannot post directives".
+func (s *Server) guestMayPostUntrusted(w http.ResponseWriter, r *http.Request, hub *room.Hub, role string) bool {
+	if role == "guest" && !hub.RoomMetaSnapshot().AllowGuestUploads {
+		writeErrorJSON(w, r, http.StatusForbidden, "guests cannot post directives in this room")
+		return false
+	}
+	return true
+}
+
 func (s *Server) handleHistoryList(w http.ResponseWriter, r *http.Request) {
 	_, hub, ok := s.resolveHub(w, r)
 	if !ok {
 		return
 	}
+	user, ok := s.requireRoomReader(w, r, hub)
+	if !ok {
+		return
+	}
 	var uid string
-	if user, _, err := s.auth.AuthenticateRequest(r); err == nil && user != nil {
+	if user != nil {
 		uid = user.ID
 	}
 	items, err := hub.ListHistory(uid, 50)
@@ -1637,8 +1736,12 @@ func (s *Server) handleHistoryDetail(w http.ResponseWriter, r *http.Request) {
 		writeErrorJSON(w, r, http.StatusBadRequest, "invalid question id")
 		return
 	}
+	user, ok := s.requireRoomReader(w, r, hub)
+	if !ok {
+		return
+	}
 	var uid string
-	if user, _, err := s.auth.AuthenticateRequest(r); err == nil && user != nil {
+	if user != nil {
 		uid = user.ID
 	}
 	detail, err := hub.GetHistoryDetail(uid, qID)
@@ -1766,7 +1869,7 @@ func (s *Server) handleUploadSource(w http.ResponseWriter, r *http.Request) {
 	}
 
 	extractedPagesRaw := strings.TrimSpace(r.FormValue("extracted_pages"))
-	pages, err := library.ExtractAuto(
+	extracted, err := library.ExtractAutoResult(
 		r.Context(),
 		cleanName,
 		tag,
@@ -1779,7 +1882,7 @@ func (s *Server) handleUploadSource(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	chunks := library.ChunkPages(pages, library.DefaultChunkTargetChars)
+	chunks := library.ChunkPages(extracted.Pages, library.DefaultChunkTargetChars)
 	dbChunks := make([]db.SourceChunkInput, 0, len(chunks))
 	for _, c := range chunks {
 		dbChunks = append(dbChunks, db.SourceChunkInput{
@@ -1838,7 +1941,10 @@ func (s *Server) handleUploadSource(w http.ResponseWriter, r *http.Request) {
 		s.notifyAndIndexApprovedSource(hub, roomID, roomMeta.BrainMode, *savedSrc)
 	}
 
-	writeJSON(w, r, http.StatusCreated, toSourceDTO(*savedSrc, len(dbChunks)))
+	dto := toSourceDTO(*savedSrc, len(dbChunks))
+	dto.EmptyPagesSkipped = extracted.EmptyPagesSkipped
+	dto.Warnings = extracted.Warnings
+	writeJSON(w, r, http.StatusCreated, dto)
 }
 
 func (s *Server) handlePatchSource(w http.ResponseWriter, r *http.Request) {
@@ -2018,7 +2124,7 @@ func (s *Server) handleGetSource(w http.ResponseWriter, r *http.Request) {
 				Content:  c.Content,
 			})
 		}
-		md := library.FormatExtractedMarkdown(src.Filename, src.Tag, libChunks)
+		md := agent.WrapUntrusted("source:"+src.ID, library.FormatExtractedMarkdown(src.Filename, src.Tag, libChunks))
 		w.Header().Set("Content-Type", "text/markdown; charset=utf-8")
 		w.Header().Set("Cache-Control", "no-store")
 		w.WriteHeader(http.StatusOK)
@@ -2052,16 +2158,24 @@ func (s *Server) handleGetSource(w http.ResponseWriter, r *http.Request) {
 	_, _ = w.Write(raw)
 }
 
+// notifyAndIndexApprovedSource queues source_added for an external coding agent and,
+// in api/hybrid mode, runs built-in skill indexing. This goroutine is the only
+// built-in indexing trigger: the engine worker never consumes source_added.
 func (s *Server) notifyAndIndexApprovedSource(hub *room.Hub, roomID, brainMode string, src db.SourceRow) {
 	hub.NotifySourceAdded(src)
 	if s.hasFallbackLLM() && (brainMode == "api" || brainMode == "hybrid") {
 		go func() {
-			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+			ctx, cancel := context.WithTimeout(context.Background(), sourceIndexTimeout)
 			defer cancel()
-			_ = s.opts.LLM.IndexSource(ctx, roomID, src.ID)
+			if err := s.opts.LLM.IndexSource(ctx, roomID, src.ID); err != nil {
+				log.Printf("grind: skill indexing for source %s (%s) in room %s failed: %v", src.ID, src.Filename, roomID, err)
+			}
 		}()
 	}
 }
+
+// sourceIndexTimeout bounds batched skill indexing of one source (many LLM calls for large documents).
+const sourceIndexTimeout = 10 * time.Minute
 
 func toSourceDTO(src db.SourceRow, chunkCount int) sourceDTO {
 	return sourceDTO{
@@ -2221,7 +2335,12 @@ func (s *Server) handleImportPack(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	if _, _, ok := s.requireRoomMemberOrOwner(w, r, hub); !ok {
+	_, role, ok := s.requireRoomMemberOrOwner(w, r, hub)
+	if !ok {
+		return
+	}
+	if role != "host" {
+		writeErrorJSON(w, r, http.StatusForbidden, "only the room host can import replay packs")
 		return
 	}
 
@@ -2278,7 +2397,15 @@ func (s *Server) handleAgentWait(w http.ResponseWriter, r *http.Request, _ strin
 		writeErrorJSON(w, r, http.StatusInternalServerError, err.Error())
 		return
 	}
+	if r.Context().Err() != nil {
+		hub.RequeueUndelivered(res)
+		return
+	}
 	writeJSON(w, r, http.StatusOK, res)
+	// Flush to surface a dropped long-poll so a dequeued source_added is not lost.
+	if err := http.NewResponseController(w).Flush(); err != nil && !errors.Is(err, http.ErrNotSupported) {
+		hub.RequeueUndelivered(res)
+	}
 }
 
 func (s *Server) handleAgentPush(w http.ResponseWriter, r *http.Request, _ string, hub *room.Hub) {
@@ -2383,13 +2510,25 @@ func (s *Server) handleStatic(w http.ResponseWriter, r *http.Request) {
 		reqPath = "/index.html"
 	}
 
+	// --ui-dir layers over the embedded assets: a file on disk wins, anything
+	// missing falls back to the embedded copy.
 	if s.opts.UIDir != "" {
-		s.serveDiskStatic(w, r, reqPath)
-		return
+		if raw, ok := s.readDiskUI(reqPath); ok {
+			writeLiveStatic(w, r, reqPath, raw)
+			return
+		}
 	}
 
 	asset, ok := s.assets[reqPath]
 	if !ok {
+		// An ejected index.html references the unminified sources (app.js,
+		// style.css, tokens.css), which dist/ does not carry.
+		if s.opts.UIDir != "" {
+			if raw, err := fs.ReadFile(ui.SourceFS, strings.TrimPrefix(reqPath, "/")); err == nil {
+				writeLiveStatic(w, r, reqPath, raw)
+				return
+			}
+		}
 		http.NotFound(w, r)
 		return
 	}
@@ -2421,21 +2560,36 @@ func (s *Server) handleStatic(w http.ResponseWriter, r *http.Request) {
 	_, _ = w.Write(asset.raw)
 }
 
-func (s *Server) serveDiskStatic(w http.ResponseWriter, r *http.Request, reqPath string) {
+// readDiskUI reads reqPath from UIDir. os.Root confines the lookup to UIDir,
+// so neither ".." nor a symlink can escape it. Directories and missing files
+// report false so the caller falls back to the embedded assets.
+func (s *Server) readDiskUI(reqPath string) ([]byte, bool) {
 	rel := strings.TrimPrefix(reqPath, "/")
-	full := filepath.Join(s.opts.UIDir, filepath.FromSlash(rel))
-	// Prevent directory traversal outside UIDir.
-	cleanBase, _ := filepath.Abs(s.opts.UIDir)
-	cleanTarget, err := filepath.Abs(full)
-	if err != nil || (!strings.HasPrefix(cleanTarget, cleanBase+string(filepath.Separator)) && cleanTarget != cleanBase) {
-		http.NotFound(w, r)
-		return
+	if !filepath.IsLocal(filepath.FromSlash(rel)) {
+		return nil, false
 	}
-	raw, err := os.ReadFile(cleanTarget)
+	root, err := os.OpenRoot(s.opts.UIDir)
 	if err != nil {
-		http.NotFound(w, r)
-		return
+		return nil, false
 	}
+	defer root.Close()
+	f, err := root.Open(filepath.FromSlash(rel))
+	if err != nil {
+		return nil, false
+	}
+	defer f.Close()
+	if info, err := f.Stat(); err != nil || !info.Mode().IsRegular() {
+		return nil, false
+	}
+	raw, err := io.ReadAll(f)
+	if err != nil {
+		return nil, false
+	}
+	return raw, true
+}
+
+// writeLiveStatic serves an uncached (disk or source) UI file.
+func writeLiveStatic(w http.ResponseWriter, r *http.Request, reqPath string, raw []byte) {
 	ct := detectContentType(reqPath)
 	w.Header().Set("Content-Type", ct)
 	if strings.HasPrefix(reqPath, "/vendor/") {
@@ -2591,6 +2745,16 @@ func requestBaseURL(r *http.Request) string {
 	return scheme + "://" + host
 }
 
+// remoteIP returns the TCP peer IP. Forwarding headers are deliberately ignored: they are
+// client-controlled and the server has no trusted-proxy configuration.
+func remoteIP(r *http.Request) string {
+	host, _, err := net.SplitHostPort(r.RemoteAddr)
+	if err != nil {
+		host = r.RemoteAddr
+	}
+	return strings.TrimSpace(host)
+}
+
 func isLoopbackRemote(remoteAddr string) bool {
 	host, _, err := net.SplitHostPort(remoteAddr)
 	if err != nil {
@@ -2641,7 +2805,8 @@ func generateRoomSlug(title string) (string, error) {
 		base = "room"
 	}
 
-	rnd := make([]byte, 2)
+	// 64 random bits: room links double as capabilities for allow_guests rooms.
+	rnd := make([]byte, 8)
 	if _, err := rand.Read(rnd); err != nil {
 		return "", fmt.Errorf("generate room slug: %w", err)
 	}

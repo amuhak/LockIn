@@ -18,6 +18,15 @@ func WrapUntrusted(label, content string) string {
 	return fmt.Sprintf("<untrusted_room_data source=%q>\n%s\n</untrusted_room_data>", label, safe)
 }
 
+// AgentMDURL returns the /agent.md URL scoped to roomID (the default room needs no ?room=).
+func AgentMDURL(baseURL, roomID string) string {
+	u := strings.TrimRight(baseURL, "/") + "/agent.md"
+	if roomID != "" && roomID != "default" {
+		u += "?room=" + url.QueryEscape(roomID)
+	}
+	return u
+}
+
 // BuildAgentPrompt renders the one-click copyable prompt for connecting a local
 // or remote coding agent (Claude Code, Antigravity, OpenCode, Codex) to a room.
 func BuildAgentPrompt(baseURL, roomID, roomToken string) string {
@@ -28,10 +37,7 @@ func BuildAgentPrompt(baseURL, roomID, roomToken string) string {
 	if roomToken == "" {
 		roomToken = "<ROOM_TOKEN>"
 	}
-	agentMDURL := base + "/agent.md"
-	if roomID != "" && roomID != "default" {
-		agentMDURL += "?room=" + url.QueryEscape(roomID)
-	}
+	agentMDURL := AgentMDURL(base, roomID)
 	return fmt.Sprintf(`You are running a live multiplayer study room using the course materials in this folder.
 1. Read the API contract, security rules, and question JSON schema at: %s
 2. Connect using ROOM_URL=%s/api/r/%s and Authorization: Bearer %s
@@ -81,7 +87,7 @@ func RenderAgentMD(baseURL, roomID string) string {
 	fmt.Fprintf(&b, "| %sGET %s/sources%s | List room library sources (id, filename, tag, enabled, approved status). |\n", bt, roomURL, bt)
 	fmt.Fprintf(&b, "| %sGET %s/sources/{source_id}?format=text%s | Download extracted Markdown text for an approved upload (returns %s<untrusted_room_data>%s-framed Markdown when fetched with agent bearer auth; omit %s?format=text%s for the raw uploaded file). |\n\n", bt, roomURL, bt, bt, bt, bt, bt)
 	fmt.Fprintf(&b, "- **%sapproved_sources%s in %sGET /state%s:** Lists host-approved library sources (%sid%s, %sfilename%s, %stag%s, %sdownload_text_url%s, %sdownload_raw_url%s) available to the room.\n", bt, bt, bt, bt, bt, bt, bt, bt, bt, bt, bt, bt, bt, bt)
-	fmt.Fprintf(&b, "- **%ssource_added%s in %sGET /wait%s:** Includes %ssource_id%s, %sfilename%s, %stag%s, %suploaded_by%s, %sdownload_text_url%s, and %sdownload_raw_url%s. Fetching %sdownload_text_url%s (%s?format=text%s) with agent bearer auth returns %s<untrusted_room_data>%s-framed Markdown; %sdownload_raw_url%s fetches the raw uploaded file.\n\n---\n\n", bt, bt, bt, bt, bt, bt, bt, bt, bt, bt, bt, bt, bt, bt, bt, bt, bt, bt, bt, bt, bt, bt, bt, bt)
+	fmt.Fprintf(&b, "- **%ssource_added%s in %sGET /wait%s:** Includes %ssource_id%s, %sfilename%s, %stag%s, %suploaded_by%s, %sdownload_text_url%s, and %sdownload_raw_url%s (%sfilename%s, %stag%s, and %suploaded_by%s arrive %s<untrusted_room_data>%s-wrapped, as do %sapproved_sources%s filenames and tags). Fetching %sdownload_text_url%s (%s?format=text%s) with agent bearer auth returns %s<untrusted_room_data>%s-framed Markdown; %sdownload_raw_url%s fetches the raw uploaded file.\n\n---\n\n", bt, bt, bt, bt, bt, bt, bt, bt, bt, bt, bt, bt, bt, bt, bt, bt, bt, bt, bt, bt, bt, bt, bt, bt, bt, bt, bt, bt, bt, bt, bt, bt, bt, bt)
 
 	fmt.Fprintf(&b, "## 3. Question & Grading JSON Schemas\n\n")
 	fmt.Fprintf(&b, "For %snumeric%s questions, ALWAYS supply %sanswer.expr%s so the Go server deterministically verifies your math.\n\n", bt, bt, bt, bt)
@@ -209,8 +215,11 @@ func RenderAgentMD(baseURL, roomID string) string {
 	fmt.Fprintf(&b, "%s\n\n### Direct CLI Loop\n\n%sbash\n", fence, fence)
 	fmt.Fprintf(&b, "grind state --url %q --token \"$ROOM_TOKEN\"\n", roomURL)
 	fmt.Fprintf(&b, "grind push  --url %q --token \"$ROOM_TOKEN\" < question.json\n", roomURL)
-	fmt.Fprintf(&b, "grind wait  --url %q --token \"$ROOM_TOKEN\"\n", roomURL)
+	fmt.Fprintf(&b, "grind wait  --url %q --token \"$ROOM_TOKEN\" --timeout 55\n", roomURL)
 	fmt.Fprintf(&b, "grind reply --url %q --token \"$ROOM_TOKEN\" --q 12 \"Here is why...\"\n", roomURL)
+	fmt.Fprintf(&b, "grind grade --url %q --token \"$ROOM_TOKEN\" --q 42 --user u_abc --score 1.0 --feedback \"All rubric criteria covered.\"\n", roomURL)
+	fmt.Fprintf(&b, "grind regrade --url %q --token \"$ROOM_TOKEN\" --q 42 --reason \"Accept alternate convention\" --by host < patched_question.json\n", roomURL)
+	fmt.Fprintf(&b, "# --url and --token default to $GRIND_ROOM_URL and $GRIND_ROOM_TOKEN.\n")
 	fmt.Fprintf(&b, "%s\n\n### Direct HTTP / %scurl%s Examples\n\n%sbash\n", fence, bt, bt, fence)
 	fmt.Fprintf(&b, "# GET /state\n")
 	fmt.Fprintf(&b, "curl -sS -H \"Authorization: Bearer $ROOM_TOKEN\" %q\n\n", roomURL+"/state")

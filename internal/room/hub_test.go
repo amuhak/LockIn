@@ -87,7 +87,8 @@ func sampleMCQ(title, skill, prompt string) []byte {
 
 func TestHubStateMachinePauseResumeAndTimerReveal(t *testing.T) {
 	_, hub := openTestHub(t, Config{
-		TickInterval: 40 * time.Millisecond,
+		TickInterval:    40 * time.Millisecond,
+		DisconnectGrace: -1, // pause on the last disconnect immediately (grace covered in idle_grace_test.go)
 	})
 
 	snap := hub.Snapshot("")
@@ -767,7 +768,9 @@ func TestHubWaitPriorityFullOrderAndEngineWork(t *testing.T) {
 	if err != nil || w3.Event != "source_added" || w3.SourceAdded == nil {
 		t.Fatalf("expected priority 3 source_added, got %+v (err=%v)", w3, err)
 	}
-	if w3.SourceAdded.SourceID != "src_1" || w3.SourceAdded.DownloadTextURL != "/sources/src_1?format=text" {
+	if w3.SourceAdded.SourceID != "src_1" ||
+		w3.SourceAdded.DownloadTextURL != "/api/r/default/sources/src_1?format=text" ||
+		w3.SourceAdded.DownloadRawURL != "/api/r/default/sources/src_1" {
 		t.Fatalf("unexpected SourceWaitContext: %+v", w3.SourceAdded)
 	}
 
@@ -890,7 +893,8 @@ func TestHubRegradeQuestionAuditTrailAndRecalc(t *testing.T) {
 		t.Fatalf("expected system regrade note in clarify messages, got %+v", detail.Clarify)
 	}
 
-	// Verify mastery was updated retroactively for P1 (2 attempts: 0.0 then 1.0 -> 0.75*(0.75*0.3+0) + 0.25*1 = 0.41875).
+	// Verify mastery was corrected retroactively for P1: the regraded 1.0 replaces the original 0.0
+	// (one attempt: 0.75*0.3 + 0.25*1 = 0.475), rather than stacking a second EMA step.
 	mRows, _ := database.ListRoomMastery("default")
 	var p1Mastery float64
 	for _, m := range mRows {
@@ -898,8 +902,8 @@ func TestHubRegradeQuestionAuditTrailAndRecalc(t *testing.T) {
 			p1Mastery = m.Mastery
 		}
 	}
-	if math.Abs(p1Mastery-0.41875) > 1e-6 {
-		t.Fatalf("expected P1 bgp mastery 0.41875 after regrade recalc, got %f", p1Mastery)
+	if math.Abs(p1Mastery-0.475) > 1e-6 {
+		t.Fatalf("expected P1 bgp mastery 0.475 after regrade recalc, got %f", p1Mastery)
 	}
 }
 
