@@ -203,10 +203,9 @@ func newServer(database *db.DB, authMgr *auth.Manager, mgr *room.Manager, defaul
 		version:      ver,
 	}
 
-	if opts.UIDir == "" {
-		if err := s.preloadEmbeddedUI(); err != nil {
-			return nil, fmt.Errorf("server.New: preload embedded ui: %w", err)
-		}
+	// Embedded assets are always loaded: --ui-dir layers over them per file.
+	if err := s.preloadEmbeddedUI(); err != nil {
+		return nil, fmt.Errorf("server.New: preload embedded ui: %w", err)
 	}
 
 	s.registerRoutes()
@@ -986,15 +985,9 @@ func (s *Server) handleRoomHTML(w http.ResponseWriter, r *http.Request) {
 
 	var raw []byte
 	if s.opts.UIDir != "" {
-		cleanBase, _ := filepath.Abs(s.opts.UIDir)
-		target := filepath.Join(cleanBase, "index.html")
-		data, err := os.ReadFile(target)
-		if err != nil {
-			http.NotFound(w, r)
-			return
-		}
-		raw = data
-	} else {
+		raw, _ = s.readDiskUI("/index.html")
+	}
+	if raw == nil {
 		asset, ok := s.assets["/index.html"]
 		if !ok {
 			http.NotFound(w, r)
@@ -2383,13 +2376,25 @@ func (s *Server) handleStatic(w http.ResponseWriter, r *http.Request) {
 		reqPath = "/index.html"
 	}
 
+	// --ui-dir layers over the embedded assets: a file on disk wins, anything
+	// missing falls back to the embedded copy.
 	if s.opts.UIDir != "" {
-		s.serveDiskStatic(w, r, reqPath)
-		return
+		if raw, ok := s.readDiskUI(reqPath); ok {
+			writeLiveStatic(w, r, reqPath, raw)
+			return
+		}
 	}
 
 	asset, ok := s.assets[reqPath]
 	if !ok {
+		// An ejected index.html references the unminified sources (app.js,
+		// style.css, tokens.css), which dist/ does not carry.
+		if s.opts.UIDir != "" {
+			if raw, err := fs.ReadFile(ui.SourceFS, strings.TrimPrefix(reqPath, "/")); err == nil {
+				writeLiveStatic(w, r, reqPath, raw)
+				return
+			}
+		}
 		http.NotFound(w, r)
 		return
 	}
@@ -2421,21 +2426,36 @@ func (s *Server) handleStatic(w http.ResponseWriter, r *http.Request) {
 	_, _ = w.Write(asset.raw)
 }
 
-func (s *Server) serveDiskStatic(w http.ResponseWriter, r *http.Request, reqPath string) {
+// readDiskUI reads reqPath from UIDir. os.Root confines the lookup to UIDir,
+// so neither ".." nor a symlink can escape it. Directories and missing files
+// report false so the caller falls back to the embedded assets.
+func (s *Server) readDiskUI(reqPath string) ([]byte, bool) {
 	rel := strings.TrimPrefix(reqPath, "/")
-	full := filepath.Join(s.opts.UIDir, filepath.FromSlash(rel))
-	// Prevent directory traversal outside UIDir.
-	cleanBase, _ := filepath.Abs(s.opts.UIDir)
-	cleanTarget, err := filepath.Abs(full)
-	if err != nil || (!strings.HasPrefix(cleanTarget, cleanBase+string(filepath.Separator)) && cleanTarget != cleanBase) {
-		http.NotFound(w, r)
-		return
+	if !filepath.IsLocal(filepath.FromSlash(rel)) {
+		return nil, false
 	}
-	raw, err := os.ReadFile(cleanTarget)
+	root, err := os.OpenRoot(s.opts.UIDir)
 	if err != nil {
-		http.NotFound(w, r)
-		return
+		return nil, false
 	}
+	defer root.Close()
+	f, err := root.Open(filepath.FromSlash(rel))
+	if err != nil {
+		return nil, false
+	}
+	defer f.Close()
+	if info, err := f.Stat(); err != nil || !info.Mode().IsRegular() {
+		return nil, false
+	}
+	raw, err := io.ReadAll(f)
+	if err != nil {
+		return nil, false
+	}
+	return raw, true
+}
+
+// writeLiveStatic serves an uncached (disk or source) UI file.
+func writeLiveStatic(w http.ResponseWriter, r *http.Request, reqPath string, raw []byte) {
 	ct := detectContentType(reqPath)
 	w.Header().Set("Content-Type", ct)
 	if strings.HasPrefix(reqPath, "/vendor/") {

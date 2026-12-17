@@ -9,7 +9,8 @@ services:
       - "${GRIND_PORT:-8080}:8080"
     volumes:
       - grind_data:/data
-      # Optional: eject UI edits into ./ui and uncomment to hot-serve without rebuilding:
+      # Optional: hot-serve UI edits without rebuilding. Run `grind eject-ui --out ./ui`
+      # (or use the checkout's ./ui), uncomment this mount and set GRIND_UI_DIR=/ui:
       # - ./ui:/ui:ro
     extra_hosts:
       - "host.docker.internal:host-gateway"
@@ -29,6 +30,7 @@ services:
       GRIND_VERIFIER_API_KEY: "${GRIND_VERIFIER_API_KEY:-}"
       GRIND_VERIFIER_MODEL: "${GRIND_VERIFIER_MODEL:-}"
       GRIND_LLM_MAX_CONCURRENCY: "${GRIND_LLM_MAX_CONCURRENCY:-2}"
+      GRIND_UI_DIR: "${GRIND_UI_DIR:-}"
 
 volumes:
   grind_data:
