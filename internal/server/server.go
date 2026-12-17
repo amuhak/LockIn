@@ -16,6 +16,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"log"
 	"mime"
 	"net"
 	"net/http"
@@ -2052,16 +2053,24 @@ func (s *Server) handleGetSource(w http.ResponseWriter, r *http.Request) {
 	_, _ = w.Write(raw)
 }
 
+// notifyAndIndexApprovedSource queues source_added for an external coding agent and,
+// in api/hybrid mode, runs built-in skill indexing. This goroutine is the only
+// built-in indexing trigger: the engine worker never consumes source_added.
 func (s *Server) notifyAndIndexApprovedSource(hub *room.Hub, roomID, brainMode string, src db.SourceRow) {
 	hub.NotifySourceAdded(src)
 	if s.hasFallbackLLM() && (brainMode == "api" || brainMode == "hybrid") {
 		go func() {
-			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+			ctx, cancel := context.WithTimeout(context.Background(), sourceIndexTimeout)
 			defer cancel()
-			_ = s.opts.LLM.IndexSource(ctx, roomID, src.ID)
+			if err := s.opts.LLM.IndexSource(ctx, roomID, src.ID); err != nil {
+				log.Printf("grind: skill indexing for source %s (%s) in room %s failed: %v", src.ID, src.Filename, roomID, err)
+			}
 		}()
 	}
 }
+
+// sourceIndexTimeout bounds batched skill indexing of one source (many LLM calls for large documents).
+const sourceIndexTimeout = 10 * time.Minute
 
 func toSourceDTO(src db.SourceRow, chunkCount int) sourceDTO {
 	return sourceDTO{
