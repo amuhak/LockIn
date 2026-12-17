@@ -35,6 +35,7 @@ const (
 	defaultBrainOfflineAfter   = 90 * time.Second
 	defaultGradingTimeout      = 30 * time.Second
 	defaultTickInterval        = 1 * time.Second
+	defaultClarifyTimeout      = 60 * time.Second
 	directiveRateWindow        = 1 * time.Minute
 	directiveRateMax           = 5
 )
@@ -67,6 +68,7 @@ type Config struct {
 	BrainOfflineAfter   time.Duration
 	GradingTimeout      time.Duration
 	TickInterval        time.Duration
+	ClarifyTimeout      time.Duration // how long an unanswered Ask Why blocks vote-to-next (default 60s)
 	RNG                 *rand.Rand
 	NowFunc             func() time.Time
 	OnUserActivity      func(roomID string)
@@ -322,13 +324,17 @@ type Hub struct {
 	gradingDeadline    time.Time
 	turnCounter        int
 	currentTurnCounted bool
-	clarifyBusy        bool
 	dirChanged         bool
 	flushTimer         *time.Timer
 	lastAgentHB        time.Time
 	brainOnline        bool
 	engineOnline       bool
 	closed             bool
+
+	// Unanswered Ask Why messages on the current question (message ID -> posted at), and the
+	// highest such ID already handed to the brain via a clarify_request.
+	clarifyPending      map[int64]time.Time
+	clarifyDispatchedID int64
 
 	players        map[string]*playerRuntime
 	dirEdits       map[string][]time.Time
@@ -372,6 +378,9 @@ func NewHub(database *db.DB, cfg Config) (*Hub, error) {
 	if cfg.TickInterval <= 0 {
 		cfg.TickInterval = defaultTickInterval
 	}
+	if cfg.ClarifyTimeout <= 0 {
+		cfg.ClarifyTimeout = defaultClarifyTimeout
+	}
 	rng := cfg.RNG
 	if rng == nil {
 		rng = rand.New(rand.NewPCG(uint64(time.Now().UnixNano()), 0x9e3779b97f4a7c15))
@@ -398,6 +407,8 @@ func NewHub(database *db.DB, cfg Config) (*Hub, error) {
 		waiters:  make(map[chan struct{}]struct{}),
 		stopBgCh: make(chan struct{}),
 		bgDoneCh: make(chan struct{}),
+
+		clarifyPending: make(map[int64]time.Time),
 	}
 
 	if err := h.hydrateLocked(); err != nil {
@@ -521,6 +532,21 @@ func (h *Hub) onTick() {
 	if h.brainOnline && !h.lastAgentHB.IsZero() && h.now().Sub(h.lastAgentHB) > h.cfg.BrainOfflineAfter {
 		h.brainOnline = false
 		if !h.engineOnline {
+			changed = true
+		}
+	}
+
+	// Expire unanswered Ask Why requests, then re-evaluate vote-to-next (a timed-out request or
+	// a brain that went offline must not hold the room on REVEALED).
+	for id, at := range h.clarifyPending {
+		if h.now().Sub(at) >= h.cfg.ClarifyTimeout {
+			delete(h.clarifyPending, id)
+			changed = true
+		}
+	}
+	if h.room.State == StateRevealed {
+		h.maybeAdvanceAfterRevealLocked()
+		if h.room.State != StateRevealed {
 			changed = true
 		}
 	}
@@ -1536,7 +1562,7 @@ func (h *Hub) VoteOrAdvance(userID string, force bool, spacedRep bool) error {
 }
 
 func (h *Hub) maybeAdvanceAfterRevealLocked() {
-	if h.room.State != StateRevealed || h.clarifyBusy {
+	if h.room.State != StateRevealed || h.clarifyBusyLocked() {
 		return
 	}
 	active := 0
@@ -1561,7 +1587,7 @@ func (h *Hub) popOrWaitLocked() error {
 		pr.votedNext = false
 		pr.sub = question.AnswerSubmission{}
 	}
-	h.clarifyBusy = false
+	h.resetClarifyPendingLocked()
 
 	nextQ, err := h.db.PopNextBufferedQuestion(h.cfg.RoomID)
 	if err != nil {
@@ -1664,7 +1690,7 @@ func (h *Hub) enqueueSpacedRepLocked() error {
 			pr.votedNext = false
 			pr.sub = question.AnswerSubmission{}
 		}
-		h.clarifyBusy = false
+		h.resetClarifyPendingLocked()
 		if err := h.db.ActivateQuestion(h.cfg.RoomID, newID); err != nil {
 			return err
 		}
@@ -1678,6 +1704,67 @@ func (h *Hub) enqueueSpacedRepLocked() error {
 	}
 	h.dbCacheValid = false
 	_ = origPay
+	return nil
+}
+
+// clarifyBusyLocked reports whether an Ask Why on the current question is still awaiting a reply
+// and should hold vote-to-next. Requests older than cfg.ClarifyTimeout, or any request while no
+// brain (agent or built-in engine) is online, never block.
+func (h *Hub) clarifyBusyLocked() bool {
+	if !h.effectiveBrainOnlineLocked() {
+		return false
+	}
+	now := h.now()
+	for _, at := range h.clarifyPending {
+		if now.Sub(at) < h.cfg.ClarifyTimeout {
+			return true
+		}
+	}
+	return false
+}
+
+// resolveClarifyPendingLocked clears the pending Ask Why requests answered by a brain reply on the
+// current question: those up to the last one dispatched via clarify_request (the brain saw the
+// whole thread up to it), or all of them if none was dispatched (e.g. a direct API reply).
+func (h *Hub) resolveClarifyPendingLocked() {
+	for id := range h.clarifyPending {
+		if h.clarifyDispatchedID == 0 || id <= h.clarifyDispatchedID {
+			delete(h.clarifyPending, id)
+		}
+	}
+	h.clarifyDispatchedID = 0
+}
+
+func (h *Hub) resetClarifyPendingLocked() {
+	clear(h.clarifyPending)
+	h.clarifyDispatchedID = 0
+}
+
+// unansweredClarifyLocked returns the newest still-pending Ask Why on the current question that the
+// DB no longer reports as pending because a reply (to an earlier message) was posted after it.
+func (h *Hub) unansweredClarifyLocked() *db.ClarifyRow {
+	if h.currentRow == nil || len(h.clarifyPending) == 0 {
+		return nil
+	}
+	now := h.now()
+	var newest int64
+	for id, at := range h.clarifyPending {
+		if now.Sub(at) < h.cfg.ClarifyTimeout && id > newest {
+			newest = id
+		}
+	}
+	if newest == 0 {
+		return nil
+	}
+	msgs, err := h.db.ListClarifyMessages(h.currentRow.ID)
+	if err != nil {
+		return nil
+	}
+	for i := range msgs {
+		if msgs[i].ID == newest {
+			return &msgs[i]
+		}
+	}
 	return nil
 }
 
@@ -1719,7 +1806,7 @@ func (h *Hub) PostClarify(userID string, qID int64, content string, isDispute bo
 	}
 
 	if h.currentRow != nil && targetQID == h.currentRow.ID {
-		h.clarifyBusy = true
+		h.clarifyPending[row.ID] = h.now()
 	}
 	h.dbCacheValid = false
 	h.notifyWaitersLocked()
@@ -1728,7 +1815,7 @@ func (h *Hub) PostClarify(userID string, qID int64, content string, isDispute bo
 	clarifyPayload, _ := json.Marshal(map[string]any{
 		"question_id": targetQID,
 		"messages":    clarifyList,
-		"streaming":   h.clarifyBusy,
+		"streaming":   h.clarifyBusyLocked(),
 	})
 	var dispatches []sseDispatch
 	for client := range h.sseSubs {
@@ -1783,15 +1870,21 @@ func (h *Hub) PostAgentReply(qID int64, senderName, content string) (*db.Clarify
 		return nil, err
 	}
 
-	h.clarifyBusy = false
+	if h.currentRow != nil && targetQID == h.currentRow.ID {
+		h.resolveClarifyPendingLocked()
+	}
 	h.dbCacheValid = false
 	h.maybeAdvanceAfterRevealLocked()
 
+	streaming := false
+	if h.currentRow != nil && targetQID == h.currentRow.ID {
+		streaming = h.clarifyBusyLocked()
+	}
 	clarifyList, _ := h.db.ListClarifyMessages(targetQID)
 	clarifyPayload, _ := json.Marshal(map[string]any{
 		"question_id": targetQID,
 		"messages":    clarifyList,
-		"streaming":   false,
+		"streaming":   streaming,
 	})
 	var dispatches []sseDispatch
 	for client := range h.sseSubs {
@@ -2169,7 +2262,7 @@ func (h *Hub) RegradeQuestion(qID int64, rawPatched []byte, reason, approvedBy s
 		clarifyPayload, _ := json.Marshal(map[string]any{
 			"question_id": qID,
 			"messages":    clarifyList,
-			"streaming":   h.clarifyBusy,
+			"streaming":   h.clarifyBusyLocked(),
 		})
 		for client := range h.sseSubs {
 			dispatches = append(dispatches, sseDispatch{
@@ -2409,7 +2502,14 @@ func (h *Hub) checkPendingWaitWorkFilteredLocked(includeClarifyAndGrade, include
 
 	if includeClarifyAndGrade {
 		// Priority 1: Pending Ask Why / Dispute message.
-		if pending, err := h.db.GetLatestPendingClarify(h.cfg.RoomID); err == nil && pending != nil {
+		pending, err := h.db.GetLatestPendingClarify(h.cfg.RoomID)
+		if err == nil && pending == nil {
+			pending = h.unansweredClarifyLocked()
+		}
+		if err == nil && pending != nil {
+			if h.currentRow != nil && pending.QuestionID == h.currentRow.ID && pending.ID > h.clarifyDispatchedID {
+				h.clarifyDispatchedID = pending.ID
+			}
 			qRow, _ := h.db.GetQuestion(pending.QuestionID)
 			var pay question.QuestionPayload
 			if qRow != nil {
@@ -2749,7 +2849,7 @@ func (h *Hub) buildSharedBaseLocked() sharedStateBase {
 		SpacedRepDue:       h.cachedDueReviews,
 		BrainOnline:        h.effectiveBrainOnlineLocked(),
 		LastAgentHeartbeat: lastHB,
-		ClarifyStreaming:   h.clarifyBusy,
+		ClarifyStreaming:   h.clarifyBusyLocked(),
 		Players:            h.buildPlayersWithScoresLocked(h.cachedScores),
 		Directives:         h.cachedDirectives,
 		History:            histPreview,
