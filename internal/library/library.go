@@ -1110,11 +1110,13 @@ func ChunkPages(pages []ExtractedPage, targetChars int) []Chunk {
 				cur.WriteString(unit)
 			}
 			if cur.Len() > 0 {
-				chunks = append(chunks, Chunk{
-					PageRef: pageRef,
-					Heading: heading,
-					Content: strings.TrimSpace(cur.String()),
-				})
+				// Keep the split page's tail open so following short pages merge
+				// into it instead of leaving an undersized chunk behind.
+				accFirstRef = pageRef
+				accLastRef = pageRef
+				accHeading = heading
+				accContent.WriteString(strings.TrimSpace(cur.String()))
+				accCount = 1
 			}
 			continue
 		}

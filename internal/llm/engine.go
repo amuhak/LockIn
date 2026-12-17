@@ -25,7 +25,8 @@ const (
 	enginePausedSleep     = 500 * time.Millisecond
 	engineErrorBackoff    = 500 * time.Millisecond
 	maxGenerationAttempts = 3 // 1 initial + 2 retries
-	maxSourceChunkChars   = 4800
+	maxSourceChunkChars   = 5600
+	maxExamExcerptChars   = 1000
 	maxClarifyChunkChars  = 1200
 	// indexSourceBatchSize bounds chunks per skill-index LLM call so the JSON
 	// reply (~15 tokens per assignment) fits comfortably in indexSourceMaxTokens.
@@ -466,14 +467,14 @@ func (e *Engine) buildSourceContextPrompt(roomID string, target mastery.TargetRe
 		return ""
 	}
 
+	// ~1,400 tokens of source text per turn (DESIGN.md §8), with
+	// maxExamExcerptChars reserved for the practice-exam style excerpt.
 	var b strings.Builder
 	remaining := maxSourceChunkChars
 
-	writeChunk := func(labelPrefix string, c db.SourceChunkRow, capChars int) {
-		if remaining <= 120 {
-			return
-		}
-		budget := min(capChars, remaining)
+	// writeChunk injects c whole when it fits in avail chars (wrapper included).
+	// Otherwise it is skipped, or truncated to fit when allowTruncate is set.
+	writeChunk := func(labelPrefix string, c db.SourceChunkRow, avail int, allowTruncate bool) bool {
 		label := labelPrefix
 		if c.Heading != "" {
 			label += ":" + c.Heading
@@ -481,17 +482,36 @@ func (e *Engine) buildSourceContextPrompt(roomID string, target mastery.TargetRe
 		if c.PageRef != "" {
 			label += " (" + c.PageRef + ")"
 		}
-		wrapped := agent.WrapUntrusted(label, truncateChars(c.Content, budget))
+		wrapped := agent.WrapUntrusted(label, strings.TrimSpace(c.Content))
+		size := len([]rune(wrapped))
+		if size > avail {
+			overhead := len([]rune(agent.WrapUntrusted(label, "")))
+			if !allowTruncate || avail-overhead <= 120 {
+				return false
+			}
+			wrapped = agent.WrapUntrusted(label, truncateChars(c.Content, avail-overhead))
+			size = len([]rune(wrapped))
+		}
 		b.WriteString(wrapped)
 		b.WriteByte('\n')
-		remaining -= len(wrapped)
+		remaining -= size + 1
+		return true
 	}
 
+	reserve := 0
+	if len(examChunks) > 0 {
+		reserve = maxExamExcerptChars
+	}
+	wroteSkill := false
 	for _, c := range skillChunks {
-		writeChunk("source", c, 1200)
+		// Only the first skill chunk may be truncated (so the target skill always
+		// gets context); later ones are injected whole or not at all.
+		if writeChunk("source", c, remaining-reserve, !wroteSkill) {
+			wroteSkill = true
+		}
 	}
 	for _, c := range examChunks {
-		writeChunk("practice_exam", c, 1000)
+		writeChunk("practice_exam", c, remaining, true)
 	}
 
 	return strings.TrimSpace(b.String())
