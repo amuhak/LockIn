@@ -1340,8 +1340,21 @@ func (h *Hub) SubmitGrades(qID int64, grades []GradeSubmissionInput) error {
 		seq = *qRow.SeqNum
 	}
 
+	// Late agent grades must not override (or double-count mastery on top of) a learner's self-grade.
+	selfGraded := make(map[string]bool)
+	if subs, err := h.db.ListSubmissionsForQuestion(qID); err == nil {
+		for _, sub := range subs {
+			if sub.Score != nil && sub.Feedback != nil && *sub.Feedback == selfGradedFeedback {
+				selfGraded[sub.UserID] = true
+			}
+		}
+	}
+
 	for _, g := range grades {
 		uid := strings.TrimSpace(g.UserID)
+		if selfGraded[uid] {
+			continue
+		}
 		fb := strings.TrimSpace(g.Feedback)
 		if err := h.db.UpdateSubmissionGrade(qID, uid, g.Score, fb); err != nil {
 			h.mu.Unlock()
@@ -1378,7 +1391,11 @@ func (h *Hub) SubmitGrades(qID int64, grades []GradeSubmissionInput) error {
 	return nil
 }
 
-// SubmitSelfGrade records a learner's 0 / 0.5 / 1.0 self-evaluation on a revealed short_answer submission.
+// selfGradedFeedback marks a submission whose score came from SubmitSelfGrade.
+const selfGradedFeedback = "Self-graded."
+
+// SubmitSelfGrade records a learner's 0 / 0.5 / 1.0 self-evaluation on a revealed short_answer
+// submission that is still ungraded. Each submission can be self-graded at most once.
 func (h *Hub) SubmitSelfGrade(userID string, qID int64, score float64) error {
 	var normScore float64
 	switch {
@@ -1415,8 +1432,34 @@ func (h *Hub) SubmitSelfGrade(userID string, qID int64, score float64) error {
 		h.mu.Unlock()
 		return ErrInvalidState
 	}
+	if qRow.QType != "short_answer" {
+		h.mu.Unlock()
+		return fmt.Errorf("%w: self-grading only applies to short_answer questions", ErrInvalidState)
+	}
+	// Only a submission still awaiting a grade (score IS NULL, i.e. self_grade_required) may be
+	// self-graded, and only once: otherwise any score could be overwritten and mastery pumped.
+	subs, err := h.db.ListSubmissionsForQuestion(targetQID)
+	if err != nil {
+		h.mu.Unlock()
+		return err
+	}
+	found := false
+	for _, sub := range subs {
+		if sub.UserID != userID {
+			continue
+		}
+		found = true
+		if sub.Score != nil {
+			h.mu.Unlock()
+			return fmt.Errorf("%w: submission is already graded", ErrInvalidState)
+		}
+	}
+	if !found {
+		h.mu.Unlock()
+		return ErrNotFound
+	}
 
-	if err := h.db.UpdateSubmissionGrade(targetQID, userID, normScore, "Self-graded."); err != nil {
+	if err := h.db.UpdateSubmissionGrade(targetQID, userID, normScore, selfGradedFeedback); err != nil {
 		h.mu.Unlock()
 		if errors.Is(err, sql.ErrNoRows) {
 			return ErrNotFound
