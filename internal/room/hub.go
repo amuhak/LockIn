@@ -630,6 +630,17 @@ func (h *Hub) HasPlayer(userID string) bool {
 	return ok
 }
 
+// PlayerRole returns userID's role in this room and whether they are a member.
+func (h *Hub) PlayerRole(userID string) (string, bool) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	pr, ok := h.players[userID]
+	if !ok {
+		return "", false
+	}
+	return pr.role, true
+}
+
 // RoomMetaSnapshot returns a copy of the room's durable metadata/settings row.
 func (h *Hub) RoomMetaSnapshot() db.Room {
 	h.mu.Lock()
@@ -709,9 +720,22 @@ func (h *Hub) ensurePlayerLocked(userID, displayName, role string) *playerRuntim
 	return pr
 }
 
-// Join registers or merges a participant in the room.
+// Join registers or merges a participant in the room with the "player" role.
 // If TrustNames is false (default), a new browser gets its own user_id to prevent impersonation.
 func (h *Hub) Join(displayName string) (*UserView, error) {
+	return h.JoinWithRole(displayName, "player", false)
+}
+
+// JoinWithRole registers a new anonymous participant with role ("player" or "guest").
+// When claimHostIfVacant is set and no current member is host, the joiner becomes host instead;
+// callers must only set it for a trusted operator (never merely for the first joiner).
+func (h *Hub) JoinWithRole(displayName, role string, claimHostIfVacant bool) (*UserView, error) {
+	if role == "" {
+		role = "player"
+	}
+	if role != "player" && role != "guest" {
+		return nil, fmt.Errorf("%w: invalid join role %q", ErrBadInput, role)
+	}
 	name := strings.TrimSpace(displayName)
 	if name == "" || len([]rune(name)) > 40 {
 		return nil, fmt.Errorf("%w: display_name must be 1..40 characters", ErrBadInput)
@@ -724,7 +748,6 @@ func (h *Hub) Join(displayName string) (*UserView, error) {
 
 	h.mu.Lock()
 	var user *db.User
-	role := "player"
 
 	if h.cfg.TrustNames {
 		existing, err := h.db.FindUserByNameInRoom(h.cfg.RoomID, name)
@@ -741,7 +764,7 @@ func (h *Hub) Join(displayName string) (*UserView, error) {
 	}
 
 	if user == nil {
-		if len(h.players) == 0 {
+		if claimHostIfVacant && !h.hasHostLocked() {
 			role = "host"
 		}
 		created, err := h.db.CreateUser(name, true)
@@ -768,6 +791,15 @@ func (h *Hub) Join(displayName string) (*UserView, error) {
 	deliverSSE(msgs)
 	h.emitUserActivity()
 	return &UserView{ID: user.ID, DisplayName: user.DisplayName, Role: role}, nil
+}
+
+func (h *Hub) hasHostLocked() bool {
+	for _, p := range h.players {
+		if p.role == "host" {
+			return true
+		}
+	}
+	return false
 }
 
 // JoinAccount joins an authenticated (--hosted) user to the room using their durable user ID

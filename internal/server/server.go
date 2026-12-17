@@ -434,16 +434,48 @@ func (s *Server) requireRoomMemberOrOwner(w http.ResponseWriter, r *http.Request
 		}
 		return user, "host", true
 	}
-	if !hub.HasPlayer(user.ID) {
+	role, member := hub.PlayerRole(user.ID)
+	if !member {
 		writeErrorJSON(w, r, http.StatusForbidden, "join the room before accessing room resources")
 		return nil, "", false
 	}
-	snap := hub.Snapshot(user.ID)
-	role := "player"
-	if snap.Me != nil && snap.Me.Role != "" {
-		role = snap.Me.Role
+	if role == "" {
+		role = "player"
+	}
+	if s.isTrustedLocalOperator(r) {
+		role = "host"
 	}
 	return user, role, true
+}
+
+// isTrustedLocalOperator reports a local-mode request from the machine running the server.
+// Loopback requests carrying proxy forwarding headers (e.g. Tailscale Funnel) are not trusted.
+func (s *Server) isTrustedLocalOperator(r *http.Request) bool {
+	return !s.opts.Hosted &&
+		isLoopbackRemote(r.RemoteAddr) &&
+		len(r.Header.Values("X-Forwarded-For")) == 0 &&
+		len(r.Header.Values("Forwarded")) == 0
+}
+
+// requireRoomReader gates read-only room routes. Hosted rooms with allow_guests=false are
+// readable only by signed-in accounts (who may join them) and existing members.
+func (s *Server) requireRoomReader(w http.ResponseWriter, r *http.Request, hub *room.Hub) (*db.User, bool) {
+	user, _, err := s.auth.AuthenticateRequest(r)
+	if err != nil {
+		user = nil
+	}
+	if !s.opts.Hosted {
+		return user, true
+	}
+	meta := hub.RoomMetaSnapshot()
+	if meta.AllowGuests {
+		return user, true
+	}
+	if user != nil && (!user.IsGuest || hub.HasPlayer(user.ID)) {
+		return user, true
+	}
+	writeErrorJSON(w, r, http.StatusForbidden, "guest access is disabled for this room; sign in first")
+	return nil, false
 }
 
 // resolveAgentOrMember authenticates either a room agent bearer token OR a joined room member/owner.
@@ -1064,9 +1096,12 @@ func (s *Server) handleMeta(w http.ResponseWriter, r *http.Request) {
 	}
 	roomMeta := hub.RoomMetaSnapshot()
 
+	user, ok := s.requireRoomReader(w, r, hub)
+	if !ok {
+		return
+	}
 	var uid string
-	user, _, err := s.auth.AuthenticateRequest(r)
-	if err == nil && user != nil {
+	if user != nil {
 		uid = user.ID
 		if s.opts.Hosted && !user.IsGuest && !hub.HasPlayer(user.ID) {
 			_, _ = hub.JoinAccount(user, "")
@@ -1075,10 +1110,8 @@ func (s *Server) handleMeta(w http.ResponseWriter, r *http.Request) {
 	snap := hub.Snapshot(uid)
 	baseURL := requestBaseURL(r)
 
-	// Never trust loopback requests carrying proxy forwarding headers (e.g. Tailscale Funnel).
-	isHost := isLoopbackRemote(r.RemoteAddr) &&
-		len(r.Header.Values("X-Forwarded-For")) == 0 &&
-		len(r.Header.Values("Forwarded")) == 0
+	// Local mode: the operator on loopback is host. Hosted mode: only the owner/host member.
+	isHost := s.isTrustedLocalOperator(r)
 	if snap.Me != nil && snap.Me.Role == "host" {
 		isHost = true
 	}
@@ -1120,8 +1153,12 @@ func (s *Server) handleSnapshot(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
+	user, ok := s.requireRoomReader(w, r, hub)
+	if !ok {
+		return
+	}
 	var uid string
-	if user, _, err := s.auth.AuthenticateRequest(r); err == nil && user != nil {
+	if user != nil {
 		uid = user.ID
 	}
 	writeJSON(w, r, http.StatusOK, hub.Snapshot(uid))
@@ -1185,7 +1222,13 @@ func (s *Server) handleJoin(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	userView, err := hub.Join(req.DisplayName)
+	// Anonymous joiners are guests in hosted mode; in local mode only the loopback operator may
+	// claim a vacant host seat (never simply whoever joins first).
+	joinRole := "player"
+	if s.opts.Hosted {
+		joinRole = "guest"
+	}
+	userView, err := hub.JoinWithRole(req.DisplayName, joinRole, s.isTrustedLocalOperator(r))
 	if err != nil {
 		status := http.StatusInternalServerError
 		if errors.Is(err, room.ErrBadInput) {
@@ -1207,11 +1250,11 @@ func (s *Server) handleJoin(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handlePairCreate(w http.ResponseWriter, r *http.Request) {
-	roomID, _, ok := s.resolveHub(w, r)
+	roomID, hub, ok := s.resolveHub(w, r)
 	if !ok {
 		return
 	}
-	user, _, ok := s.requireUser(w, r)
+	user, _, ok := s.requireRoomMemberOrOwner(w, r, hub)
 	if !ok {
 		return
 	}
@@ -1290,8 +1333,12 @@ func (s *Server) handleSSE(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	user, ok := s.requireRoomReader(w, r, hub)
+	if !ok {
+		return
+	}
 	var uid string
-	if user, _, err := s.auth.AuthenticateRequest(r); err == nil && user != nil {
+	if user != nil {
 		uid = user.ID
 	}
 
@@ -1351,7 +1398,7 @@ func (s *Server) handlePresence(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	user, _, ok := s.requireUser(w, r)
+	user, _, ok := s.requireRoomMemberOrOwner(w, r, hub)
 	if !ok {
 		return
 	}
@@ -1371,7 +1418,7 @@ func (s *Server) handleDraft(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	user, _, ok := s.requireUser(w, r)
+	user, _, ok := s.requireRoomMemberOrOwner(w, r, hub)
 	if !ok {
 		return
 	}
@@ -1392,7 +1439,7 @@ func (s *Server) handleLockIn(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	user, _, ok := s.requireUser(w, r)
+	user, _, ok := s.requireRoomMemberOrOwner(w, r, hub)
 	if !ok {
 		return
 	}
@@ -1413,7 +1460,7 @@ func (s *Server) handleSubmitOrReveal(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	user, _, ok := s.requireUser(w, r)
+	user, _, ok := s.requireRoomMemberOrOwner(w, r, hub)
 	if !ok {
 		return
 	}
@@ -1441,7 +1488,7 @@ func (s *Server) handleSkip(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	user, _, ok := s.requireUser(w, r)
+	user, _, ok := s.requireRoomMemberOrOwner(w, r, hub)
 	if !ok {
 		return
 	}
@@ -1457,7 +1504,7 @@ func (s *Server) handleVoteNext(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	user, _, ok := s.requireUser(w, r)
+	user, _, ok := s.requireRoomMemberOrOwner(w, r, hub)
 	if !ok {
 		return
 	}
@@ -1473,7 +1520,7 @@ func (s *Server) handleForceNext(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	user, _, ok := s.requireUser(w, r)
+	user, _, ok := s.requireRoomMemberOrOwner(w, r, hub)
 	if !ok {
 		return
 	}
@@ -1489,7 +1536,7 @@ func (s *Server) handleNext(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	user, _, ok := s.requireUser(w, r)
+	user, _, ok := s.requireRoomMemberOrOwner(w, r, hub)
 	if !ok {
 		return
 	}
@@ -1520,7 +1567,7 @@ func (s *Server) handleSelfGrade(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	user, _, ok := s.requireUser(w, r)
+	user, _, ok := s.requireRoomMemberOrOwner(w, r, hub)
 	if !ok {
 		return
 	}
@@ -1544,8 +1591,12 @@ func (s *Server) handleFallbackAPI(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	user, _, ok := s.requireRoomMemberOrOwner(w, r, hub)
+	user, role, ok := s.requireRoomMemberOrOwner(w, r, hub)
 	if !ok {
+		return
+	}
+	if role != "host" {
+		writeErrorJSON(w, r, http.StatusForbidden, "only the room host can switch the room to the fallback API")
 		return
 	}
 	if !s.hasFallbackLLM() {
@@ -1573,7 +1624,7 @@ func (s *Server) handleClarify(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	user, _, ok := s.requireUser(w, r)
+	user, _, ok := s.requireRoomMemberOrOwner(w, r, hub)
 	if !ok {
 		return
 	}
@@ -1599,8 +1650,11 @@ func (s *Server) handleAddDirective(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	user, _, ok := s.requireUser(w, r)
+	user, role, ok := s.requireRoomMemberOrOwner(w, r, hub)
 	if !ok {
+		return
+	}
+	if !s.guestMayPostUntrusted(w, r, hub, role) {
 		return
 	}
 	var req struct {
@@ -1624,8 +1678,11 @@ func (s *Server) handleDeleteDirective(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	user, _, ok := s.requireUser(w, r)
+	user, role, ok := s.requireRoomMemberOrOwner(w, r, hub)
 	if !ok {
+		return
+	}
+	if !s.guestMayPostUntrusted(w, r, hub, role) {
 		return
 	}
 	dirID, err := strconv.ParseInt(r.PathValue("dir_id"), 10, 64)
@@ -1640,13 +1697,27 @@ func (s *Server) handleDeleteDirective(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, r, http.StatusOK, map[string]any{"ok": true})
 }
 
+// guestMayPostUntrusted blocks guest-role steering directives unless the room trusts guest
+// content (allow_guest_uploads), matching DESIGN.md §4 "guests ... optionally cannot post directives".
+func (s *Server) guestMayPostUntrusted(w http.ResponseWriter, r *http.Request, hub *room.Hub, role string) bool {
+	if role == "guest" && !hub.RoomMetaSnapshot().AllowGuestUploads {
+		writeErrorJSON(w, r, http.StatusForbidden, "guests cannot post directives in this room")
+		return false
+	}
+	return true
+}
+
 func (s *Server) handleHistoryList(w http.ResponseWriter, r *http.Request) {
 	_, hub, ok := s.resolveHub(w, r)
 	if !ok {
 		return
 	}
+	user, ok := s.requireRoomReader(w, r, hub)
+	if !ok {
+		return
+	}
 	var uid string
-	if user, _, err := s.auth.AuthenticateRequest(r); err == nil && user != nil {
+	if user != nil {
 		uid = user.ID
 	}
 	items, err := hub.ListHistory(uid, 50)
@@ -1667,8 +1738,12 @@ func (s *Server) handleHistoryDetail(w http.ResponseWriter, r *http.Request) {
 		writeErrorJSON(w, r, http.StatusBadRequest, "invalid question id")
 		return
 	}
+	user, ok := s.requireRoomReader(w, r, hub)
+	if !ok {
+		return
+	}
 	var uid string
-	if user, _, err := s.auth.AuthenticateRequest(r); err == nil && user != nil {
+	if user != nil {
 		uid = user.ID
 	}
 	detail, err := hub.GetHistoryDetail(uid, qID)
@@ -2251,7 +2326,12 @@ func (s *Server) handleImportPack(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	if _, _, ok := s.requireRoomMemberOrOwner(w, r, hub); !ok {
+	_, role, ok := s.requireRoomMemberOrOwner(w, r, hub)
+	if !ok {
+		return
+	}
+	if role != "host" {
+		writeErrorJSON(w, r, http.StatusForbidden, "only the room host can import replay packs")
 		return
 	}
 
@@ -2681,7 +2761,8 @@ func generateRoomSlug(title string) (string, error) {
 		base = "room"
 	}
 
-	rnd := make([]byte, 2)
+	// 64 random bits: room links double as capabilities for allow_guests rooms.
+	rnd := make([]byte, 8)
 	if _, err := rand.Read(rnd); err != nil {
 		return "", fmt.Errorf("generate room slug: %w", err)
 	}
