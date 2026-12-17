@@ -1,0 +1,65 @@
+/* ============================================================================
+   GRIND // BRAUN / DIETER RAMS — POLARITY TOKENS (DESIGN.md §12)
+   Three calibrated polarities sharing one variable contract.
+   ============================================================================ */
+
+:root,
+[data-polarity="anodized"] {
+  --bg: #141413;
+  --bg-recess: #10100f;
+  --bg-hover: #1b1b19;
+  --fg: #d4d2c8;
+  --fg-dim: #8c8a80;
+  --fg-mute: #5c5a53;
+  --rule: #262623;
+  --rule-heavy: #3c3b36;
+  --accent: #d4602c;
+  --accent-soft: rgba(212, 96, 44, 0.14);
+  --ok: #4d9e6a;
+  --ok-soft: rgba(77, 158, 106, 0.12);
+  --warn: #c49234;
+  --warn-soft: rgba(196, 146, 52, 0.12);
+  --err: #c95858;
+  --err-soft: rgba(201, 88, 88, 0.12);
+  --led-off: #353430;
+}
+
+[data-polarity="dark"] {
+  --bg: #000000;
+  --bg-recess: #090909;
+  --bg-hover: #111110;
+  --fg: #c9c7be;
+  --fg-dim: #7e7d76;
+  --fg-mute: #4f4e49;
+  --rule: #20201e;
+  --rule-heavy: #353532;
+  --accent: #d4602c;
+  --accent-soft: rgba(212, 96, 44, 0.14);
+  --ok: #449660;
+  --ok-soft: rgba(68, 150, 96, 0.12);
+  --warn: #bd8c2f;
+  --warn-soft: rgba(189, 140, 47, 0.12);
+  --err: #c75454;
+  --err-soft: rgba(199, 84, 84, 0.12);
+  --led-off: #30302d;
+}
+
+[data-polarity="light"] {
+  --bg: #eae8e1;
+  --bg-recess: #dfddd5;
+  --bg-hover: #e2e0d8;
+  --fg: #1b1b19;
+  --fg-dim: #57564f;
+  --fg-mute: #8a887e;
+  --rule: #c8c5ba;
+  --rule-heavy: #1b1b19;
+  --accent: #c94c18;
+  --accent-soft: rgba(201, 76, 24, 0.11);
+  --ok: #1d7a36;
+  --ok-soft: rgba(29, 122, 54, 0.1);
+  --warn: #b57c00;
+  --warn-soft: rgba(181, 124, 0, 0.1);
+  --err: #c92a2a;
+  --err-soft: rgba(201, 42, 42, 0.09);
+  --led-off: #b5b2a6;
+}

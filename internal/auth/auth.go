@@ -1,0 +1,282 @@
+package auth
+
+import (
+	"crypto/hmac"
+	"crypto/rand"
+	"crypto/sha256"
+	"crypto/subtle"
+	"encoding/base64"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"math/big"
+	"net/http"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/amuhak/grind/internal/db"
+)
+
+const (
+	// DeviceCookieName is the HttpOnly signed session cookie identifying a participant device.
+	DeviceCookieName = "grind_sid"
+
+	// PairCodeTTL is the validity window for a 4-digit device-handoff code.
+	PairCodeTTL = 5 * time.Minute
+
+	roomTokenPrefix = "gr_live_"
+)
+
+var (
+	// ErrInvalidCookie indicates a missing, malformed, or tampered device cookie.
+	ErrInvalidCookie = errors.New("auth: invalid or missing device cookie")
+
+	// ErrInvalidPairCode indicates an unknown, wrong-room, already-used, or expired pair code.
+	ErrInvalidPairCode = errors.New("auth: invalid or expired pair code")
+)
+
+type pairEntry struct {
+	roomID    string
+	userID    string
+	expiresAt time.Time
+}
+
+// Manager handles signed device cookies, short-lived device pairing codes, and bearer tokens.
+type Manager struct {
+	db        *db.DB
+	secret    []byte
+	mu        sync.Mutex
+	pairCodes map[string]pairEntry
+	nowFunc   func() time.Time
+}
+
+// NewManager initializes an auth Manager using the persisted server HMAC secret from SQLite.
+func NewManager(database *db.DB) (*Manager, error) {
+	if database == nil {
+		return nil, errors.New("auth.NewManager: database must not be nil")
+	}
+	secret, err := database.GetOrCreateServerSecret()
+	if err != nil {
+		return nil, fmt.Errorf("auth.NewManager: %w", err)
+	}
+	return NewManagerWithSecret(database, secret)
+}
+
+// NewManagerWithSecret initializes an auth Manager with an explicit HMAC secret.
+func NewManagerWithSecret(database *db.DB, secret []byte) (*Manager, error) {
+	if database == nil {
+		return nil, errors.New("auth.NewManagerWithSecret: database must not be nil")
+	}
+	if len(secret) < 16 {
+		return nil, errors.New("auth.NewManagerWithSecret: secret must be at least 16 bytes")
+	}
+	secretCopy := make([]byte, len(secret))
+	copy(secretCopy, secret)
+	return &Manager{
+		db:        database,
+		secret:    secretCopy,
+		pairCodes: make(map[string]pairEntry),
+		nowFunc:   time.Now,
+	}, nil
+}
+
+// IssueDeviceCookie creates a 32-byte random device session, persists its SHA-256 hash
+// in SQLite sessions, and writes an HMAC-signed HttpOnly grind_sid cookie.
+func (m *Manager) IssueDeviceCookie(w http.ResponseWriter, r *http.Request, userID string, ttl time.Duration) error {
+	if w == nil {
+		return errors.New("auth.IssueDeviceCookie: ResponseWriter must not be nil")
+	}
+	if userID == "" {
+		return errors.New("auth.IssueDeviceCookie: userID must not be empty")
+	}
+	if ttl <= 0 {
+		return errors.New("auth.IssueDeviceCookie: ttl must be positive")
+	}
+
+	rawBytes := make([]byte, 32)
+	if _, err := rand.Read(rawBytes); err != nil {
+		return fmt.Errorf("auth.IssueDeviceCookie: rand: %w", err)
+	}
+	raw := base64.RawURLEncoding.EncodeToString(rawBytes)
+	sig := m.sign(raw)
+	tokenHash := HashToken(raw)
+
+	expiresAt := m.nowFunc().Add(ttl)
+	if err := m.db.CreateSession(tokenHash, userID, expiresAt.Unix()); err != nil {
+		return fmt.Errorf("auth.IssueDeviceCookie: %w", err)
+	}
+
+	http.SetCookie(w, &http.Cookie{
+		Name:     DeviceCookieName,
+		Value:    raw + "." + sig,
+		Path:     "/",
+		Expires:  expiresAt,
+		MaxAge:   int(ttl.Seconds()),
+		HttpOnly: true,
+		SameSite: http.SameSiteLaxMode,
+		Secure:   isSecureRequest(r),
+	})
+	return nil
+}
+
+// AuthenticateRequest validates the grind_sid cookie HMAC in constant time and resolves
+// the active session user from SQLite, returning the user and session token hash.
+func (m *Manager) AuthenticateRequest(r *http.Request) (*db.User, string, error) {
+	if r == nil {
+		return nil, "", ErrInvalidCookie
+	}
+	c, err := r.Cookie(DeviceCookieName)
+	if err != nil {
+		return nil, "", ErrInvalidCookie
+	}
+
+	raw, sig, ok := strings.Cut(c.Value, ".")
+	if !ok || raw == "" || sig == "" {
+		return nil, "", ErrInvalidCookie
+	}
+
+	expectedSig := m.sign(raw)
+	if len(sig) != len(expectedSig) || subtle.ConstantTimeCompare([]byte(sig), []byte(expectedSig)) != 1 {
+		return nil, "", ErrInvalidCookie
+	}
+
+	tokenHash := HashToken(raw)
+	user, err := m.db.GetUserBySessionHash(tokenHash, m.nowFunc().Unix())
+	if err != nil {
+		return nil, "", fmt.Errorf("auth.AuthenticateRequest: %w", err)
+	}
+	return user, tokenHash, nil
+}
+
+// CreatePairCode issues a single-use 4-digit decimal code valid for 5 minutes for roomID/userID.
+func (m *Manager) CreatePairCode(roomID, userID string) (string, int64, error) {
+	if roomID == "" || userID == "" {
+		return "", 0, errors.New("auth.CreatePairCode: roomID and userID are required")
+	}
+
+	now := m.nowFunc()
+	expiresAt := now.Add(PairCodeTTL)
+
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	m.pruneExpiredLocked(now)
+
+	var code string
+	var key string
+	found := false
+	maxVal := big.NewInt(10000)
+	for i := 0; i < 32; i++ {
+		n, err := rand.Int(rand.Reader, maxVal)
+		if err != nil {
+			return "", 0, fmt.Errorf("auth.CreatePairCode: rand: %w", err)
+		}
+		candidate := fmt.Sprintf("%04d", n.Int64())
+		candidateKey := pairKey(roomID, candidate)
+		if _, exists := m.pairCodes[candidateKey]; !exists {
+			code = candidate
+			key = candidateKey
+			found = true
+			break
+		}
+	}
+	if !found {
+		return "", 0, errors.New("auth.CreatePairCode: unable to allocate unique pair code")
+	}
+
+	m.pairCodes[key] = pairEntry{
+		roomID:    roomID,
+		userID:    userID,
+		expiresAt: expiresAt,
+	}
+	return code, expiresAt.Unix(), nil
+}
+
+// ClaimPairCode atomically consumes a single-use 4-digit code for roomID and returns its userID.
+func (m *Manager) ClaimPairCode(roomID, code string) (string, error) {
+	code = strings.TrimSpace(code)
+	if roomID == "" || code == "" {
+		return "", ErrInvalidPairCode
+	}
+
+	key := pairKey(roomID, code)
+	now := m.nowFunc()
+
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	entry, ok := m.pairCodes[key]
+	if !ok {
+		return "", ErrInvalidPairCode
+	}
+	// Delete immediately so each code is strictly single-use even if expired.
+	delete(m.pairCodes, key)
+
+	if entry.roomID != roomID || now.After(entry.expiresAt) {
+		return "", ErrInvalidPairCode
+	}
+	return entry.userID, nil
+}
+
+func (m *Manager) pruneExpiredLocked(now time.Time) {
+	for k, entry := range m.pairCodes {
+		if now.After(entry.expiresAt) {
+			delete(m.pairCodes, k)
+		}
+	}
+}
+
+func (m *Manager) sign(raw string) string {
+	mac := hmac.New(sha256.New, m.secret)
+	mac.Write([]byte(raw))
+	return base64.RawURLEncoding.EncodeToString(mac.Sum(nil))
+}
+
+func pairKey(roomID, code string) string {
+	return roomID + ":" + code
+}
+
+func isSecureRequest(r *http.Request) bool {
+	if r == nil {
+		return false
+	}
+	return r.TLS != nil || strings.EqualFold(r.Header.Get("X-Forwarded-Proto"), "https")
+}
+
+// GenerateRoomToken generates a scoped agent bearer token ("gr_live_" + 32 hex chars)
+// along with its SHA-256 hex digest for storage in rooms.agent_token_hash.
+func GenerateRoomToken() (raw string, hash string, err error) {
+	b := make([]byte, 16)
+	if _, err := rand.Read(b); err != nil {
+		return "", "", fmt.Errorf("auth.GenerateRoomToken: rand: %w", err)
+	}
+	raw = roomTokenPrefix + hex.EncodeToString(b)
+	return raw, HashToken(raw), nil
+}
+
+// HashToken returns the lowercase hexadecimal SHA-256 digest of raw.
+func HashToken(raw string) string {
+	sum := sha256.Sum256([]byte(raw))
+	return hex.EncodeToString(sum[:])
+}
+
+// VerifyBearer extracts an Authorization: Bearer token and compares its SHA-256 digest
+// against expectedHash in constant time.
+func VerifyBearer(r *http.Request, expectedHash string) bool {
+	if r == nil || expectedHash == "" {
+		return false
+	}
+	header := r.Header.Get("Authorization")
+	scheme, rest, ok := strings.Cut(header, " ")
+	if !ok || !strings.EqualFold(scheme, "Bearer") {
+		return false
+	}
+	tok := strings.TrimSpace(rest)
+	if tok == "" {
+		return false
+	}
+	actualHash := HashToken(tok)
+	return len(actualHash) == len(expectedHash) &&
+		subtle.ConstantTimeCompare([]byte(actualHash), []byte(expectedHash)) == 1
+}

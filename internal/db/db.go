@@ -1,0 +1,134 @@
+package db
+
+import (
+	"database/sql"
+	_ "embed"
+	"errors"
+	"fmt"
+	"net/url"
+	"os"
+	"path/filepath"
+	"strings"
+
+	_ "modernc.org/sqlite"
+)
+
+//go:embed schema.sql
+var schemaSQL string
+
+// DB wraps the SQLite database handle with Grind's durability and concurrency invariants.
+type DB struct {
+	sql *sql.DB
+}
+
+// Open opens (or creates) a SQLite database at path, enforces mandatory PRAGMAs
+// (foreign_keys=ON, busy_timeout=5000, and journal_mode=WAL for file-backed DBs),
+// restricts the pool to a single connection, and executes the embedded schema idempotently.
+func Open(path string) (*DB, error) {
+	if strings.TrimSpace(path) == "" {
+		return nil, errors.New("db.Open: path must not be empty")
+	}
+
+	isMemory := isMemoryDSN(path)
+	if !isMemory && !strings.HasPrefix(path, "file:") {
+		if dir := filepath.Dir(path); dir != "" && dir != "." {
+			if err := os.MkdirAll(dir, 0o755); err != nil {
+				return nil, fmt.Errorf("db.Open: create parent dir: %w", err)
+			}
+		}
+	}
+
+	dsn := buildDSN(path, isMemory)
+	sqlDB, err := sql.Open("sqlite", dsn)
+	if err != nil {
+		return nil, fmt.Errorf("db.Open: sql.Open: %w", err)
+	}
+
+	// Single-connection pool prevents SQLITE_BUSY write contention and keeps
+	// connection-scoped PRAGMAs consistent for the lifetime of the DB.
+	sqlDB.SetMaxOpenConns(1)
+	sqlDB.SetMaxIdleConns(1)
+	sqlDB.SetConnMaxLifetime(0)
+	sqlDB.SetConnMaxIdleTime(0)
+
+	cleanup := func(cause error) (*DB, error) {
+		_ = sqlDB.Close()
+		return nil, cause
+	}
+
+	if _, err := sqlDB.Exec("PRAGMA foreign_keys = ON;"); err != nil {
+		return cleanup(fmt.Errorf("db.Open: enable foreign_keys: %w", err))
+	}
+	if _, err := sqlDB.Exec("PRAGMA busy_timeout = 5000;"); err != nil {
+		return cleanup(fmt.Errorf("db.Open: set busy_timeout: %w", err))
+	}
+	if !isMemory {
+		if _, err := sqlDB.Exec("PRAGMA journal_mode = WAL;"); err != nil {
+			return cleanup(fmt.Errorf("db.Open: enable WAL: %w", err))
+		}
+	}
+
+	var fk int
+	if err := sqlDB.QueryRow("PRAGMA foreign_keys;").Scan(&fk); err != nil {
+		return cleanup(fmt.Errorf("db.Open: verify foreign_keys: %w", err))
+	}
+	if fk != 1 {
+		return cleanup(fmt.Errorf("db.Open: expected foreign_keys=1, got %d", fk))
+	}
+
+	if _, err := sqlDB.Exec(schemaSQL); err != nil {
+		return cleanup(fmt.Errorf("db.Open: apply schema: %w", err))
+	}
+
+	return &DB{sql: sqlDB}, nil
+}
+
+// Close closes the underlying SQLite connection.
+func (d *DB) Close() error {
+	if d == nil || d.sql == nil {
+		return nil
+	}
+	return d.sql.Close()
+}
+
+// SQL returns the underlying *sql.DB handle for read-only diagnostics or extensions.
+func (d *DB) SQL() *sql.DB {
+	return d.sql
+}
+
+func isMemoryDSN(path string) bool {
+	return path == ":memory:" ||
+		strings.HasPrefix(path, "file::memory:") ||
+		strings.Contains(path, "mode=memory")
+}
+
+func buildDSN(path string, isMemory bool) string {
+	params := url.Values{}
+	params.Add("_pragma", "foreign_keys(1)")
+	params.Add("_pragma", "busy_timeout(5000)")
+	if !isMemory {
+		params.Add("_pragma", "journal_mode(WAL)")
+	}
+
+	if path == ":memory:" {
+		return "file::memory:?" + params.Encode()
+	}
+	if strings.HasPrefix(path, "file:") {
+		sep := "?"
+		if strings.Contains(path, "?") {
+			sep = "&"
+		}
+		return path + sep + params.Encode()
+	}
+
+	// Build a file URI with forward slashes so both absolute (including Windows
+	// drive paths) and relative paths combine cleanly with query pragmas.
+	slashed := filepath.ToSlash(path)
+	if !filepath.IsAbs(path) {
+		return "file:" + slashed + "?" + params.Encode()
+	}
+	if strings.HasPrefix(slashed, "/") {
+		return "file://" + slashed + "?" + params.Encode()
+	}
+	return "file:///" + slashed + "?" + params.Encode()
+}

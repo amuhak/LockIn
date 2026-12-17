@@ -1,0 +1,11 @@
+{
+  "name": "grind-ui",
+  "version": "0.1.0",
+  "private": true,
+  "scripts": {
+    "build:ui": "node scripts/build-ui.mjs"
+  },
+  "devDependencies": {
+    "esbuild": "^0.25.0"
+  }
+}

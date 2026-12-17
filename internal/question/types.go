@@ -1,0 +1,174 @@
+// Package question defines canonical question schemas, DTO answer-stripping,
+// safe mathematical expression evaluation, validation guardrails, deduplication,
+// and deterministic grading for Grind v0.1.
+package question
+
+import (
+	"encoding/json"
+	"strings"
+)
+
+// Option represents a single choice in a single-select or multi-select question.
+// It accepts both "id" and "key" during JSON unmarshaling for LLM compatibility,
+// and always serializes canonically as "id".
+type Option struct {
+	ID   string `json:"id"`
+	Text string `json:"text"`
+}
+
+// UnmarshalJSON decodes an Option, falling back to "key" if "id" is omitted.
+func (o *Option) UnmarshalJSON(data []byte) error {
+	type optionAlias struct {
+		ID   string `json:"id"`
+		Key  string `json:"key"`
+		Text string `json:"text"`
+	}
+	var aux optionAlias
+	if err := json.Unmarshal(data, &aux); err != nil {
+		return err
+	}
+	id := strings.TrimSpace(aux.ID)
+	if id == "" {
+		id = strings.TrimSpace(aux.Key)
+	}
+	o.ID = id
+	o.Text = aux.Text
+	return nil
+}
+
+// Visual holds an optional structured visual aid attached to a question.
+type Visual struct {
+	Type    string `json:"type,omitempty"`
+	Content string `json:"content,omitempty"`
+	Alt     string `json:"alt,omitempty"`
+}
+
+// NumericAnswer holds the canonical grading configuration for a numeric question.
+type NumericAnswer struct {
+	Value           float64   `json:"value"`
+	AcceptedValues  []float64 `json:"accepted_values,omitempty"`
+	Expr            string    `json:"expr,omitempty"`
+	Tolerance       float64   `json:"tolerance,omitempty"`
+	Unit            string    `json:"unit,omitempty"`
+	AcceptFractions bool      `json:"accept_fractions,omitempty"`
+	ConventionNote  string    `json:"convention_note,omitempty"`
+}
+
+// QuestionPayload is the canonical validated payload persisted in SQLite.
+type QuestionPayload struct {
+	Title       string         `json:"title"`
+	Skill       string         `json:"skill"`
+	Difficulty  int            `json:"difficulty"`
+	Type        string         `json:"type"`
+	TimerSec    int            `json:"timer_sec"`
+	Prompt      string         `json:"prompt"`
+	Visual      *Visual        `json:"visual,omitempty"`
+	Options     []Option       `json:"options,omitempty"`
+	Correct     []string       `json:"correct,omitempty"`
+	ExactCount  int            `json:"exact_count,omitempty"`
+	Scoring     string         `json:"scoring,omitempty"`
+	Shuffle     *bool          `json:"shuffle,omitempty"`
+	Answer      *NumericAnswer `json:"answer,omitempty"`
+	Explanation string         `json:"explanation"`
+	SourceRef   string         `json:"source_ref,omitempty"`
+}
+
+// NumericHint exposes non-secret input formatting hints for numeric questions.
+type NumericHint struct {
+	Unit            string `json:"unit,omitempty"`
+	AcceptFractions bool   `json:"accept_fractions,omitempty"`
+}
+
+// PublicQuestionDTO is sent to clients during ACTIVE, GRADING, and PAUSED states.
+// It structurally omits Correct, Answer, and Explanation so answers cannot leak.
+type PublicQuestionDTO struct {
+	ID             int64        `json:"id"`
+	SeqNum         int          `json:"seq_num"`
+	Title          string       `json:"title"`
+	Skill          string       `json:"skill"`
+	Difficulty     int          `json:"difficulty"`
+	Type           string       `json:"type"`
+	TimerSec       int          `json:"timer_sec"`
+	Prompt         string       `json:"prompt"`
+	Visual         *Visual      `json:"visual,omitempty"`
+	Options        []Option     `json:"options,omitempty"`
+	ExactCount     int          `json:"exact_count,omitempty"`
+	NumericHint    *NumericHint `json:"numeric_hint,omitempty"`
+	SourceRef      string       `json:"source_ref,omitempty"`
+	IsSpacedReplay bool         `json:"is_spaced_replay"`
+}
+
+// RevealedNumericAnswer contains the revealed answer details for numeric questions.
+type RevealedNumericAnswer struct {
+	Value          float64   `json:"value"`
+	AcceptedValues []float64 `json:"accepted_values,omitempty"`
+	Tolerance      float64   `json:"tolerance,omitempty"`
+	Unit           string    `json:"unit,omitempty"`
+	ConventionNote string    `json:"convention_note,omitempty"`
+}
+
+// RevealedQuestionDTO is sent only after the room transitions to REVEALED.
+type RevealedQuestionDTO struct {
+	PublicQuestionDTO
+	Correct     []string               `json:"correct,omitempty"`
+	Answer      *RevealedNumericAnswer `json:"answer,omitempty"`
+	Explanation string                 `json:"explanation"`
+}
+
+// ToPublicDTO returns an answer-stripped PublicQuestionDTO safe to send before reveal.
+func (q *QuestionPayload) ToPublicDTO(id int64, seqNum int, isSpacedReplay bool) PublicQuestionDTO {
+	dto := PublicQuestionDTO{
+		ID:             id,
+		SeqNum:         seqNum,
+		Title:          q.Title,
+		Skill:          q.Skill,
+		Difficulty:     q.Difficulty,
+		Type:           q.Type,
+		TimerSec:       q.TimerSec,
+		Prompt:         q.Prompt,
+		ExactCount:     q.ExactCount,
+		SourceRef:      q.SourceRef,
+		IsSpacedReplay: isSpacedReplay,
+	}
+	if q.Visual != nil {
+		v := *q.Visual
+		dto.Visual = &v
+	}
+	if len(q.Options) > 0 {
+		dto.Options = make([]Option, len(q.Options))
+		copy(dto.Options, q.Options)
+	}
+	if q.Type == "numeric" && q.Answer != nil {
+		dto.NumericHint = &NumericHint{
+			Unit:            q.Answer.Unit,
+			AcceptFractions: q.Answer.AcceptFractions,
+		}
+	}
+	return dto
+}
+
+// ToRevealedDTO returns a RevealedQuestionDTO including canonical answers and explanation.
+func (q *QuestionPayload) ToRevealedDTO(id int64, seqNum int, isSpacedReplay bool) RevealedQuestionDTO {
+	dto := RevealedQuestionDTO{
+		PublicQuestionDTO: q.ToPublicDTO(id, seqNum, isSpacedReplay),
+		Explanation:       q.Explanation,
+	}
+	if len(q.Correct) > 0 {
+		dto.Correct = make([]string, len(q.Correct))
+		copy(dto.Correct, q.Correct)
+	}
+	if q.Type == "numeric" && q.Answer != nil {
+		ans := &RevealedNumericAnswer{
+			Value:          q.Answer.Value,
+			Tolerance:      q.Answer.Tolerance,
+			Unit:           q.Answer.Unit,
+			ConventionNote: q.Answer.ConventionNote,
+		}
+		if len(q.Answer.AcceptedValues) > 0 {
+			ans.AcceptedValues = make([]float64, len(q.Answer.AcceptedValues))
+			copy(ans.AcceptedValues, q.Answer.AcceptedValues)
+		}
+		dto.Answer = ans
+	}
+	return dto
+}

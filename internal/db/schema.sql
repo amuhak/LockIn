@@ -1,0 +1,197 @@
+-- Users (registered accounts in --hosted mode; device-cookie/guest rows otherwise)
+CREATE TABLE IF NOT EXISTS users (
+    id            TEXT PRIMARY KEY,
+    username      TEXT UNIQUE,        -- NULL for ephemeral guests
+    display_name  TEXT NOT NULL,
+    password_hash TEXT,               -- Argon2id (NULL for guests/local)
+    is_guest      INTEGER NOT NULL DEFAULT 0,
+    created_at    INTEGER NOT NULL
+);
+
+-- Hosted Auth & Device Pair Sessions
+CREATE TABLE IF NOT EXISTS sessions (
+    token_hash    TEXT PRIMARY KEY,   -- SHA-256 of HttpOnly session/device cookie
+    user_id       TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    expires_at    INTEGER NOT NULL,
+    created_at    INTEGER NOT NULL
+);
+
+-- Study Rooms (live presence & timers stay in-memory in room.Hub)
+CREATE TABLE IF NOT EXISTS rooms (
+    id               TEXT PRIMARY KEY, -- e.g. "algos-4f2a" or "default"
+    owner_id         TEXT REFERENCES users(id) ON DELETE SET NULL,
+    title            TEXT NOT NULL,
+    brain_mode       TEXT NOT NULL,    -- 'agent' | 'api' | 'hybrid'
+    target_policy    TEXT NOT NULL DEFAULT 'weakest_active',
+    allow_guests     INTEGER NOT NULL DEFAULT 1,
+    allow_guest_uploads INTEGER NOT NULL DEFAULT 0,
+    agent_token_hash TEXT,
+    llm_config_json  TEXT,
+    state            TEXT NOT NULL,    -- 'WAITING_FOR_Q'|'ACTIVE'|'PAUSED'|'GRADING'|'REVEALED'
+    current_q_id     INTEGER,
+    timer_remaining  INTEGER,          -- persisted on PAUSED/shutdown
+    created_at       INTEGER NOT NULL
+);
+
+-- Durable Room Membership (volatile idle/vote/heartbeat lives in memory)
+CREATE TABLE IF NOT EXISTS room_members (
+    room_id       TEXT NOT NULL REFERENCES rooms(id) ON DELETE CASCADE,
+    user_id       TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    role          TEXT NOT NULL DEFAULT 'player', -- 'host' | 'player' | 'guest'
+    joined_at     INTEGER NOT NULL,
+    PRIMARY KEY (room_id, user_id)
+);
+
+-- Uploaded Sources & FTS5 Chunks
+CREATE TABLE IF NOT EXISTS sources (
+    id            TEXT PRIMARY KEY,
+    room_id       TEXT NOT NULL REFERENCES rooms(id) ON DELETE CASCADE,
+    filename      TEXT NOT NULL,
+    tag           TEXT NOT NULL DEFAULT 'notes', -- 'notes' | 'practice_exam' | 'reference'
+    sha256        TEXT NOT NULL,
+    byte_size     INTEGER NOT NULL,
+    storage_path  TEXT NOT NULL,
+    enabled       INTEGER NOT NULL DEFAULT 1,
+    approved      INTEGER NOT NULL DEFAULT 1,    -- 0 until host approves non-host upload in agent mode
+    uploaded_by   TEXT REFERENCES users(id) ON DELETE SET NULL,
+    created_at    INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS source_chunks (
+    id            INTEGER PRIMARY KEY AUTOINCREMENT,
+    source_id     TEXT NOT NULL REFERENCES sources(id) ON DELETE CASCADE,
+    room_id       TEXT NOT NULL REFERENCES rooms(id) ON DELETE CASCADE,
+    skill_key     TEXT,
+    page_ref      TEXT,
+    heading       TEXT,
+    content       TEXT NOT NULL
+);
+
+CREATE VIRTUAL TABLE IF NOT EXISTS source_chunks_fts USING fts5(
+    room_id UNINDEXED,
+    heading,
+    content,
+    content='source_chunks',
+    content_rowid='id'
+);
+
+-- Mandatory FTS5 Sync Triggers
+CREATE TRIGGER IF NOT EXISTS source_chunks_ai AFTER INSERT ON source_chunks BEGIN
+    INSERT INTO source_chunks_fts(rowid, room_id, heading, content)
+    VALUES (new.id, new.room_id, new.heading, new.content);
+END;
+
+CREATE TRIGGER IF NOT EXISTS source_chunks_ad AFTER DELETE ON source_chunks BEGIN
+    INSERT INTO source_chunks_fts(source_chunks_fts, rowid, room_id, heading, content)
+    VALUES ('delete', old.id, old.room_id, old.heading, old.content);
+END;
+
+CREATE TRIGGER IF NOT EXISTS source_chunks_au AFTER UPDATE ON source_chunks BEGIN
+    INSERT INTO source_chunks_fts(source_chunks_fts, rowid, room_id, heading, content)
+    VALUES ('delete', old.id, old.room_id, old.heading, old.content);
+    INSERT INTO source_chunks_fts(rowid, room_id, heading, content)
+    VALUES (new.id, new.room_id, new.heading, new.content);
+END;
+
+-- Room Skill Catalog (merge-only on new uploads)
+CREATE TABLE IF NOT EXISTS room_skills (
+    room_id       TEXT NOT NULL REFERENCES rooms(id) ON DELETE CASCADE,
+    skill_key     TEXT NOT NULL,
+    display_name  TEXT NOT NULL,
+    created_at    INTEGER NOT NULL,
+    PRIMARY KEY (room_id, skill_key)
+);
+
+-- Per-User Mastery & Difficulty
+CREATE TABLE IF NOT EXISTS user_skill_mastery (
+    user_id        TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    room_id        TEXT NOT NULL REFERENCES rooms(id) ON DELETE CASCADE,
+    skill_key      TEXT NOT NULL,
+    mastery        REAL NOT NULL DEFAULT 0.30,
+    difficulty     INTEGER NOT NULL DEFAULT 2,
+    consec_high    INTEGER NOT NULL DEFAULT 0,
+    consec_low     INTEGER NOT NULL DEFAULT 0,
+    attempts       INTEGER NOT NULL DEFAULT 0,
+    last_miss_note TEXT,
+    updated_at     INTEGER NOT NULL,
+    PRIMARY KEY (user_id, room_id, skill_key)
+);
+
+-- Question Queue & History
+CREATE TABLE IF NOT EXISTS questions (
+    id                 INTEGER PRIMARY KEY AUTOINCREMENT,
+    room_id            TEXT NOT NULL REFERENCES rooms(id) ON DELETE CASCADE,
+    seq_num            INTEGER,
+    status             TEXT NOT NULL, -- 'buffered'|'active'|'revealed'|'flushed'
+    skill_key          TEXT,
+    difficulty         INTEGER,
+    q_type             TEXT NOT NULL, -- 'single'|'multiple'|'numeric'|'short_answer'|'ordering'
+    title              TEXT NOT NULL,
+    payload_json       TEXT NOT NULL, -- validated, shuffled canonical JSON (stripped before reveal)
+    dedup_signature    TEXT NOT NULL, -- stopword-stripped tokens / numeric skeleton
+    is_spaced_replay   INTEGER NOT NULL DEFAULT 0,
+    source_question_id INTEGER REFERENCES questions(id) ON DELETE SET NULL,
+    created_at         INTEGER NOT NULL
+);
+
+-- Spaced-Repetition Review Schedule (Leitner boxes over missed questions)
+CREATE TABLE IF NOT EXISTS review_schedule (
+    room_id       TEXT NOT NULL REFERENCES rooms(id) ON DELETE CASCADE,
+    question_id   INTEGER NOT NULL REFERENCES questions(id) ON DELETE CASCADE,
+    box           INTEGER NOT NULL DEFAULT 1, -- intervals: box 1=+4, box 2=+12, box 3=+30 Qs
+    due_after_seq INTEGER NOT NULL,
+    PRIMARY KEY (room_id, question_id)
+);
+
+-- Audited Regrade History
+CREATE TABLE IF NOT EXISTS question_revisions (
+    id                    INTEGER PRIMARY KEY AUTOINCREMENT,
+    question_id           INTEGER NOT NULL REFERENCES questions(id) ON DELETE CASCADE,
+    original_payload_json TEXT NOT NULL,
+    patched_payload_json  TEXT NOT NULL,
+    reason                TEXT NOT NULL,
+    approved_by           TEXT NOT NULL, -- 'agent' | 'verifier' | user_id
+    created_at            INTEGER NOT NULL
+);
+
+-- Player Answers & Scores
+CREATE TABLE IF NOT EXISTS submissions (
+    question_id   INTEGER NOT NULL REFERENCES questions(id) ON DELETE CASCADE,
+    user_id       TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    answer_json   TEXT NOT NULL,
+    is_locked_in  INTEGER NOT NULL DEFAULT 0,
+    score         REAL,
+    feedback      TEXT,
+    submitted_at  INTEGER NOT NULL,
+    PRIMARY KEY (question_id, user_id)
+);
+
+-- Shared Per-Question "Ask Why / Dispute" Thread
+CREATE TABLE IF NOT EXISTS clarify_messages (
+    id            INTEGER PRIMARY KEY AUTOINCREMENT,
+    question_id   INTEGER NOT NULL REFERENCES questions(id) ON DELETE CASCADE,
+    user_id       TEXT REFERENCES users(id) ON DELETE SET NULL,
+    sender_type   TEXT NOT NULL, -- 'user' | 'ai' | 'system'
+    sender_name   TEXT NOT NULL,
+    is_dispute    INTEGER NOT NULL DEFAULT 0,
+    content       TEXT NOT NULL,
+    created_at    INTEGER NOT NULL
+);
+
+-- Free-Text Room Steering Directives
+CREATE TABLE IF NOT EXISTS directives (
+    id            INTEGER PRIMARY KEY AUTOINCREMENT,
+    room_id       TEXT NOT NULL REFERENCES rooms(id) ON DELETE CASCADE,
+    user_id       TEXT REFERENCES users(id) ON DELETE SET NULL,
+    author_name   TEXT NOT NULL,
+    text          TEXT NOT NULL,
+    remaining     INTEGER,       -- NULL = pinned until cleared
+    active        INTEGER NOT NULL DEFAULT 1,
+    created_at    INTEGER NOT NULL
+);
+
+-- Internal Server Settings & Secrets
+CREATE TABLE IF NOT EXISTS settings (
+    key   TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+);
