@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"math"
 	"slices"
 	"sort"
@@ -81,10 +82,13 @@ func (e *Engine) StartRoom(h *room.Hub) {
 		return
 	}
 	meta := h.RoomMetaSnapshot()
+	effCfg := e.effectiveConfig(meta)
+	if w := hybridModeWarning(meta.BrainMode, effCfg); w != "" {
+		log.Printf("grind: room %s: %s", meta.ID, w)
+	}
 	if !e.shouldRunRoom(meta) {
 		return
 	}
-	effCfg := e.effectiveConfig(meta)
 
 	e.mu.Lock()
 	if e.closed {
@@ -210,6 +214,22 @@ func mergeModelConfig(base, override ModelConfig) ModelConfig {
 	return base
 }
 
+// hybridModeWarning explains a hybrid-mode misconfiguration, or returns "".
+func hybridModeWarning(brainMode string, cfg EngineConfig) string {
+	if brainMode != "hybrid" {
+		return ""
+	}
+	if strings.TrimSpace(cfg.LLM.BaseURL) == "" {
+		return "brain_mode=hybrid but no LLM is configured: no built-in engine runs, so the room behaves like agent mode"
+	}
+	if strings.TrimSpace(cfg.Verifier.BaseURL) == "" {
+		return "brain_mode=hybrid without a verifier model: blind verification reuses the generator model (not cross-model); Ask Why and short-answer grading still wait for an attached coding agent"
+	}
+	return ""
+}
+
+// pickVerifierOrLLM returns the verifier model, or the generator when none is
+// configured (hybridModeWarning reports that case for hybrid rooms).
 func pickVerifierOrLLM(cfg EngineConfig) ModelConfig {
 	if strings.TrimSpace(cfg.Verifier.BaseURL) != "" {
 		v := cfg.Verifier
@@ -236,7 +256,9 @@ func (e *Engine) runRoomWorker(ctx context.Context, done chan struct{}, h *room.
 			return
 		}
 
-		res, err := h.WaitForEngineWork(ctx, engineWaitTimeout, true)
+		// Hybrid leaves Ask Why and short-answer grading to the attached coding agent.
+		includeClarifyAndGrade := h.RoomMetaSnapshot().BrainMode != "hybrid"
+		res, err := h.WaitForEngineWork(ctx, engineWaitTimeout, includeClarifyAndGrade)
 		if err != nil {
 			return
 		}
