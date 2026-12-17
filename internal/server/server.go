@@ -16,6 +16,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"log"
 	"mime"
 	"net"
 	"net/http"
@@ -110,6 +111,10 @@ type sourceDTO struct {
 	UploadedByName string  `json:"uploaded_by_name"`
 	CreatedAt      int64   `json:"created_at"`
 	ChunkCount     int     `json:"chunk_count"`
+
+	// Upload-only diagnostics (e.g. most PDF pages had no extractable text).
+	EmptyPagesSkipped int      `json:"empty_pages_skipped,omitempty"`
+	Warnings          []string `json:"warnings,omitempty"`
 }
 
 // Server serves the Grind web app, SSE event streams, player/hosted REST API,
@@ -1759,7 +1764,7 @@ func (s *Server) handleUploadSource(w http.ResponseWriter, r *http.Request) {
 	}
 
 	extractedPagesRaw := strings.TrimSpace(r.FormValue("extracted_pages"))
-	pages, err := library.ExtractAuto(
+	extracted, err := library.ExtractAutoResult(
 		r.Context(),
 		cleanName,
 		tag,
@@ -1772,7 +1777,7 @@ func (s *Server) handleUploadSource(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	chunks := library.ChunkPages(pages, library.DefaultChunkTargetChars)
+	chunks := library.ChunkPages(extracted.Pages, library.DefaultChunkTargetChars)
 	dbChunks := make([]db.SourceChunkInput, 0, len(chunks))
 	for _, c := range chunks {
 		dbChunks = append(dbChunks, db.SourceChunkInput{
@@ -1831,7 +1836,10 @@ func (s *Server) handleUploadSource(w http.ResponseWriter, r *http.Request) {
 		s.notifyAndIndexApprovedSource(hub, roomID, roomMeta.BrainMode, *savedSrc)
 	}
 
-	writeJSON(w, r, http.StatusCreated, toSourceDTO(*savedSrc, len(dbChunks)))
+	dto := toSourceDTO(*savedSrc, len(dbChunks))
+	dto.EmptyPagesSkipped = extracted.EmptyPagesSkipped
+	dto.Warnings = extracted.Warnings
+	writeJSON(w, r, http.StatusCreated, dto)
 }
 
 func (s *Server) handlePatchSource(w http.ResponseWriter, r *http.Request) {
@@ -2045,16 +2053,24 @@ func (s *Server) handleGetSource(w http.ResponseWriter, r *http.Request) {
 	_, _ = w.Write(raw)
 }
 
+// notifyAndIndexApprovedSource queues source_added for an external coding agent and,
+// in api/hybrid mode, runs built-in skill indexing. This goroutine is the only
+// built-in indexing trigger: the engine worker never consumes source_added.
 func (s *Server) notifyAndIndexApprovedSource(hub *room.Hub, roomID, brainMode string, src db.SourceRow) {
 	hub.NotifySourceAdded(src)
 	if s.hasFallbackLLM() && (brainMode == "api" || brainMode == "hybrid") {
 		go func() {
-			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+			ctx, cancel := context.WithTimeout(context.Background(), sourceIndexTimeout)
 			defer cancel()
-			_ = s.opts.LLM.IndexSource(ctx, roomID, src.ID)
+			if err := s.opts.LLM.IndexSource(ctx, roomID, src.ID); err != nil {
+				log.Printf("grind: skill indexing for source %s (%s) in room %s failed: %v", src.ID, src.Filename, roomID, err)
+			}
 		}()
 	}
 }
+
+// sourceIndexTimeout bounds batched skill indexing of one source (many LLM calls for large documents).
+const sourceIndexTimeout = 10 * time.Minute
 
 func toSourceDTO(src db.SourceRow, chunkCount int) sourceDTO {
 	return sourceDTO{

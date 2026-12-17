@@ -25,8 +25,13 @@ const (
 	enginePausedSleep     = 500 * time.Millisecond
 	engineErrorBackoff    = 500 * time.Millisecond
 	maxGenerationAttempts = 3 // 1 initial + 2 retries
-	maxSourceChunkChars   = 4800
+	maxSourceChunkChars   = 5600
+	maxExamExcerptChars   = 1000
 	maxClarifyChunkChars  = 1200
+	// indexSourceBatchSize bounds chunks per skill-index LLM call so the JSON
+	// reply (~15 tokens per assignment) fits comfortably in indexSourceMaxTokens.
+	indexSourceBatchSize = 40
+	indexSourceMaxTokens = 2000
 )
 
 type roomWorker struct {
@@ -44,6 +49,9 @@ type Engine struct {
 	cfg     EngineConfig
 	workers map[string]*roomWorker
 	closed  bool
+
+	// indexMu serializes IndexSource so concurrent uploads never race on room_skills.
+	indexMu sync.Mutex
 }
 
 // NewEngine creates an Engine backed by database and configured with cfg.
@@ -254,11 +262,6 @@ func (e *Engine) runRoomWorker(ctx context.Context, done chan struct{}, h *room.
 		case "grade_request":
 			didLLMWork = true
 			taskErr = e.handleGrade(ctx, h, cfg, roomID, res)
-		case "source_added":
-			if res.SourceAdded != nil {
-				didLLMWork = true
-				taskErr = e.IndexSource(ctx, roomID, res.SourceAdded.SourceID)
-			}
 		case "need_question", "directives_changed":
 			if h.IsEnginePaused() {
 				if !sleepWithCtx(ctx, enginePausedSleep) {
@@ -464,14 +467,14 @@ func (e *Engine) buildSourceContextPrompt(roomID string, target mastery.TargetRe
 		return ""
 	}
 
+	// ~1,400 tokens of source text per turn (DESIGN.md §8), with
+	// maxExamExcerptChars reserved for the practice-exam style excerpt.
 	var b strings.Builder
 	remaining := maxSourceChunkChars
 
-	writeChunk := func(labelPrefix string, c db.SourceChunkRow, capChars int) {
-		if remaining <= 120 {
-			return
-		}
-		budget := min(capChars, remaining)
+	// writeChunk injects c whole when it fits in avail chars (wrapper included).
+	// Otherwise it is skipped, or truncated to fit when allowTruncate is set.
+	writeChunk := func(labelPrefix string, c db.SourceChunkRow, avail int, allowTruncate bool) bool {
 		label := labelPrefix
 		if c.Heading != "" {
 			label += ":" + c.Heading
@@ -479,17 +482,36 @@ func (e *Engine) buildSourceContextPrompt(roomID string, target mastery.TargetRe
 		if c.PageRef != "" {
 			label += " (" + c.PageRef + ")"
 		}
-		wrapped := agent.WrapUntrusted(label, truncateChars(c.Content, budget))
+		wrapped := agent.WrapUntrusted(label, strings.TrimSpace(c.Content))
+		size := len([]rune(wrapped))
+		if size > avail {
+			overhead := len([]rune(agent.WrapUntrusted(label, "")))
+			if !allowTruncate || avail-overhead <= 120 {
+				return false
+			}
+			wrapped = agent.WrapUntrusted(label, truncateChars(c.Content, avail-overhead))
+			size = len([]rune(wrapped))
+		}
 		b.WriteString(wrapped)
 		b.WriteByte('\n')
-		remaining -= len(wrapped)
+		remaining -= size + 1
+		return true
 	}
 
+	reserve := 0
+	if len(examChunks) > 0 {
+		reserve = maxExamExcerptChars
+	}
+	wroteSkill := false
 	for _, c := range skillChunks {
-		writeChunk("source", c, 1200)
+		// Only the first skill chunk may be truncated (so the target skill always
+		// gets context); later ones are injected whole or not at all.
+		if writeChunk("source", c, remaining-reserve, !wroteSkill) {
+			wroteSkill = true
+		}
 	}
 	for _, c := range examChunks {
-		writeChunk("practice_exam", c, 1000)
+		writeChunk("practice_exam", c, remaining, true)
 	}
 
 	return strings.TrimSpace(b.String())
@@ -826,7 +848,9 @@ func (e *Engine) handleGrade(
 
 // IndexSource classifies chunks of an uploaded source into canonical room_skills
 // using a merge-only update (never deleting or renaming existing skill_keys) and
-// persists chunk-to-skill assignments.
+// persists chunk-to-skill assignments. Chunks are classified in batches of
+// indexSourceBatchSize; each batch sees the skills created by earlier batches.
+// A failed batch does not stop later batches; all failures are returned joined.
 func (e *Engine) IndexSource(ctx context.Context, roomID, sourceID string) error {
 	if e.db == nil {
 		return errors.New("llm: database is nil")
@@ -835,14 +859,30 @@ func (e *Engine) IndexSource(ctx context.Context, roomID, sourceID string) error
 		return errors.New("llm: primary LLM is not configured")
 	}
 
+	e.indexMu.Lock()
+	defer e.indexMu.Unlock()
+
 	chunks, err := e.db.GetSourceChunks(sourceID)
 	if err != nil {
 		return err
 	}
-	if len(chunks) == 0 {
-		return nil
-	}
 
+	var errs []error
+	for start := 0; start < len(chunks); start += indexSourceBatchSize {
+		if err := ctx.Err(); err != nil {
+			errs = append(errs, err)
+			break
+		}
+		end := min(start+indexSourceBatchSize, len(chunks))
+		if err := e.indexSourceBatch(ctx, roomID, chunks[start:end]); err != nil {
+			errs = append(errs, fmt.Errorf("llm: index source %s chunks %d-%d of %d: %w", sourceID, start+1, end, len(chunks), err))
+		}
+	}
+	return errors.Join(errs...)
+}
+
+func (e *Engine) indexSourceBatch(ctx context.Context, roomID string, chunks []db.SourceChunkRow) error {
+	// Re-read the catalog per batch so skills appended by earlier batches are reused (merge-only).
 	existingSkills, err := e.db.ListRoomSkills(roomID)
 	if err != nil {
 		return err
@@ -881,7 +921,7 @@ RULES:
 	raw, _, err := e.client.ChatCompletionJSON(ctx, roomID, e.cfg.LLM, []ChatMessage{
 		{Role: "system", Content: sys},
 		{Role: "user", Content: u.String()},
-	}, 0.2, 1200)
+	}, 0.2, indexSourceMaxTokens)
 	if err != nil {
 		return err
 	}
