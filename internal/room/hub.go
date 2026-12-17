@@ -36,6 +36,10 @@ const (
 	defaultBrainOfflineAfter   = 90 * time.Second
 	defaultGradingTimeout      = 30 * time.Second
 	defaultTickInterval        = 1 * time.Second
+	defaultClarifyTimeout      = 60 * time.Second
+	defaultDisconnectGrace     = 15 * time.Second
+	defaultLongQuestionGrace   = 60 * time.Second
+	maxDirectiveRemaining      = 100
 	directiveRateWindow        = 1 * time.Minute
 	directiveRateMax           = 5
 )
@@ -68,6 +72,9 @@ type Config struct {
 	BrainOfflineAfter   time.Duration
 	GradingTimeout      time.Duration
 	TickInterval        time.Duration
+	ClarifyTimeout      time.Duration // how long an unanswered Ask Why blocks vote-to-next (default 60s)
+	DisconnectGrace     time.Duration // dropped SSE stream counts as idle only after this (default 15s; <0 disables)
+	LongQuestionGrace   time.Duration // extra blur grace on numeric/short_answer while ACTIVE (default 60s; <0 disables)
 	RNG                 *rand.Rand
 	NowFunc             func() time.Time
 	OnUserActivity      func(roomID string)
@@ -320,6 +327,9 @@ type playerRuntime struct {
 	isLockedIn  bool
 	votedNext   bool
 	sub         question.AnswerSubmission
+
+	offlineAt time.Time // when the last SSE stream dropped (zero once DisconnectGrace has been processed)
+	blurredAt time.Time // when the player last reported blur
 }
 
 // Hub owns the live in-memory coordination for a single study room backed by SQLite.
@@ -338,13 +348,17 @@ type Hub struct {
 	gradingDeadline    time.Time
 	turnCounter        int
 	currentTurnCounted bool
-	clarifyBusy        bool
 	dirChanged         bool
 	flushTimer         *time.Timer
 	lastAgentHB        time.Time
 	brainOnline        bool
 	engineOnline       bool
 	closed             bool
+
+	// Unanswered Ask Why messages on the current question (message ID -> posted at), and the
+	// highest such ID already handed to the brain via a clarify_request.
+	clarifyPending      map[int64]time.Time
+	clarifyDispatchedID int64
 
 	players        map[string]*playerRuntime
 	dirEdits       map[string][]time.Time
@@ -388,6 +402,21 @@ func NewHub(database *db.DB, cfg Config) (*Hub, error) {
 	if cfg.TickInterval <= 0 {
 		cfg.TickInterval = defaultTickInterval
 	}
+	if cfg.ClarifyTimeout <= 0 {
+		cfg.ClarifyTimeout = defaultClarifyTimeout
+	}
+	switch {
+	case cfg.DisconnectGrace == 0:
+		cfg.DisconnectGrace = defaultDisconnectGrace
+	case cfg.DisconnectGrace < 0:
+		cfg.DisconnectGrace = 0
+	}
+	switch {
+	case cfg.LongQuestionGrace == 0:
+		cfg.LongQuestionGrace = defaultLongQuestionGrace
+	case cfg.LongQuestionGrace < 0:
+		cfg.LongQuestionGrace = 0
+	}
 	rng := cfg.RNG
 	if rng == nil {
 		rng = rand.New(rand.NewPCG(uint64(time.Now().UnixNano()), 0x9e3779b97f4a7c15))
@@ -414,6 +443,8 @@ func NewHub(database *db.DB, cfg Config) (*Hub, error) {
 		waiters:  make(map[chan struct{}]struct{}),
 		stopBgCh: make(chan struct{}),
 		bgDoneCh: make(chan struct{}),
+
+		clarifyPending: make(map[int64]time.Time),
 	}
 
 	if err := h.hydrateLocked(); err != nil {
@@ -537,6 +568,29 @@ func (h *Hub) onTick() {
 	if h.brainOnline && !h.lastAgentHB.IsZero() && h.now().Sub(h.lastAgentHB) > h.cfg.BrainOfflineAfter {
 		h.brainOnline = false
 		if !h.engineOnline {
+			changed = true
+		}
+	}
+
+	// Disconnect grace expired: the player now counts as idle (pause/vote re-evaluated below).
+	for _, p := range h.players {
+		if !p.online && !p.offlineAt.IsZero() && h.now().Sub(p.offlineAt) >= h.cfg.DisconnectGrace {
+			p.offlineAt = time.Time{}
+			changed = true
+		}
+	}
+
+	// Expire unanswered Ask Why requests, then re-evaluate vote-to-next (a timed-out request or
+	// a brain that went offline must not hold the room on REVEALED).
+	for id, at := range h.clarifyPending {
+		if h.now().Sub(at) >= h.cfg.ClarifyTimeout {
+			delete(h.clarifyPending, id)
+			changed = true
+		}
+	}
+	if h.room.State == StateRevealed {
+		h.maybeAdvanceAfterRevealLocked()
+		if h.room.State != StateRevealed {
 			changed = true
 		}
 	}
@@ -697,11 +751,22 @@ func (h *Hub) TargetRecommendation() mastery.TargetRecommendation {
 
 func (h *Hub) isEffectivelyIdleLocked(p *playerRuntime) bool {
 	if !p.online {
-		return true
+		// A dropped SSE stream (page refresh, network blip) only counts after DisconnectGrace.
+		if p.offlineAt.IsZero() || h.now().Sub(p.offlineAt) >= h.cfg.DisconnectGrace {
+			return true
+		}
 	}
 	if h.room.State == StateActive {
 		// Smart idle: connected player who has saved a draft or locked in is never marked idle mid-round.
-		return p.blurred && !p.hasDraft && !p.isLockedIn
+		if !p.blurred || p.hasDraft || p.isLockedIn {
+			return false
+		}
+		// Extended grace on long numeric/short_answer questions (alt-tab to a calculator/notes).
+		if h.currentPay != nil && (h.currentPay.Type == "numeric" || h.currentPay.Type == "short_answer") &&
+			!p.blurredAt.IsZero() && h.now().Sub(p.blurredAt) < h.cfg.LongQuestionGrace {
+			return false
+		}
+		return true
 	}
 	return p.blurred
 }
@@ -709,7 +774,7 @@ func (h *Hub) isEffectivelyIdleLocked(p *playerRuntime) bool {
 func (h *Hub) activeConnectedCountLocked() int {
 	n := 0
 	for _, p := range h.players {
-		if p.online && !h.isEffectivelyIdleLocked(p) {
+		if !h.isEffectivelyIdleLocked(p) {
 			n++
 		}
 	}
@@ -968,7 +1033,7 @@ func (h *Hub) UnsubscribeSSE(c *SSEClient) {
 			}
 			if pr.sseConns == 0 {
 				pr.online = false
-				pr.blurred = true
+				pr.offlineAt = h.now()
 				switch h.room.State {
 				case StateActive:
 					if h.activeConnectedCountLocked() == 0 {
@@ -1009,6 +1074,9 @@ func (h *Hub) SetPresence(userID string, focused bool) {
 	prevState := h.room.State
 
 	pr.online = true
+	if !focused && !pr.blurred {
+		pr.blurredAt = h.now()
+	}
 	pr.blurred = !focused
 
 	switch h.room.State {
@@ -1233,10 +1301,6 @@ func (h *Hub) revealCurrentLocked() error {
 		return ErrInvalidState
 	}
 	qID := h.currentRow.ID
-	seq := int64(0)
-	if h.currentRow.SeqNum != nil {
-		seq = *h.currentRow.SeqNum
-	}
 
 	subs, err := h.db.ListSubmissionsForQuestion(qID)
 	if err != nil {
@@ -1265,7 +1329,6 @@ func (h *Hub) revealCurrentLocked() error {
 				if err := h.db.UpdateUserSkillMastery(sub.UserID, h.cfg.RoomID, h.currentRow.SkillKey, sc, missNote); err != nil {
 					return err
 				}
-				h.updateReviewScheduleLocked(qID, seq, h.currentRow.IsSpacedReplay, h.currentRow.SourceQuestionID, sc)
 			} else {
 				nonEmpty++
 			}
@@ -1315,16 +1378,61 @@ func (h *Hub) revealCurrentLocked() error {
 		if err := h.db.UpdateUserSkillMastery(sub.UserID, h.cfg.RoomID, h.currentRow.SkillKey, score, missNote); err != nil {
 			return err
 		}
-		h.updateReviewScheduleLocked(qID, seq, h.currentRow.IsSpacedReplay, h.currentRow.SourceQuestionID, score)
 	}
 
 	return h.finalizeRevealLocked(qID)
 }
 
+// updateReviewScheduleLocked applies a single per-submission grade that arrives outside the
+// reveal (late AI grades, self-grades, regrades). It can only reset the item to Leitner box 1
+// on a miss and never promotes: promotion is decided exactly once per reveal by
+// applyRevealScheduleLocked. Repeated resets are idempotent (due = seq + box-1 interval).
 func (h *Hub) updateReviewScheduleLocked(qID, seq int64, isReplay bool, sourceQID *int64, score float64) {
+	if score >= 1.0 {
+		return
+	}
+	target := qID
 	if isReplay && sourceQID != nil {
-		_ = h.db.AdvanceOrClearReviewSchedule(h.cfg.RoomID, *sourceQID, score >= 1.0, seq)
-	} else if score < 1.0 {
+		target = *sourceQID
+	}
+	_ = h.db.UpsertReviewSchedule(h.cfg.RoomID, target, seq)
+}
+
+// applyRevealScheduleLocked applies exactly one Leitner update per reveal from the aggregate of
+// all scored submissions: any miss (score < 1.0) enrolls/resets the item to box 1, and a replay
+// is promoted one box only if every scored submission was fully correct. Unscored submissions
+// (short answers still awaiting an AI grade or self-grade) are ignored; if nothing is scored the
+// schedule is left untouched.
+func (h *Hub) applyRevealScheduleLocked(qID int64) {
+	row := h.currentRow
+	if row == nil || row.ID != qID {
+		r, err := h.db.GetQuestion(qID)
+		if err != nil {
+			return
+		}
+		row = r
+	}
+	subs, err := h.db.ListSubmissionsForQuestion(qID)
+	if err != nil {
+		return
+	}
+	scored := 0
+	for _, s := range subs {
+		if s.Score != nil {
+			scored++
+		}
+	}
+	if scored == 0 {
+		return
+	}
+	allCorrect := aggregateAllCorrect(subs)
+	seq := int64(0)
+	if row.SeqNum != nil {
+		seq = *row.SeqNum
+	}
+	if row.IsSpacedReplay && row.SourceQuestionID != nil {
+		_ = h.db.SetReviewScheduleBox(h.cfg.RoomID, *row.SourceQuestionID, allCorrect, seq)
+	} else if !allCorrect {
 		_ = h.db.UpsertReviewSchedule(h.cfg.RoomID, qID, seq)
 	}
 }
@@ -1337,6 +1445,7 @@ func (h *Hub) finalizeRevealWithoutAIGradesLocked() error {
 }
 
 func (h *Hub) finalizeRevealLocked(qID int64) error {
+	h.applyRevealScheduleLocked(qID)
 	for _, pr := range h.players {
 		pr.votedNext = false
 	}
@@ -1548,7 +1657,7 @@ func (h *Hub) VoteOrAdvance(userID string, force bool, spacedRep bool) error {
 	}
 
 	if spacedRep {
-		if err := h.enqueueSpacedRepLocked(); err != nil {
+		if err := h.enqueueSpacedRepLocked(true); err != nil {
 			h.mu.Unlock()
 			return err
 		}
@@ -1586,7 +1695,7 @@ func (h *Hub) VoteOrAdvance(userID string, force bool, spacedRep bool) error {
 }
 
 func (h *Hub) maybeAdvanceAfterRevealLocked() {
-	if h.room.State != StateRevealed || h.clarifyBusy {
+	if h.room.State != StateRevealed || h.clarifyBusyLocked() {
 		return
 	}
 	active := 0
@@ -1611,7 +1720,7 @@ func (h *Hub) popOrWaitLocked() error {
 		pr.votedNext = false
 		pr.sub = question.AnswerSubmission{}
 	}
-	h.clarifyBusy = false
+	h.resetClarifyPendingLocked()
 
 	nextQ, err := h.db.PopNextBufferedQuestion(h.cfg.RoomID)
 	if err != nil {
@@ -1666,7 +1775,29 @@ func (h *Hub) activateQuestionInMemoryLocked(row *db.QuestionRow, pay *question.
 	_ = h.db.UpdateRoomState(h.cfg.RoomID, nextState, &qID, &rem)
 }
 
-func (h *Hub) enqueueSpacedRepLocked() error {
+// EnqueueSpacedReplayFallback buffers a replay of the next due spaced-repetition item as a
+// zero-cost fallback when question generation fails. Unlike the Replay button it never
+// force-activates over a REVEALED explanation (it is only promoted immediately if the room is
+// idle in WAITING_FOR_Q), and it is a no-op if a replay of that item is already queued or being
+// answered. Returns ErrNoSpacedRep if nothing is due.
+func (h *Hub) EnqueueSpacedReplayFallback() error {
+	h.mu.Lock()
+	if err := h.enqueueSpacedRepLocked(false); err != nil {
+		h.mu.Unlock()
+		return err
+	}
+	h.notifyWaitersLocked()
+	msgs := h.buildPerClientStateLocked()
+	h.mu.Unlock()
+	deliverSSE(msgs)
+	return nil
+}
+
+// enqueueSpacedRepLocked buffers a replay of the next due review item (reusing an already
+// buffered replay of the same item instead of stacking duplicates) and activates it right away
+// when the room is WAITING_FOR_Q, or when REVEALED and activateFromRevealed is set (explicit
+// user Replay action).
+func (h *Hub) enqueueSpacedRepLocked(activateFromRevealed bool) error {
 	curSeq, err := h.db.MaxQuestionSeq(h.cfg.RoomID)
 	if err != nil {
 		return err
@@ -1678,56 +1809,136 @@ func (h *Hub) enqueueSpacedRepLocked() error {
 	if origRow == nil {
 		return ErrNoSpacedRep
 	}
-
-	var origPay question.QuestionPayload
-	if err := json.Unmarshal([]byte(origRow.PayloadJSON), &origPay); err != nil {
-		return err
-	}
-	// Clear recent dedup constraint when replaying known spaced-rep item, while re-shuffling options cleanly.
-	norm, verrs := question.ValidateAndNormalize([]byte(origRow.PayloadJSON), nil, h.rng)
-	if len(verrs) > 0 {
-		return fmt.Errorf("replay normalize failed: %s", verrs[0].Error())
-	}
-
 	origID := origRow.ID
-	newID, err := h.db.InsertQuestion(&db.QuestionInput{
-		RoomID:           h.cfg.RoomID,
-		Status:           "buffered",
-		SkillKey:         norm.Skill,
-		Difficulty:       norm.Difficulty,
-		QType:            norm.QType,
-		Title:            norm.Title,
-		PayloadJSON:      string(norm.CanonicalJSON),
-		DedupSignature:   norm.DedupSignature,
-		IsSpacedReplay:   true,
-		SourceQuestionID: &origID,
-	})
+
+	isReplayOfOrig := func(r *db.QuestionRow) bool {
+		return r != nil && r.IsSpacedReplay && r.SourceQuestionID != nil && *r.SourceQuestionID == origID
+	}
+	if h.room.State != StateRevealed && h.room.State != StateWaitingForQ && isReplayOfOrig(h.currentRow) {
+		return nil // already being answered; review_schedule updates at its reveal
+	}
+
+	var replayID int64
+	buffered, err := h.db.ListQuestionsByStatus(h.cfg.RoomID, "buffered")
 	if err != nil {
 		return err
 	}
+	for i := range buffered {
+		if isReplayOfOrig(&buffered[i]) {
+			replayID = buffered[i].ID
+			break
+		}
+	}
 
-	if h.room.State == StateWaitingForQ || h.room.State == StateRevealed {
-		// Force-activate this replay right now cleanly.
+	if replayID == 0 {
+		// Clear recent dedup constraint when replaying known spaced-rep item, while re-shuffling options cleanly.
+		norm, verrs := question.ValidateAndNormalize([]byte(origRow.PayloadJSON), nil, h.rng)
+		if len(verrs) > 0 {
+			return fmt.Errorf("replay normalize failed: %s", verrs[0].Error())
+		}
+		replayID, err = h.db.InsertQuestion(&db.QuestionInput{
+			RoomID:           h.cfg.RoomID,
+			Status:           "buffered",
+			SkillKey:         norm.Skill,
+			Difficulty:       norm.Difficulty,
+			QType:            norm.QType,
+			Title:            norm.Title,
+			PayloadJSON:      string(norm.CanonicalJSON),
+			DedupSignature:   norm.DedupSignature,
+			IsSpacedReplay:   true,
+			SourceQuestionID: &origID,
+		})
+		if err != nil {
+			return err
+		}
+	}
+
+	if h.room.State == StateWaitingForQ || (h.room.State == StateRevealed && activateFromRevealed) {
+		// Activate this replay right now cleanly.
 		for _, pr := range h.players {
 			pr.hasDraft = false
 			pr.isLockedIn = false
 			pr.votedNext = false
 			pr.sub = question.AnswerSubmission{}
 		}
-		h.clarifyBusy = false
-		if err := h.db.ActivateQuestion(h.cfg.RoomID, newID); err != nil {
+		h.resetClarifyPendingLocked()
+		if err := h.db.ActivateQuestion(h.cfg.RoomID, replayID); err != nil {
 			return err
 		}
-		row, err := h.db.GetQuestion(newID)
+		row, err := h.db.GetQuestion(replayID)
 		if err != nil {
 			return err
 		}
-		h.activateQuestionInMemoryLocked(row, norm.Payload)
+		var pay question.QuestionPayload
+		if err := json.Unmarshal([]byte(row.PayloadJSON), &pay); err != nil {
+			return fmt.Errorf("corrupt replay payload: %w", err)
+		}
+		h.activateQuestionInMemoryLocked(row, &pay)
 		h.dbCacheValid = false
 		return nil
 	}
 	h.dbCacheValid = false
-	_ = origPay
+	return nil
+}
+
+// clarifyBusyLocked reports whether an Ask Why on the current question is still awaiting a reply
+// and should hold vote-to-next. Requests older than cfg.ClarifyTimeout, or any request while no
+// brain (agent or built-in engine) is online, never block.
+func (h *Hub) clarifyBusyLocked() bool {
+	if !h.effectiveBrainOnlineLocked() {
+		return false
+	}
+	now := h.now()
+	for _, at := range h.clarifyPending {
+		if now.Sub(at) < h.cfg.ClarifyTimeout {
+			return true
+		}
+	}
+	return false
+}
+
+// resolveClarifyPendingLocked clears the pending Ask Why requests answered by a brain reply on the
+// current question: those up to the last one dispatched via clarify_request (the brain saw the
+// whole thread up to it), or all of them if none was dispatched (e.g. a direct API reply).
+func (h *Hub) resolveClarifyPendingLocked() {
+	for id := range h.clarifyPending {
+		if h.clarifyDispatchedID == 0 || id <= h.clarifyDispatchedID {
+			delete(h.clarifyPending, id)
+		}
+	}
+	h.clarifyDispatchedID = 0
+}
+
+func (h *Hub) resetClarifyPendingLocked() {
+	clear(h.clarifyPending)
+	h.clarifyDispatchedID = 0
+}
+
+// unansweredClarifyLocked returns the newest still-pending Ask Why on the current question that the
+// DB no longer reports as pending because a reply (to an earlier message) was posted after it.
+func (h *Hub) unansweredClarifyLocked() *db.ClarifyRow {
+	if h.currentRow == nil || len(h.clarifyPending) == 0 {
+		return nil
+	}
+	now := h.now()
+	var newest int64
+	for id, at := range h.clarifyPending {
+		if now.Sub(at) < h.cfg.ClarifyTimeout && id > newest {
+			newest = id
+		}
+	}
+	if newest == 0 {
+		return nil
+	}
+	msgs, err := h.db.ListClarifyMessages(h.currentRow.ID)
+	if err != nil {
+		return nil
+	}
+	for i := range msgs {
+		if msgs[i].ID == newest {
+			return &msgs[i]
+		}
+	}
 	return nil
 }
 
@@ -1780,7 +1991,7 @@ func (h *Hub) PostClarify(userID string, qID int64, content string, isDispute bo
 	}
 
 	if h.currentRow != nil && targetQID == h.currentRow.ID {
-		h.clarifyBusy = true
+		h.clarifyPending[row.ID] = h.now()
 	}
 	h.dbCacheValid = false
 	h.notifyWaitersLocked()
@@ -1789,7 +2000,7 @@ func (h *Hub) PostClarify(userID string, qID int64, content string, isDispute bo
 	clarifyPayload, _ := json.Marshal(map[string]any{
 		"question_id": targetQID,
 		"messages":    clarifyList,
-		"streaming":   h.clarifyBusy,
+		"streaming":   h.clarifyBusyLocked(),
 	})
 	var dispatches []sseDispatch
 	for client := range h.sseSubs {
@@ -1844,15 +2055,21 @@ func (h *Hub) PostAgentReply(qID int64, senderName, content string) (*db.Clarify
 		return nil, err
 	}
 
-	h.clarifyBusy = false
+	if h.currentRow != nil && targetQID == h.currentRow.ID {
+		h.resolveClarifyPendingLocked()
+	}
 	h.dbCacheValid = false
 	h.maybeAdvanceAfterRevealLocked()
 
+	streaming := false
+	if h.currentRow != nil && targetQID == h.currentRow.ID {
+		streaming = h.clarifyBusyLocked()
+	}
 	clarifyList, _ := h.db.ListClarifyMessages(targetQID)
 	clarifyPayload, _ := json.Marshal(map[string]any{
 		"question_id": targetQID,
 		"messages":    clarifyList,
-		"streaming":   false,
+		"streaming":   streaming,
 	})
 	var dispatches []sseDispatch
 	for client := range h.sseSubs {
@@ -1874,6 +2091,9 @@ func (h *Hub) AddDirective(userID, text string, remaining *int) (*db.DirectiveRo
 	clean := strings.TrimSpace(text)
 	if clean == "" || len([]rune(clean)) > 240 {
 		return nil, fmt.Errorf("%w: directive text must be 1..240 chars", ErrBadInput)
+	}
+	if remaining != nil && (*remaining < 1 || *remaining > maxDirectiveRemaining) {
+		return nil, fmt.Errorf("%w: directive remaining must be 1..%d (omit to pin)", ErrBadInput, maxDirectiveRemaining)
 	}
 
 	h.mu.Lock()
@@ -2208,36 +2428,9 @@ func (h *Hub) RegradeQuestion(qID int64, rawPatched []byte, reason, approvedBy s
 	}
 
 	if updatedRow.Status == "revealed" {
-		switch norm.QType {
-		case "single", "multiple", "numeric", "ordering":
-			subs, listErr := h.db.ListSubmissionsForQuestion(qID)
-			if listErr != nil {
-				h.mu.Unlock()
-				return nil, listErr
-			}
-			seq := int64(0)
-			if updatedRow.SeqNum != nil {
-				seq = *updatedRow.SeqNum
-			}
-			for _, sub := range subs {
-				score, feedback, gErr := question.Grade(norm.Payload, []byte(sub.AnswerJSON))
-				if gErr != nil {
-					continue
-				}
-				if err := h.db.UpdateSubmissionGrade(qID, sub.UserID, score, feedback); err != nil {
-					h.mu.Unlock()
-					return nil, err
-				}
-				missNote := ""
-				if score < 1.0 {
-					missNote = fmt.Sprintf("missed '%s'", norm.Title)
-				}
-				if err := h.db.UpdateUserSkillMastery(sub.UserID, h.cfg.RoomID, norm.Skill, score, missNote); err != nil {
-					h.mu.Unlock()
-					return nil, err
-				}
-				h.updateReviewScheduleLocked(qID, seq, updatedRow.IsSpacedReplay, updatedRow.SourceQuestionID, score)
-			}
+		if err := h.applyRegradeScoresLocked(existingRow, updatedRow, norm.QType, norm.Payload); err != nil {
+			h.mu.Unlock()
+			return nil, err
 		}
 	}
 
@@ -2257,7 +2450,7 @@ func (h *Hub) RegradeQuestion(qID int64, rawPatched []byte, reason, approvedBy s
 		clarifyPayload, _ := json.Marshal(map[string]any{
 			"question_id": qID,
 			"messages":    clarifyList,
-			"streaming":   h.clarifyBusy,
+			"streaming":   h.clarifyBusyLocked(),
 		})
 		for client := range h.sseSubs {
 			dispatches = append(dispatches, sseDispatch{
@@ -2271,6 +2464,85 @@ func (h *Hub) RegradeQuestion(qID int64, rawPatched []byte, reason, approvedBy s
 
 	deliverSSE(dispatches)
 	return rev, nil
+}
+
+// applyRegradeScoresLocked re-scores a revealed question after a payload revision and makes
+// mastery and the Leitner schedule reflect the corrected scores instead of stacking a second
+// attempt on top of the original one:
+//   - Mastery is rebuilt from the stored submission scores, so the regraded attempt replaces the
+//     original (attempts/streaks are not double-counted) and a skill change moves the attempt
+//     from the old skill to the new one (short_answer included).
+//   - Leitner promotion is never re-run; only a flip of the aggregate result is applied. A newly
+//     introduced miss resets the item to box 1; if a missed first-time question is now
+//     all-correct, the box-1 enrollment its own reveal created is removed (unless a later replay
+//     has touched it since).
+func (h *Hub) applyRegradeScoresLocked(oldRow, row *db.QuestionRow, qType string, pay *question.QuestionPayload) error {
+	subs, err := h.db.ListSubmissionsForQuestion(row.ID)
+	if err != nil {
+		return err
+	}
+	wasAllCorrect := aggregateAllCorrect(subs)
+	regraded := false
+	switch qType {
+	case "single", "multiple", "numeric", "ordering":
+		for i, sub := range subs {
+			score, feedback, gErr := question.Grade(pay, []byte(sub.AnswerJSON))
+			if gErr != nil {
+				continue
+			}
+			if err := h.db.UpdateSubmissionGrade(row.ID, sub.UserID, score, feedback); err != nil {
+				return err
+			}
+			sc := score
+			subs[i].Score = &sc
+			regraded = true
+		}
+	}
+
+	skillChanged := oldRow.SkillKey != row.SkillKey
+	if regraded || skillChanged {
+		seen := make(map[string]bool, len(subs))
+		for _, sub := range subs {
+			if sub.Score == nil || seen[sub.UserID] {
+				continue
+			}
+			seen[sub.UserID] = true
+			if err := h.db.RebuildUserSkillMastery(sub.UserID, h.cfg.RoomID, row.SkillKey); err != nil {
+				return err
+			}
+			if skillChanged {
+				if err := h.db.RebuildUserSkillMastery(sub.UserID, h.cfg.RoomID, oldRow.SkillKey); err != nil {
+					return err
+				}
+			}
+		}
+	}
+
+	if !regraded {
+		return nil
+	}
+	seq := int64(0)
+	if row.SeqNum != nil {
+		seq = *row.SeqNum
+	}
+	switch nowAllCorrect := aggregateAllCorrect(subs); {
+	case wasAllCorrect && !nowAllCorrect:
+		h.updateReviewScheduleLocked(row.ID, seq, row.IsSpacedReplay, row.SourceQuestionID, 0)
+	case !wasAllCorrect && nowAllCorrect && !row.IsSpacedReplay:
+		_ = h.db.ClearFreshReviewEnrollment(h.cfg.RoomID, row.ID, seq)
+	}
+	return nil
+}
+
+// aggregateAllCorrect reports whether every scored submission is fully correct (vacuously true
+// when nothing is scored).
+func aggregateAllCorrect(subs []db.SubmissionRow) bool {
+	for _, sub := range subs {
+		if sub.Score != nil && *sub.Score < 1.0 {
+			return false
+		}
+	}
+	return true
 }
 
 func (h *Hub) touchAgentHeartbeatLocked() bool {
@@ -2439,7 +2711,14 @@ func (h *Hub) checkPendingWaitWorkFilteredLocked(includeClarifyAndGrade, include
 
 	if includeClarifyAndGrade {
 		// Priority 1: Pending Ask Why / Dispute message.
-		if pending, err := h.db.GetLatestPendingClarify(h.cfg.RoomID); err == nil && pending != nil {
+		pending, err := h.db.GetLatestPendingClarify(h.cfg.RoomID)
+		if err == nil && pending == nil {
+			pending = h.unansweredClarifyLocked()
+		}
+		if err == nil && pending != nil {
+			if h.currentRow != nil && pending.QuestionID == h.currentRow.ID && pending.ID > h.clarifyDispatchedID {
+				h.clarifyDispatchedID = pending.ID
+			}
 			qRow, _ := h.db.GetQuestion(pending.QuestionID)
 			var pay question.QuestionPayload
 			if qRow != nil {
@@ -2550,8 +2829,8 @@ func (h *Hub) checkPendingWaitWorkFilteredLocked(includeClarifyAndGrade, include
 		}, true
 	}
 
-	// Priority 5: Low question buffer (< 2).
-	if buf < 2 {
+	// Priority 5: Low question buffer (< 2); not while PAUSED (nobody is active to answer).
+	if buf < 2 && h.room.State != StatePaused {
 		skill, diff := h.suggestTargetLocked(masteryRows)
 		return &WaitResult{
 			Event:          "need_question",
@@ -2819,7 +3098,7 @@ func (h *Hub) buildSharedBaseLocked() sharedStateBase {
 		SpacedRepDue:       h.cachedDueReviews,
 		BrainOnline:        h.effectiveBrainOnlineLocked(),
 		LastAgentHeartbeat: lastHB,
-		ClarifyStreaming:   h.clarifyBusy,
+		ClarifyStreaming:   h.clarifyBusyLocked(),
 		Players:            h.buildPlayersWithScoresLocked(h.cachedScores),
 		Directives:         h.cachedDirectives,
 		History:            histPreview,

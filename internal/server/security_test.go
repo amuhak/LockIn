@@ -660,7 +660,8 @@ func TestSecurity_ExtremeNumericAndExprDoS(t *testing.T) {
 }
 
 func TestSecurity_SSEDisconnectStorm(t *testing.T) {
-	env := setupTestServer(t, false, room.Config{})
+	// Disable the disconnect grace so the final disconnect pauses the room immediately.
+	env := setupTestServer(t, false, room.Config{DisconnectGrace: -1})
 	roomBase := env.ts.URL + "/api/r/" + env.roomID
 
 	// Push an active question so room enters ACTIVE when player is connected.

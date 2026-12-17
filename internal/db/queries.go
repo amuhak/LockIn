@@ -1825,6 +1825,21 @@ func (d *DB) UpsertReviewSchedule(roomID string, questionID int64, currentSeq in
 	return nil
 }
 
+// ClearFreshReviewEnrollment removes questionID's review entry only if it is still exactly the
+// box-1 enrollment made when that question was revealed at enrolledAtSeq (i.e. no later replay
+// has touched it). Used when a regrade turns a missed first-time question into all-correct.
+func (d *DB) ClearFreshReviewEnrollment(roomID string, questionID int64, enrolledAtSeq int64) error {
+	_, err := d.sql.Exec(`
+		DELETE FROM review_schedule
+		WHERE room_id = ? AND question_id = ? AND box = 1 AND due_after_seq = ?`,
+		roomID, questionID, enrolledAtSeq+leitnerBox1Interval,
+	)
+	if err != nil {
+		return fmt.Errorf("db.ClearFreshReviewEnrollment: %w", err)
+	}
+	return nil
+}
+
 // AdvanceOrClearReviewSchedule updates a scheduled review after replay:
 // incorrect resets to box 1 (+4); correct promotes box 1->2 (+12), box 2->3 (+30), and clears box >= 3.
 func (d *DB) AdvanceOrClearReviewSchedule(roomID string, questionID int64, correct bool, currentSeq int64) error {
