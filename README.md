@@ -145,6 +145,8 @@ grind eject-ui --out ./ui
 grind serve --ui-dir ./ui
 ```
 
+Files missing from `./ui` fall back to the embedded copies. `eject-ui` refuses to overwrite existing files unless given `--force`. In Docker, mount `./ui:/ui:ro` and set `GRIND_UI_DIR=/ui`.
+
 ---
 
 ## Development

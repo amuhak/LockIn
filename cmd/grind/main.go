@@ -16,6 +16,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"syscall"
@@ -560,63 +561,84 @@ func runEjectUI(args []string) error {
 	if err := fsFlags.Parse(args); err != nil {
 		return err
 	}
-
-	count := 0
-	// Extract human-readable SourceFS files (index.html, tokens.css, style.css, app.js).
-	err := fs.WalkDir(ui.SourceFS, ".", func(rel string, d fs.DirEntry, err error) error {
-		if err != nil || d.IsDir() {
-			return err
-		}
-		raw, err := fs.ReadFile(ui.SourceFS, rel)
-		if err != nil {
-			return err
-		}
-		dst := filepath.Join(*outDir, filepath.FromSlash(rel))
-		if err := writeEjectedFile(dst, raw, *force); err != nil {
-			return err
-		}
-		count++
-		return nil
-	})
+	files, err := ejectedUIFiles()
 	if err != nil {
 		return err
 	}
-
-	// Extract vendor runtime assets from DistFS (dist/vendor/... -> <out>/vendor/...).
-	err = fs.WalkDir(ui.DistFS, "dist/vendor", func(rel string, d fs.DirEntry, err error) error {
-		if err != nil || d.IsDir() {
-			return err
-		}
-		raw, err := fs.ReadFile(ui.DistFS, rel)
-		if err != nil {
-			return err
-		}
-		trimmed := strings.TrimPrefix(rel, "dist/")
-		dst := filepath.Join(*outDir, filepath.FromSlash(trimmed))
-		if err := writeEjectedFile(dst, raw, *force); err != nil {
-			return err
-		}
-		count++
-		return nil
-	})
-	if err != nil {
+	if err := ejectUI(*outDir, files, *force); err != nil {
 		return err
 	}
-
-	fmt.Printf("Ejected %d UI files to %s\nRun `grind serve --ui-dir %s` to hot-serve your edits.\n", count, *outDir, *outDir)
+	fmt.Printf("Ejected %d UI files to %s\nRun `grind serve --ui-dir %s` to hot-serve your edits.\n", len(files), *outDir, *outDir)
 	return nil
 }
 
-func writeEjectedFile(dst string, data []byte, force bool) error {
-	if !force {
-		if _, err := os.Stat(dst); err == nil {
-			return fmt.Errorf("%s already exists (re-run with --force to overwrite)", dst)
-		}
+// ejectedUIFiles collects the readable sources (ui.SourceFS) plus every
+// vendor asset (dist/vendor -> vendor), keyed by slash path relative to the
+// output directory. Together they form a complete --ui-dir tree.
+func ejectedUIFiles() (map[string][]byte, error) {
+	files := make(map[string][]byte)
+	collect := func(fsys fs.FS, root, strip string) error {
+		return fs.WalkDir(fsys, root, func(rel string, d fs.DirEntry, err error) error {
+			if err != nil || d.IsDir() {
+				return err
+			}
+			raw, err := fs.ReadFile(fsys, rel)
+			if err != nil {
+				return err
+			}
+			files[strings.TrimPrefix(rel, strip)] = raw
+			return nil
+		})
 	}
-	if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
+	if err := collect(ui.SourceFS, ".", ""); err != nil {
+		return nil, err
+	}
+	if err := collect(ui.DistFS, "dist/vendor", "dist/"); err != nil {
+		return nil, err
+	}
+	return files, nil
+}
+
+// ejectUI writes files under outDir. All writes go through os.Root, so no
+// entry (or symlink inside outDir) can land outside it. Without force, any
+// existing destination aborts the eject before anything is written.
+func ejectUI(outDir string, files map[string][]byte, force bool) error {
+	if err := os.MkdirAll(outDir, 0o755); err != nil {
 		return err
 	}
-	return os.WriteFile(dst, data, 0o644)
+	root, err := os.OpenRoot(outDir)
+	if err != nil {
+		return err
+	}
+	defer root.Close()
+
+	names := make([]string, 0, len(files))
+	for name := range files {
+		if !filepath.IsLocal(filepath.FromSlash(name)) {
+			return fmt.Errorf("refusing to eject non-local path %q", name)
+		}
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	if !force {
+		for _, name := range names {
+			if _, err := root.Lstat(filepath.FromSlash(name)); err == nil {
+				return fmt.Errorf("%s already exists (re-run with --force to overwrite)", filepath.Join(outDir, filepath.FromSlash(name)))
+			}
+		}
+	}
+	for _, name := range names {
+		rel := filepath.FromSlash(name)
+		if dir := filepath.Dir(rel); dir != "." {
+			if err := root.MkdirAll(dir, 0o755); err != nil {
+				return err
+			}
+		}
+		if err := root.WriteFile(rel, files[name], 0o644); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func defaultRoomURL() string {

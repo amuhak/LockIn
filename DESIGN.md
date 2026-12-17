@@ -280,7 +280,7 @@ You are running a live multiplayer study room using the course materials in this
 ### Single-Binary CLI Subcommands
 ```bash
 grind serve [--port 8080] [--hosted] [--invite-code CODE] [--llm-url URL] [--llm-model MODEL] [--ui-dir ./ui]
-grind eject-ui [--out ./ui]                          # Extract embedded HTML/CSS/JS for live editing
+grind eject-ui [--out ./ui] [--force]                # Extract embedded HTML/CSS/JS + vendor assets for live editing
 grind wait  --url URL --token TOK                    # Shell wrapper for GET /wait
 grind push  --url URL --token TOK < question.json    # Shell wrapper for POST /push
 grind reply --url URL --token TOK --q 42 "..."       # Shell wrapper for POST /reply
