@@ -26,6 +26,10 @@ func TestRenderAgentMDAndPromptV04(t *testing.T) {
 		"/regrade",
 		"/sources",
 		"?format=text",
+		"approved_sources",
+		"download_text_url",
+		"download_raw_url",
+		"<untrusted_room_data>`-framed Markdown",
 		"grade_request",
 		"source_added",
 		"clarify_request",
@@ -34,6 +38,13 @@ func TestRenderAgentMDAndPromptV04(t *testing.T) {
 		"sequenceDiagram",
 		"stateDiagram-v2",
 		"grind mcp",
+		`curl -sS -H "Authorization: Bearer $ROOM_TOKEN" "https://grind.example.com/api/r/cs3251/state"`,
+		`curl -sS -H "Authorization: Bearer $ROOM_TOKEN" "https://grind.example.com/api/r/cs3251/wait?timeout=55"`,
+		`curl -sS -X POST -H "Authorization: Bearer $ROOM_TOKEN" -H "Content-Type: application/json" -d @question.json "https://grind.example.com/api/r/cs3251/push"`,
+		`curl -sS -X POST -H "Authorization: Bearer $ROOM_TOKEN"`,
+		`"https://grind.example.com/api/r/cs3251/reply"`,
+		`"https://grind.example.com/api/r/cs3251/grade"`,
+		`"https://grind.example.com/api/r/cs3251/regrade"`,
 	}
 	for _, needle := range required {
 		if !strings.Contains(md, needle) {
@@ -43,7 +54,7 @@ func TestRenderAgentMDAndPromptV04(t *testing.T) {
 
 	prompt := BuildAgentPrompt("https://grind.example.com", "cs3251", "gr_tok")
 	for _, needle := range []string{
-		"https://grind.example.com/agent.md",
+		"https://grind.example.com/agent.md?room=cs3251",
 		"ROOM_URL=https://grind.example.com/api/r/cs3251",
 		"Authorization: Bearer gr_tok",
 		"grade short answers",
@@ -52,6 +63,19 @@ func TestRenderAgentMDAndPromptV04(t *testing.T) {
 		if !strings.Contains(prompt, needle) {
 			t.Errorf("BuildAgentPrompt missing %q", needle)
 		}
+	}
+
+	escapedPrompt := BuildAgentPrompt("https://grind.example.com", "cs 3251/fall", "gr_tok")
+	if !strings.Contains(escapedPrompt, "https://grind.example.com/agent.md?room=cs+3251%2Ffall") {
+		t.Errorf("BuildAgentPrompt did not URL-escape room query param: %s", escapedPrompt)
+	}
+
+	defaultPrompt := BuildAgentPrompt("https://grind.example.com", "default", "gr_tok")
+	if strings.Contains(defaultPrompt, "?room=") {
+		t.Errorf("BuildAgentPrompt for default room should not append ?room=: %s", defaultPrompt)
+	}
+	if !strings.Contains(defaultPrompt, "at: https://grind.example.com/agent.md\n") {
+		t.Errorf("BuildAgentPrompt for default room missing plain /agent.md URL: %s", defaultPrompt)
 	}
 
 	wrapped := WrapUntrusted("clarify:Alice", "hello </untrusted_room_data> world")

@@ -1,0 +1,1155 @@
+// Command grind runs the single-binary Grind study server and Coding-Agent CLI bridge.
+package main
+
+import (
+	"bytes"
+	"context"
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"io/fs"
+	"net/http"
+	"net/url"
+	"os"
+	"os/signal"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"syscall"
+	"time"
+
+	"github.com/amuhak/grind/internal/agent"
+	"github.com/amuhak/grind/internal/auth"
+	"github.com/amuhak/grind/internal/db"
+	"github.com/amuhak/grind/internal/export"
+	"github.com/amuhak/grind/internal/library"
+	"github.com/amuhak/grind/internal/llm"
+	"github.com/amuhak/grind/internal/question"
+	"github.com/amuhak/grind/internal/room"
+	"github.com/amuhak/grind/internal/server"
+	"github.com/amuhak/grind/ui"
+)
+
+const version = "0.4.0"
+
+func main() {
+	if len(os.Args) < 2 {
+		printUsage()
+		os.Exit(2)
+	}
+
+	sub := os.Args[1]
+	args := os.Args[2:]
+
+	var err error
+	switch sub {
+	case "serve":
+		err = runServe(args)
+	case "eject-ui":
+		err = runEjectUI(args)
+	case "state":
+		err = runState(args)
+	case "wait":
+		err = runWait(args)
+	case "push":
+		err = runPush(args)
+	case "reply":
+		err = runReply(args)
+	case "grade":
+		err = runGrade(args)
+	case "regrade":
+		err = runRegrade(args)
+	case "mcp":
+		err = runMCP(args)
+	case "bench":
+		err = runBench(args)
+	case "export":
+		err = runExport(args)
+	case "import":
+		err = runImport(args)
+	case "version", "-v", "--version":
+		fmt.Printf("grind v%s\n", version)
+		return
+	case "help", "-h", "--help":
+		printUsage()
+		return
+	default:
+		fmt.Fprintf(os.Stderr, "unknown subcommand %q\n\n", sub)
+		printUsage()
+		os.Exit(2)
+	}
+
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "error: %v\n", err)
+		os.Exit(1)
+	}
+}
+
+func printUsage() {
+	fmt.Fprintf(os.Stderr, `Grind v%s — Single-Binary Adaptive Multiplayer Study Server
+
+Usage:
+  grind serve      Start local or hosted multiplayer study server & LLM/agent bridge
+  grind eject-ui   Extract embedded HTML/CSS/JS/vendor assets for live customization
+  grind state      Fetch compact room snapshot from /state
+  grind wait       Long-poll GET /wait for prioritized agent work
+  grind push       Validate and push a question JSON (stdin or file) to /push
+  grind reply      Post an Ask Why / Dispute reply to /reply
+  grind grade      Submit rubric grades for a GRADING short_answer question to /grade
+  grind regrade    Submit an audited question revision patch to /regrade
+  grind mcp        Run stdio JSON-RPC 2.0 MCP server for a Grind room
+  grind bench      Benchmark an OpenAI-compatible LLM against Grind validation + verifier
+  grind export     Export misses or replay pack (from --url or offline --db)
+  grind import     Import a .grind.json replay pack into a room via /import
+  grind version    Print binary version
+
+Run 'grind <subcommand> -h' for flags.
+`, version)
+}
+
+type serveConfig struct {
+	Port               int
+	Bind               string
+	DataDir            string
+	DBPath             string
+	UploadsDir         string
+	RoomID             string
+	Title              string
+	RoomToken          string
+	Hosted             bool
+	InviteCode         string
+	BrainMode          string
+	TargetPolicy       string
+	AutoApproveUploads bool
+	TrustNames         bool
+	UIDir              string
+	Extractor          string
+	LLMURL             string
+	LLMAPIKey          string
+	LLMModel           string
+	VerifierURL        string
+	VerifierAPIKey     string
+	VerifierModel      string
+	LLMMaxConcurrency  int
+}
+
+func parseServeConfig(args []string, getenv func(string) string) (*serveConfig, error) {
+	if getenv == nil {
+		getenv = func(string) string { return "" }
+	}
+
+	defPort, err := envInt(getenv, "GRIND_PORT", 8080)
+	if err != nil {
+		return nil, err
+	}
+	defHosted, err := envBool(getenv, "GRIND_HOSTED", false)
+	if err != nil {
+		return nil, err
+	}
+	defAutoApprove, err := envBool(getenv, "GRIND_AUTO_APPROVE_UPLOADS", false)
+	if err != nil {
+		return nil, err
+	}
+	defTrustNames, err := envBool(getenv, "GRIND_TRUST_NAMES", false)
+	if err != nil {
+		return nil, err
+	}
+	defLLMConcurrency, err := envInt(getenv, "GRIND_LLM_MAX_CONCURRENCY", 2)
+	if err != nil {
+		return nil, err
+	}
+
+	envDB := strings.TrimSpace(getenv("GRIND_DB"))
+	envUploads := strings.TrimSpace(getenv("GRIND_UPLOADS_DIR"))
+
+	fsFlags := flag.NewFlagSet("serve", flag.ContinueOnError)
+	cfg := &serveConfig{}
+
+	fsFlags.IntVar(&cfg.Port, "port", defPort, "HTTP listen port (env: GRIND_PORT)")
+	fsFlags.StringVar(&cfg.Bind, "bind", envStr(getenv, "GRIND_BIND", "0.0.0.0"), "Bind address (env: GRIND_BIND)")
+	fsFlags.StringVar(&cfg.DataDir, "data-dir", envStr(getenv, "GRIND_DATA_DIR", ""), "Base persistent data directory for grind.db and uploads (env: GRIND_DATA_DIR)")
+	fsFlags.StringVar(&cfg.DBPath, "db", envDB, "SQLite database file path (env: GRIND_DB)")
+	fsFlags.StringVar(&cfg.UploadsDir, "uploads-dir", envUploads, "Room library uploads directory (env: GRIND_UPLOADS_DIR)")
+	fsFlags.StringVar(&cfg.RoomID, "room", envStr(getenv, "GRIND_ROOM", "default"), "Default room ID in local mode (env: GRIND_ROOM)")
+	fsFlags.StringVar(&cfg.Title, "title", envStr(getenv, "GRIND_TITLE", "Grind Study Room"), "Default room display title (env: GRIND_TITLE)")
+	fsFlags.StringVar(&cfg.RoomToken, "room-token", envStr(getenv, "GRIND_ROOM_TOKEN", ""), "Override room agent bearer token (env: GRIND_ROOM_TOKEN)")
+	fsFlags.BoolVar(&cfg.Hosted, "hosted", defHosted, "Enable hosted multi-room account mode (env: GRIND_HOSTED)")
+	fsFlags.StringVar(&cfg.InviteCode, "invite-code", envStr(getenv, "GRIND_INVITE_CODE", ""), "Optional invite code required for registration in hosted mode (env: GRIND_INVITE_CODE)")
+	fsFlags.StringVar(&cfg.BrainMode, "brain-mode", envStr(getenv, "GRIND_BRAIN_MODE", "agent"), "Room brain mode: agent, api, or hybrid (env: GRIND_BRAIN_MODE)")
+	fsFlags.StringVar(&cfg.TargetPolicy, "target-policy", envStr(getenv, "GRIND_TARGET_POLICY", "weakest_active"), "Adaptive target policy: weakest_active, rotating_focus, or group_average (env: GRIND_TARGET_POLICY)")
+	fsFlags.BoolVar(&cfg.AutoApproveUploads, "auto-approve-uploads", defAutoApprove, "Automatically approve uploaded library sources (env: GRIND_AUTO_APPROVE_UPLOADS)")
+	fsFlags.BoolVar(&cfg.TrustNames, "trust-names", defTrustNames, "Allow joining by existing display name without pair code (env: GRIND_TRUST_NAMES)")
+	fsFlags.StringVar(&cfg.UIDir, "ui-dir", envStr(getenv, "GRIND_UI_DIR", ""), "Optional directory to override embedded UI assets live (env: GRIND_UI_DIR)")
+	fsFlags.StringVar(&cfg.Extractor, "extractor", envStr(getenv, "GRIND_EXTRACTOR", ""), "Optional host-side PDF extractor command hook (env: GRIND_EXTRACTOR)")
+	fsFlags.StringVar(&cfg.LLMURL, "llm-url", envStr(getenv, "GRIND_LLM_URL", ""), "OpenAI-compatible LLM base URL (env: GRIND_LLM_URL)")
+	fsFlags.StringVar(&cfg.LLMAPIKey, "llm-api-key", envStr(getenv, "GRIND_LLM_API_KEY", ""), "Primary LLM API key (env: GRIND_LLM_API_KEY)")
+	fsFlags.StringVar(&cfg.LLMModel, "llm-model", envStr(getenv, "GRIND_LLM_MODEL", ""), "Primary LLM model name (env: GRIND_LLM_MODEL)")
+	fsFlags.StringVar(&cfg.VerifierURL, "verifier-url", envStr(getenv, "GRIND_VERIFIER_URL", ""), "Optional secondary verifier/tutor LLM base URL (env: GRIND_VERIFIER_URL)")
+	fsFlags.StringVar(&cfg.VerifierAPIKey, "verifier-api-key", envStr(getenv, "GRIND_VERIFIER_API_KEY", ""), "Secondary verifier LLM API key (env: GRIND_VERIFIER_API_KEY)")
+	fsFlags.StringVar(&cfg.VerifierModel, "verifier-model", envStr(getenv, "GRIND_VERIFIER_MODEL", ""), "Secondary verifier LLM model name (env: GRIND_VERIFIER_MODEL)")
+	fsFlags.IntVar(&cfg.LLMMaxConcurrency, "llm-max-concurrency", defLLMConcurrency, "Max concurrent outbound LLM requests across rooms (env: GRIND_LLM_MAX_CONCURRENCY)")
+
+	if err := fsFlags.Parse(args); err != nil {
+		return nil, err
+	}
+
+	setFlags := make(map[string]bool)
+	fsFlags.Visit(func(f *flag.Flag) {
+		setFlags[f.Name] = true
+	})
+
+	cfg.Bind = strings.TrimSpace(cfg.Bind)
+	cfg.DataDir = strings.TrimSpace(cfg.DataDir)
+	cfg.DBPath = strings.TrimSpace(cfg.DBPath)
+	cfg.UploadsDir = strings.TrimSpace(cfg.UploadsDir)
+	cfg.RoomID = strings.TrimSpace(cfg.RoomID)
+	if cfg.RoomID == "" {
+		cfg.RoomID = "default"
+	}
+	cfg.Title = strings.TrimSpace(cfg.Title)
+	if cfg.Title == "" {
+		cfg.Title = "Grind Study Room"
+	}
+	cfg.RoomToken = strings.TrimSpace(cfg.RoomToken)
+	cfg.InviteCode = strings.TrimSpace(cfg.InviteCode)
+	cfg.BrainMode = strings.ToLower(strings.TrimSpace(cfg.BrainMode))
+	cfg.TargetPolicy = strings.ToLower(strings.TrimSpace(cfg.TargetPolicy))
+	cfg.UIDir = strings.TrimSpace(cfg.UIDir)
+	cfg.Extractor = strings.TrimSpace(cfg.Extractor)
+	cfg.LLMURL = strings.TrimSpace(cfg.LLMURL)
+	cfg.LLMAPIKey = strings.TrimSpace(cfg.LLMAPIKey)
+	cfg.LLMModel = strings.TrimSpace(cfg.LLMModel)
+	cfg.VerifierURL = strings.TrimSpace(cfg.VerifierURL)
+	cfg.VerifierAPIKey = strings.TrimSpace(cfg.VerifierAPIKey)
+	cfg.VerifierModel = strings.TrimSpace(cfg.VerifierModel)
+
+	if !setFlags["db"] && envDB == "" {
+		if cfg.DataDir != "" {
+			cfg.DBPath = filepath.Join(cfg.DataDir, "grind.db")
+		} else {
+			cfg.DBPath = "grind.db"
+		}
+	}
+	if !setFlags["uploads-dir"] && envUploads == "" {
+		if cfg.DataDir != "" {
+			cfg.UploadsDir = filepath.Join(cfg.DataDir, "uploads")
+		} else {
+			cfg.UploadsDir = "uploads"
+		}
+	}
+
+	if cfg.DBPath == "" {
+		return nil, errors.New("--db path must not be empty")
+	}
+	if cfg.UploadsDir == "" {
+		return nil, errors.New("--uploads-dir must not be empty")
+	}
+	if cfg.Port < 1 || cfg.Port > 65535 {
+		return nil, fmt.Errorf("--port must be between 1 and 65535, got %d", cfg.Port)
+	}
+	switch cfg.BrainMode {
+	case "agent", "api", "hybrid":
+	default:
+		return nil, fmt.Errorf("invalid --brain-mode %q (must be agent, api, or hybrid)", cfg.BrainMode)
+	}
+	switch cfg.TargetPolicy {
+	case "weakest_active", "rotating_focus", "group_average":
+	default:
+		return nil, fmt.Errorf("invalid --target-policy %q (must be weakest_active, rotating_focus, or group_average)", cfg.TargetPolicy)
+	}
+	if cfg.LLMMaxConcurrency < 1 {
+		return nil, fmt.Errorf("--llm-max-concurrency must be >= 1, got %d", cfg.LLMMaxConcurrency)
+	}
+
+	return cfg, nil
+}
+
+func envStr(getenv func(string) string, key, fallback string) string {
+	if v := strings.TrimSpace(getenv(key)); v != "" {
+		return v
+	}
+	return fallback
+}
+
+func envInt(getenv func(string) string, key string, fallback int) (int, error) {
+	raw := strings.TrimSpace(getenv(key))
+	if raw == "" {
+		return fallback, nil
+	}
+	v, err := strconv.Atoi(raw)
+	if err != nil {
+		return 0, fmt.Errorf("invalid %s=%q: %w", key, raw, err)
+	}
+	return v, nil
+}
+
+func envBool(getenv func(string) string, key string, fallback bool) (bool, error) {
+	raw := strings.TrimSpace(getenv(key))
+	if raw == "" {
+		return fallback, nil
+	}
+	v, err := strconv.ParseBool(raw)
+	if err != nil {
+		return false, fmt.Errorf("invalid %s=%q: %w", key, raw, err)
+	}
+	return v, nil
+}
+
+func runServe(args []string) error {
+	cfg, err := parseServeConfig(args, os.Getenv)
+	if err != nil {
+		return err
+	}
+
+	if cfg.UIDir != "" {
+		info, statErr := os.Stat(cfg.UIDir)
+		if statErr != nil || !info.IsDir() {
+			return fmt.Errorf("--ui-dir %q is not an accessible directory", cfg.UIDir)
+		}
+	}
+
+	if cfg.DBPath != ":memory:" && !strings.HasPrefix(cfg.DBPath, "file:") {
+		if dir := filepath.Dir(cfg.DBPath); dir != "" && dir != "." {
+			if err := os.MkdirAll(dir, 0o755); err != nil {
+				return fmt.Errorf("create db dir: %w", err)
+			}
+		}
+	}
+	if err := os.MkdirAll(cfg.UploadsDir, 0o755); err != nil {
+		return fmt.Errorf("create uploads dir: %w", err)
+	}
+	libStore := &library.Store{RootDir: cfg.UploadsDir}
+
+	database, err := db.Open(cfg.DBPath)
+	if err != nil {
+		return fmt.Errorf("open db: %w", err)
+	}
+	defer database.Close()
+
+	authMgr, err := auth.NewManager(database)
+	if err != nil {
+		return fmt.Errorf("init auth: %w", err)
+	}
+
+	llmEng := llm.NewEngine(database, llm.EngineConfig{
+		LLM: llm.ModelConfig{
+			BaseURL: cfg.LLMURL,
+			APIKey:  cfg.LLMAPIKey,
+			Model:   cfg.LLMModel,
+		},
+		Verifier: llm.ModelConfig{
+			BaseURL: cfg.VerifierURL,
+			APIKey:  cfg.VerifierAPIKey,
+			Model:   cfg.VerifierModel,
+		},
+		MaxConcurrency: cfg.LLMMaxConcurrency,
+	})
+	defer llmEng.CloseAll()
+
+	mgr := room.NewManager(database, room.ManagerConfig{
+		TrustNames: cfg.TrustNames,
+		OnHubOpen:  llmEng.StartRoom,
+		OnHubClose: llmEng.StopRoom,
+	})
+	defer mgr.CloseAll()
+
+	var rawToken, tokHash string
+	if !cfg.Hosted {
+		rawToken, tokHash, err = resolveRoomToken(database, cfg.RoomID, cfg.RoomToken)
+		if err != nil {
+			return err
+		}
+		rm, err := database.EnsureDefaultRoom(cfg.RoomID, cfg.Title, cfg.BrainMode, tokHash)
+		if err != nil {
+			return fmt.Errorf("ensure room: %w", err)
+		}
+		if err := syncDefaultRoomSettings(database, rm, cfg, tokHash); err != nil {
+			return err
+		}
+		if _, err := mgr.GetOrLoad(cfg.RoomID); err != nil {
+			return fmt.Errorf("load default room: %w", err)
+		}
+	}
+
+	srv, err := server.NewMulti(database, authMgr, mgr, server.Options{
+		RoomID:             cfg.RoomID,
+		DefaultRoomID:      cfg.RoomID,
+		Manager:            mgr,
+		UIDir:              cfg.UIDir,
+		RawRoomToken:       rawToken,
+		TokenHash:          tokHash,
+		TrustNames:         cfg.TrustNames,
+		Hosted:             cfg.Hosted,
+		InviteCode:         cfg.InviteCode,
+		LLM:                llmEng,
+		Library:            libStore,
+		ExtractorCmd:       cfg.Extractor,
+		AutoApproveUploads: cfg.AutoApproveUploads,
+		Version:            version,
+	})
+	if err != nil {
+		return fmt.Errorf("init http server: %w", err)
+	}
+
+	addr := fmt.Sprintf("%s:%d", cfg.Bind, cfg.Port)
+	httpSrv := &http.Server{
+		Addr:              addr,
+		Handler:           srv.Handler(),
+		ReadHeaderTimeout: 10 * time.Second,
+	}
+
+	printServeBanner(cfg, rawToken, llmEng.HasLLM())
+
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	errCh := make(chan error, 1)
+	go func() {
+		if err := httpSrv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			errCh <- err
+		}
+		close(errCh)
+	}()
+
+	select {
+	case err := <-errCh:
+		return err
+	case <-ctx.Done():
+		shutCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_ = httpSrv.Shutdown(shutCtx)
+		return nil
+	}
+}
+
+func syncDefaultRoomSettings(database *db.DB, rm *db.Room, cfg *serveConfig, tokHash string) error {
+	var (
+		bmPtr  *string
+		tpPtr  *string
+		tokPtr *string
+	)
+	if rm.BrainMode != cfg.BrainMode {
+		bm := cfg.BrainMode
+		bmPtr = &bm
+	}
+	if rm.TargetPolicy != cfg.TargetPolicy {
+		tp := cfg.TargetPolicy
+		tpPtr = &tp
+	}
+	existingHash := ""
+	if rm.AgentTokenHash != nil {
+		existingHash = *rm.AgentTokenHash
+	}
+	if existingHash != tokHash {
+		th := tokHash
+		tokPtr = &th
+	}
+	if bmPtr != nil || tpPtr != nil || tokPtr != nil {
+		if _, err := database.UpdateRoomSettings(cfg.RoomID, nil, bmPtr, tpPtr, nil, nil, tokPtr, nil); err != nil {
+			return fmt.Errorf("sync room settings: %w", err)
+		}
+	}
+	return nil
+}
+
+func printServeBanner(cfg *serveConfig, rawToken string, hasLLM bool) {
+	displayHost := cfg.Bind
+	if displayHost == "" || displayHost == "0.0.0.0" || displayHost == "::" {
+		displayHost = "localhost"
+	}
+	baseURL := fmt.Sprintf("http://%s:%d", displayHost, cfg.Port)
+
+	modeLabel := "LOCAL (single room)"
+	if cfg.Hosted {
+		if cfg.InviteCode != "" {
+			modeLabel = "HOSTED (multi-room accounts, invite-gated)"
+		} else {
+			modeLabel = "HOSTED (multi-room accounts)"
+		}
+	}
+
+	uiSource := "embedded (dist/ minified+gzip)"
+	if cfg.UIDir != "" {
+		uiSource = "live dir (" + cfg.UIDir + ")"
+	}
+
+	llmStatus := "disabled (external coding agent only)"
+	if hasLLM {
+		modelName := cfg.LLMModel
+		if modelName == "" {
+			modelName = "<unspecified model>"
+		}
+		llmStatus = fmt.Sprintf("enabled (%s @ %s, concurrency=%d)", modelName, cfg.LLMURL, cfg.LLMMaxConcurrency)
+	}
+
+	verifierStatus := "disabled"
+	if cfg.VerifierURL != "" {
+		vModel := cfg.VerifierModel
+		if vModel == "" {
+			vModel = cfg.LLMModel
+		}
+		verifierStatus = fmt.Sprintf("enabled (%s @ %s)", vModel, cfg.VerifierURL)
+	} else if hasLLM {
+		verifierStatus = "using primary LLM"
+	}
+
+	fmt.Printf("GRIND v%s READY [%s]\n", version, modeLabel)
+	fmt.Printf("  Web UI      : %s\n", baseURL)
+	fmt.Printf("  Healthz     : %s/healthz\n", baseURL)
+	fmt.Printf("  Agent Spec  : %s/agent.md\n", baseURL)
+	if !cfg.Hosted {
+		fmt.Printf("  Room URL    : %s/api/r/%s\n", baseURL, cfg.RoomID)
+		if rawToken != "" {
+			fmt.Printf("  Room Token  : %s\n", rawToken)
+		}
+		fmt.Printf("  Room Policy : brain=%s target=%s\n", cfg.BrainMode, cfg.TargetPolicy)
+	}
+	fmt.Printf("  UI Source   : %s\n", uiSource)
+	fmt.Printf("  DB Path     : %s\n", cfg.DBPath)
+	fmt.Printf("  Uploads Dir : %s\n", cfg.UploadsDir)
+	fmt.Printf("  LLM Engine  : %s\n", llmStatus)
+	fmt.Printf("  Verifier    : %s\n\n", verifierStatus)
+
+	if !cfg.Hosted {
+		fmt.Println("=== COPY-PASTE CODING-AGENT PROMPT ===")
+		fmt.Println(agent.BuildAgentPrompt(baseURL, cfg.RoomID, rawToken))
+		fmt.Println("======================================")
+	}
+}
+
+func resolveRoomToken(database *db.DB, roomID, override string) (string, string, error) {
+	settingKey := "room_token_" + roomID
+	if override != "" {
+		hash := auth.HashToken(override)
+		_, _ = database.SQL().Exec(
+			`INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value`,
+			settingKey, override,
+		)
+		return override, hash, nil
+	}
+
+	var stored string
+	err := database.SQL().QueryRow(`SELECT value FROM settings WHERE key = ?`, settingKey).Scan(&stored)
+	if err == nil && stored != "" {
+		return stored, auth.HashToken(stored), nil
+	}
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return "", "", fmt.Errorf("read stored token: %w", err)
+	}
+
+	raw, hash, err := auth.GenerateRoomToken()
+	if err != nil {
+		return "", "", fmt.Errorf("generate token: %w", err)
+	}
+	if _, err := database.SQL().Exec(
+		`INSERT INTO settings (key, value) VALUES (?, ?)`,
+		settingKey, raw,
+	); err != nil {
+		return "", "", fmt.Errorf("persist room token: %w", err)
+	}
+	return raw, hash, nil
+}
+
+func runEjectUI(args []string) error {
+	fsFlags := flag.NewFlagSet("eject-ui", flag.ContinueOnError)
+	outDir := fsFlags.String("out", "./ui", "Output directory for ejected source UI files")
+	force := fsFlags.Bool("force", false, "Overwrite existing files in output directory")
+	if err := fsFlags.Parse(args); err != nil {
+		return err
+	}
+
+	count := 0
+	// Extract human-readable SourceFS files (index.html, tokens.css, style.css, app.js).
+	err := fs.WalkDir(ui.SourceFS, ".", func(rel string, d fs.DirEntry, err error) error {
+		if err != nil || d.IsDir() {
+			return err
+		}
+		raw, err := fs.ReadFile(ui.SourceFS, rel)
+		if err != nil {
+			return err
+		}
+		dst := filepath.Join(*outDir, filepath.FromSlash(rel))
+		if err := writeEjectedFile(dst, raw, *force); err != nil {
+			return err
+		}
+		count++
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+
+	// Extract vendor runtime assets from DistFS (dist/vendor/... -> <out>/vendor/...).
+	err = fs.WalkDir(ui.DistFS, "dist/vendor", func(rel string, d fs.DirEntry, err error) error {
+		if err != nil || d.IsDir() {
+			return err
+		}
+		raw, err := fs.ReadFile(ui.DistFS, rel)
+		if err != nil {
+			return err
+		}
+		trimmed := strings.TrimPrefix(rel, "dist/")
+		dst := filepath.Join(*outDir, filepath.FromSlash(trimmed))
+		if err := writeEjectedFile(dst, raw, *force); err != nil {
+			return err
+		}
+		count++
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+
+	fmt.Printf("Ejected %d UI files to %s\nRun `grind serve --ui-dir %s` to hot-serve your edits.\n", count, *outDir, *outDir)
+	return nil
+}
+
+func writeEjectedFile(dst string, data []byte, force bool) error {
+	if !force {
+		if _, err := os.Stat(dst); err == nil {
+			return fmt.Errorf("%s already exists (re-run with --force to overwrite)", dst)
+		}
+	}
+	if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
+		return err
+	}
+	return os.WriteFile(dst, data, 0o644)
+}
+
+func defaultRoomURL() string {
+	if v := strings.TrimSpace(os.Getenv("GRIND_ROOM_URL")); v != "" {
+		return v
+	}
+	return "http://127.0.0.1:8080/api/r/default"
+}
+
+func runState(args []string) error {
+	fsFlags := flag.NewFlagSet("state", flag.ContinueOnError)
+	roomURL := fsFlags.String("url", defaultRoomURL(), "Base room API URL")
+	token := fsFlags.String("token", os.Getenv("GRIND_ROOM_TOKEN"), "Room agent bearer token")
+	if err := fsFlags.Parse(args); err != nil {
+		return err
+	}
+	status, body, err := doAgentRequest("GET", strings.TrimRight(*roomURL, "/")+"/state", *token, nil, 15*time.Second)
+	if err != nil {
+		return err
+	}
+	fmt.Println(string(body))
+	if status >= 400 {
+		return fmt.Errorf("HTTP %d", status)
+	}
+	return nil
+}
+
+func runWait(args []string) error {
+	fsFlags := flag.NewFlagSet("wait", flag.ContinueOnError)
+	roomURL := fsFlags.String("url", defaultRoomURL(), "Base room API URL")
+	token := fsFlags.String("token", os.Getenv("GRIND_ROOM_TOKEN"), "Room agent bearer token")
+	timeoutSec := fsFlags.Int("timeout", 55, "Long-poll timeout in seconds (1..60)")
+	if err := fsFlags.Parse(args); err != nil {
+		return err
+	}
+	target := fmt.Sprintf("%s/wait?timeout=%d", strings.TrimRight(*roomURL, "/"), *timeoutSec)
+	status, body, err := doAgentRequest("GET", target, *token, nil, time.Duration(*timeoutSec+10)*time.Second)
+	if err != nil {
+		return err
+	}
+	fmt.Println(string(body))
+	if status >= 400 {
+		return fmt.Errorf("HTTP %d", status)
+	}
+	return nil
+}
+
+func runPush(args []string) error {
+	fsFlags := flag.NewFlagSet("push", flag.ContinueOnError)
+	roomURL := fsFlags.String("url", defaultRoomURL(), "Base room API URL")
+	token := fsFlags.String("token", os.Getenv("GRIND_ROOM_TOKEN"), "Room agent bearer token")
+	if err := fsFlags.Parse(args); err != nil {
+		return err
+	}
+
+	raw, err := readInputBytes(fsFlags, "question JSON")
+	if err != nil {
+		return err
+	}
+
+	status, body, err := doAgentRequest("POST", strings.TrimRight(*roomURL, "/")+"/push", *token, raw, 20*time.Second)
+	if err != nil {
+		return err
+	}
+	fmt.Println(string(body))
+	if status >= 400 {
+		return fmt.Errorf("HTTP %d", status)
+	}
+	return nil
+}
+
+func runReply(args []string) error {
+	fsFlags := flag.NewFlagSet("reply", flag.ContinueOnError)
+	roomURL := fsFlags.String("url", defaultRoomURL(), "Base room API URL")
+	token := fsFlags.String("token", os.Getenv("GRIND_ROOM_TOKEN"), "Room agent bearer token")
+	qID := fsFlags.Int64("q", 0, "Target question ID (optional; defaults to latest pending)")
+	sender := fsFlags.String("sender", "GRIND AI", "Sender display label")
+	if err := fsFlags.Parse(args); err != nil {
+		return err
+	}
+
+	content := strings.TrimSpace(strings.Join(fsFlags.Args(), " "))
+	if content == "" {
+		raw, err := io.ReadAll(os.Stdin)
+		if err != nil {
+			return err
+		}
+		content = strings.TrimSpace(string(raw))
+	}
+	if content == "" {
+		return errors.New("reply content is required as argument or stdin")
+	}
+
+	payload, _ := json.Marshal(map[string]any{
+		"question_id": *qID,
+		"sender_name": *sender,
+		"content":     content,
+	})
+	status, body, err := doAgentRequest("POST", strings.TrimRight(*roomURL, "/")+"/reply", *token, payload, 20*time.Second)
+	if err != nil {
+		return err
+	}
+	fmt.Println(string(body))
+	if status >= 400 {
+		return fmt.Errorf("HTTP %d", status)
+	}
+	return nil
+}
+
+func runGrade(args []string) error {
+	fsFlags := flag.NewFlagSet("grade", flag.ContinueOnError)
+	roomURL := fsFlags.String("url", defaultRoomURL(), "Base room API URL")
+	token := fsFlags.String("token", os.Getenv("GRIND_ROOM_TOKEN"), "Room agent bearer token")
+	qID := fsFlags.Int64("q", 0, "Target short_answer question ID")
+	userID := fsFlags.String("user", "", "User ID (single-grade flag mode)")
+	score := fsFlags.Float64("score", -1, "Score 0.0..1.0 (single-grade flag mode)")
+	feedback := fsFlags.String("feedback", "", "Feedback text (single-grade flag mode)")
+	if err := fsFlags.Parse(args); err != nil {
+		return err
+	}
+
+	var payload []byte
+	singleMode := strings.TrimSpace(*userID) != "" || *score >= 0 || strings.TrimSpace(*feedback) != ""
+	if singleMode {
+		if *qID <= 0 {
+			return errors.New("--q (question ID) must be > 0 in single-grade flag mode")
+		}
+		if strings.TrimSpace(*userID) == "" {
+			return errors.New("--user is required in single-grade flag mode")
+		}
+		if *score < 0 || *score > 1 {
+			return errors.New("--score must be between 0.0 and 1.0")
+		}
+		var err error
+		payload, err = json.Marshal(map[string]any{
+			"question_id": *qID,
+			"grades": []map[string]any{{
+				"user_id":  strings.TrimSpace(*userID),
+				"score":    *score,
+				"feedback": strings.TrimSpace(*feedback),
+			}},
+		})
+		if err != nil {
+			return err
+		}
+	} else {
+		raw, err := readInputBytes(fsFlags, "grade JSON")
+		if err != nil {
+			return err
+		}
+		if !json.Valid(raw) {
+			return errors.New("invalid grade JSON input")
+		}
+		payload = raw
+		if *qID > 0 {
+			var obj map[string]any
+			if err := json.Unmarshal(raw, &obj); err == nil {
+				if existing, ok := obj["question_id"]; !ok || existing == nil || existing == float64(0) {
+					obj["question_id"] = *qID
+					if updated, mErr := json.Marshal(obj); mErr == nil {
+						payload = updated
+					}
+				}
+			}
+		}
+	}
+
+	status, body, err := doAgentRequest("POST", strings.TrimRight(*roomURL, "/")+"/grade", *token, payload, 20*time.Second)
+	if err != nil {
+		return err
+	}
+	fmt.Println(string(body))
+	if status >= 400 {
+		return fmt.Errorf("HTTP %d", status)
+	}
+	return nil
+}
+
+func runRegrade(args []string) error {
+	fsFlags := flag.NewFlagSet("regrade", flag.ContinueOnError)
+	roomURL := fsFlags.String("url", defaultRoomURL(), "Base room API URL")
+	token := fsFlags.String("token", os.Getenv("GRIND_ROOM_TOKEN"), "Room agent bearer token")
+	qID := fsFlags.Int64("q", 0, "Target question ID to regrade")
+	reason := fsFlags.String("reason", "", "Audit reason for revision and regrade")
+	approvedBy := fsFlags.String("by", "", "Approver label recorded in question_revisions")
+	if err := fsFlags.Parse(args); err != nil {
+		return err
+	}
+
+	if *qID <= 0 {
+		return errors.New("--q (question ID) must be > 0")
+	}
+	if strings.TrimSpace(*reason) == "" {
+		return errors.New("--reason is required")
+	}
+
+	raw, err := readInputBytes(fsFlags, "patched question JSON")
+	if err != nil {
+		return err
+	}
+	if !json.Valid(raw) || raw[0] != '{' {
+		return errors.New("patched question input must be a valid JSON object")
+	}
+
+	reqBody := map[string]any{
+		"question_id": *qID,
+		"question":    json.RawMessage(raw),
+		"reason":      strings.TrimSpace(*reason),
+	}
+	if by := strings.TrimSpace(*approvedBy); by != "" {
+		reqBody["approved_by"] = by
+	}
+	payload, err := json.Marshal(reqBody)
+	if err != nil {
+		return err
+	}
+
+	status, body, err := doAgentRequest("POST", strings.TrimRight(*roomURL, "/")+"/regrade", *token, payload, 20*time.Second)
+	if err != nil {
+		return err
+	}
+	fmt.Println(string(body))
+	if status >= 400 {
+		return fmt.Errorf("HTTP %d", status)
+	}
+	return nil
+}
+
+func runMCP(args []string) error {
+	fsFlags := flag.NewFlagSet("mcp", flag.ContinueOnError)
+	roomURL := fsFlags.String("url", defaultRoomURL(), "Base room API URL")
+	token := fsFlags.String("token", os.Getenv("GRIND_ROOM_TOKEN"), "Room agent bearer token")
+	if err := fsFlags.Parse(args); err != nil {
+		return err
+	}
+
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	err := agent.ServeMCP(ctx, *roomURL, *token, os.Stdin, os.Stdout)
+	if errors.Is(err, context.Canceled) {
+		return nil
+	}
+	return err
+}
+
+func runBench(args []string) error {
+	return runBenchWithWriter(args, os.Getenv, os.Stdout)
+}
+
+func runBenchWithWriter(args []string, getenv func(string) string, out io.Writer) error {
+	if getenv == nil {
+		getenv = func(string) string { return "" }
+	}
+	fsFlags := flag.NewFlagSet("bench", flag.ContinueOnError)
+	llmURL := fsFlags.String("llm-url", envStr(getenv, "GRIND_LLM_URL", ""), "OpenAI-compatible LLM base URL (env: GRIND_LLM_URL)")
+	llmKey := fsFlags.String("llm-api-key", envStr(getenv, "GRIND_LLM_API_KEY", ""), "LLM API key (env: GRIND_LLM_API_KEY)")
+	llmModel := fsFlags.String("llm-model", envStr(getenv, "GRIND_LLM_MODEL", ""), "LLM model name (env: GRIND_LLM_MODEL)")
+	turns := fsFlags.Int("turns", 10, "Number of generation turns to run")
+	jsonOut := fsFlags.Bool("json", false, "Emit full BenchReport as JSON")
+	if err := fsFlags.Parse(args); err != nil {
+		return err
+	}
+	if *turns <= 0 {
+		return fmt.Errorf("--turns must be > 0, got %d", *turns)
+	}
+
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	report, err := llm.RunBench(ctx, llm.ModelConfig{
+		BaseURL: *llmURL,
+		APIKey:  *llmKey,
+		Model:   *llmModel,
+	}, *turns)
+	if err != nil {
+		return err
+	}
+
+	if *jsonOut {
+		enc := json.NewEncoder(out)
+		enc.SetIndent("", "  ")
+		return enc.Encode(report)
+	}
+
+	passRate := 0.0
+	if report.Turns > 0 {
+		passRate = float64(report.Accepted) * 100.0 / float64(report.Turns)
+	}
+	fmt.Fprintf(out, "GRIND BENCHMARK REPORT\n")
+	fmt.Fprintf(out, "  Model               : %s\n", report.Model)
+	fmt.Fprintf(out, "  Turns               : %d\n", report.Turns)
+	fmt.Fprintf(out, "  Accepted / Rejected : %d / %d (%.1f%%)\n", report.Accepted, report.Rejected, passRate)
+	fmt.Fprintf(out, "  JSON Repaired       : %d\n", report.JSONRepaired)
+	fmt.Fprintf(out, "  Validation Failures : %d\n", report.ValidationFailures)
+	fmt.Fprintf(out, "  Verifier Pass/Fail  : %d / %d\n", report.VerifierPassed, report.VerifierFailed)
+	fmt.Fprintf(out, "  LLM Errors          : %d\n", report.LLMErrors)
+	fmt.Fprintf(out, "  Total Duration      : %s\n", report.TotalDuration.Round(time.Millisecond))
+	fmt.Fprintf(out, "  Avg Latency         : %.1f ms/turn\n", report.AvgLatencyMs)
+	if len(report.TypeCounts) > 0 {
+		fmt.Fprintf(out, "  Question Types      : %v\n", report.TypeCounts)
+	}
+	if len(report.VisualCounts) > 0 {
+		fmt.Fprintf(out, "  Visual Types        : %v\n", report.VisualCounts)
+	}
+	if len(report.SampleErrors) > 0 {
+		fmt.Fprintf(out, "  Sample Errors:\n")
+		for _, se := range report.SampleErrors {
+			fmt.Fprintf(out, "    - %s\n", se)
+		}
+	}
+	return nil
+}
+
+func runExport(args []string) error {
+	return runExportWithWriter(args, os.Getenv, os.Stdout)
+}
+
+func runExportWithWriter(args []string, getenv func(string) string, out io.Writer) error {
+	if getenv == nil {
+		getenv = func(string) string { return "" }
+	}
+	fsFlags := flag.NewFlagSet("export", flag.ContinueOnError)
+	dbPath := fsFlags.String("db", envStr(getenv, "GRIND_DB", "grind.db"), "SQLite database path for offline export")
+	roomID := fsFlags.String("room", envStr(getenv, "GRIND_ROOM", "default"), "Room ID for offline export")
+	roomURL := fsFlags.String("url", "", "Optional remote room API URL (downloads via GET /export)")
+	token := fsFlags.String("token", getenv("GRIND_ROOM_TOKEN"), "Room agent bearer token (used with --url)")
+	format := fsFlags.String("format", "misses-md", "Export format: misses-md, misses-tex, or pack-json")
+	allFlag := fsFlags.Bool("all", false, "Include all revealed questions instead of misses only (for md/tex)")
+	outPath := fsFlags.String("out", "", "Output file path (default stdout)")
+	if err := fsFlags.Parse(args); err != nil {
+		return err
+	}
+
+	fmtClean := strings.ToLower(strings.TrimSpace(*format))
+	switch fmtClean {
+	case "misses-md", "misses-tex", "pack-json":
+	default:
+		return fmt.Errorf("invalid --format %q (must be misses-md, misses-tex, or pack-json)", *format)
+	}
+
+	var output []byte
+	if strings.TrimSpace(*roomURL) != "" {
+		target := fmt.Sprintf("%s/export?format=%s", strings.TrimRight(strings.TrimSpace(*roomURL), "/"), url.QueryEscape(fmtClean))
+		if *allFlag {
+			target += "&scope=all"
+		}
+		status, body, err := doAgentRequest("GET", target, *token, nil, 30*time.Second)
+		if err != nil {
+			return err
+		}
+		if status >= 400 {
+			return fmt.Errorf("HTTP %d: %s", status, strings.TrimSpace(string(body)))
+		}
+		output = body
+	} else {
+		cleanDB := strings.TrimSpace(*dbPath)
+		if cleanDB != ":memory:" && !strings.HasPrefix(cleanDB, "file:") {
+			if _, err := os.Stat(cleanDB); err != nil {
+				return fmt.Errorf("open db %q: %w", cleanDB, err)
+			}
+		}
+		database, err := db.Open(cleanDB)
+		if err != nil {
+			return fmt.Errorf("open db: %w", err)
+		}
+		defer database.Close()
+
+		cleanRoom := strings.TrimSpace(*roomID)
+		if cleanRoom == "" {
+			cleanRoom = "default"
+		}
+		rm, err := database.GetRoom(cleanRoom)
+		if err != nil {
+			if errors.Is(err, sql.ErrNoRows) {
+				return fmt.Errorf("room %q not found in %s", cleanRoom, cleanDB)
+			}
+			return fmt.Errorf("get room %q: %w", cleanRoom, err)
+		}
+
+		missesOnly := !*allFlag && fmtClean != "pack-json"
+		qRows, err := database.ListRoomQuestionsForExport(cleanRoom, missesOnly, "")
+		if err != nil {
+			return fmt.Errorf("query export questions: %w", err)
+		}
+
+		exportQs := make([]export.ExportQuestion, 0, len(qRows))
+		for _, qRow := range qRows {
+			var pay question.QuestionPayload
+			_ = json.Unmarshal([]byte(qRow.PayloadJSON), &pay)
+
+			seq := 0
+			if qRow.SeqNum != nil {
+				seq = int(*qRow.SeqNum)
+			}
+
+			clarifyRows, _ := database.ListClarifyMessages(qRow.ID)
+			clarify := make([]export.ClarifyEntry, 0, len(clarifyRows))
+			for _, c := range clarifyRows {
+				clarify = append(clarify, export.ClarifyEntry{
+					SenderType: c.SenderType,
+					SenderName: c.SenderName,
+					Content:    c.Content,
+				})
+			}
+
+			var numVal *float64
+			var numUnit string
+			if pay.Answer != nil {
+				v := pay.Answer.Value
+				numVal = &v
+				numUnit = pay.Answer.Unit
+			}
+
+			exportQs = append(exportQs, export.ExportQuestion{
+				SeqNum:       seq,
+				Title:        pay.Title,
+				Skill:        pay.Skill,
+				QType:        pay.Type,
+				Difficulty:   pay.Difficulty,
+				Prompt:       pay.Prompt,
+				Options:      pay.Options,
+				Correct:      pay.Correct,
+				Items:        pay.Items,
+				CorrectOrder: pay.CorrectOrder,
+				Rubric:       pay.Rubric,
+				SampleAnswer: pay.SampleAnswer,
+				NumericValue: numVal,
+				NumericUnit:  numUnit,
+				Explanation:  pay.Explanation,
+				SourceRef:    pay.SourceRef,
+				RawPayload:   json.RawMessage(qRow.PayloadJSON),
+				Clarify:      clarify,
+			})
+		}
+
+		switch fmtClean {
+		case "misses-md":
+			output = []byte(export.ExportMissesMarkdown(rm.Title, exportQs))
+		case "misses-tex":
+			output = []byte(export.ExportMissesLaTeX(rm.Title, exportQs))
+		case "pack-json":
+			output, err = export.ExportPackJSON(rm.Title, exportQs)
+			if err != nil {
+				return err
+			}
+			output = append(output, '\n')
+		}
+	}
+
+	if dst := strings.TrimSpace(*outPath); dst != "" {
+		if dir := filepath.Dir(dst); dir != "" && dir != "." {
+			if err := os.MkdirAll(dir, 0o755); err != nil {
+				return fmt.Errorf("create export dir: %w", err)
+			}
+		}
+		return os.WriteFile(dst, output, 0o644)
+	}
+	_, err := out.Write(output)
+	return err
+}
+
+func runImport(args []string) error {
+	fsFlags := flag.NewFlagSet("import", flag.ContinueOnError)
+	roomURL := fsFlags.String("url", defaultRoomURL(), "Base room API URL")
+	token := fsFlags.String("token", os.Getenv("GRIND_ROOM_TOKEN"), "Room agent bearer token")
+	if err := fsFlags.Parse(args); err != nil {
+		return err
+	}
+
+	raw, err := readInputBytes(fsFlags, ".grind.json pack")
+	if err != nil {
+		return err
+	}
+	if _, err := export.ParsePackJSON(raw); err != nil {
+		return fmt.Errorf("invalid replay pack: %w", err)
+	}
+
+	status, body, err := doAgentRequest("POST", strings.TrimRight(*roomURL, "/")+"/import", *token, raw, 30*time.Second)
+	if err != nil {
+		return err
+	}
+	fmt.Println(string(body))
+	if status >= 400 {
+		return fmt.Errorf("HTTP %d", status)
+	}
+	return nil
+}
+
+func readInputBytes(fsFlags *flag.FlagSet, label string) ([]byte, error) {
+	var raw []byte
+	var err error
+	if fsFlags.NArg() > 0 {
+		raw, err = os.ReadFile(fsFlags.Arg(0))
+	} else {
+		raw, err = io.ReadAll(os.Stdin)
+	}
+	if err != nil {
+		return nil, fmt.Errorf("read %s: %w", label, err)
+	}
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 {
+		return nil, fmt.Errorf("empty %s input", label)
+	}
+	return trimmed, nil
+}
+
+func doAgentRequest(method, urlStr, token string, body []byte, timeout time.Duration) (int, []byte, error) {
+	if strings.TrimSpace(token) == "" {
+		return 0, nil, errors.New("--token (or GRIND_ROOM_TOKEN) is required")
+	}
+	var reader io.Reader
+	if body != nil {
+		reader = bytes.NewReader(body)
+	}
+	req, err := http.NewRequest(method, urlStr, reader)
+	if err != nil {
+		return 0, nil, err
+	}
+	req.Header.Set("Authorization", "Bearer "+strings.TrimSpace(token))
+	if body != nil {
+		req.Header.Set("Content-Type", "application/json")
+	}
+
+	client := &http.Client{Timeout: timeout}
+	resp, err := client.Do(req)
+	if err != nil {
+		return 0, nil, err
+	}
+	defer resp.Body.Close()
+	respBody, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return resp.StatusCode, nil, err
+	}
+	return resp.StatusCode, respBody, nil
+}

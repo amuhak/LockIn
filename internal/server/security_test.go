@@ -541,7 +541,7 @@ func TestSecurity_AuthTokenExposureAndPairBruteForce(t *testing.T) {
 		t.Fatalf("host player agent_prompt_template missing raw token")
 	}
 
-	// Pair brute-force test: Player A generates a valid 4-digit pair code.
+	// Pair brute-force test: Player A generates a valid 6-char pair code.
 	rPair, rawPair := doReq(t, clientA, "POST", roomBase+"/pair/create", `{}`, nil)
 	if rPair.StatusCode != http.StatusOK {
 		t.Fatalf("pair/create failed: %d %s", rPair.StatusCode, string(rawPair))
@@ -549,29 +549,23 @@ func TestSecurity_AuthTokenExposureAndPairBruteForce(t *testing.T) {
 	var pairRes struct {
 		Code string `json:"code"`
 	}
-	if err := json.Unmarshal(rawPair, &pairRes); err != nil || len(pairRes.Code) != 4 {
+	if err := json.Unmarshal(rawPair, &pairRes); err != nil || len(pairRes.Code) != 6 {
 		t.Fatalf("unexpected pair/create response: %s", string(rawPair))
 	}
 
-	// Rapidly guess 50 wrong 4-digit codes -> all rejected with 410 Gone.
-	guessed := 0
-	for candidate := 0; guessed < 50 && candidate < 10000; candidate++ {
-		code := fmt.Sprintf("%04d", candidate)
-		if code == pairRes.Code {
-			continue
-		}
-		guessed++
+	// Fewer than 5 wrong guesses keep the code valid while rejecting each miss with 410 Gone.
+	for _, code := range []string{"WRONG1", "WRONG2", "WRONG3"} {
 		rGuess, _ := doReq(t, &http.Client{}, "POST", roomBase+"/pair/claim", map[string]string{"code": code}, nil)
 		if rGuess.StatusCode != http.StatusGone {
 			t.Fatalf("wrong pair code %q expected 410 Gone, got %d", code, rGuess.StatusCode)
 		}
 	}
 
-	// Valid code from Player A must STILL work once (200 OK).
+	// Valid code from Player A still works once (200 OK).
 	phone := newClientWithJar(t)
 	rClaim, rawClaim := doReq(t, phone, "POST", roomBase+"/pair/claim", map[string]string{"code": pairRes.Code}, nil)
 	if rClaim.StatusCode != http.StatusOK {
-		t.Fatalf("valid pair code after failed guesses expected 200, got %d body=%s", rClaim.StatusCode, string(rawClaim))
+		t.Fatalf("valid pair code after 3 failed guesses expected 200, got %d body=%s", rClaim.StatusCode, string(rawClaim))
 	}
 	var claimRes struct {
 		Me room.UserView `json:"me"`
@@ -583,6 +577,29 @@ func TestSecurity_AuthTokenExposureAndPairBruteForce(t *testing.T) {
 
 	// Re-using the valid code must fail with 410 Gone.
 	rReuse, _ := doReq(t, newClientWithJar(t), "POST", roomBase+"/pair/claim", map[string]string{"code": pairRes.Code}, nil)
+	if rReuse.StatusCode != http.StatusGone {
+		t.Fatalf("expected 410 on reused pair code, got %d", rReuse.StatusCode)
+	}
+
+	// 5 failed guesses burn any live pair code for the room (anti-brute-force lockout).
+	rPair2, rawPair2 := doReq(t, clientA, "POST", roomBase+"/pair/create", `{}`, nil)
+	if rPair2.StatusCode != http.StatusOK {
+		t.Fatalf("pair/create 2 failed: %d", rPair2.StatusCode)
+	}
+	var pairRes2 struct {
+		Code string `json:"code"`
+	}
+	_ = json.Unmarshal(rawPair2, &pairRes2)
+	for i := 1; i <= 5; i++ {
+		rBurn, _ := doReq(t, &http.Client{}, "POST", roomBase+"/pair/claim", map[string]string{"code": fmt.Sprintf("MISS%02d", i)}, nil)
+		if rBurn.StatusCode != http.StatusGone {
+			t.Fatalf("miss %d expected 410 Gone, got %d", i, rBurn.StatusCode)
+		}
+	}
+	rBurnedClaim, _ := doReq(t, newClientWithJar(t), "POST", roomBase+"/pair/claim", map[string]string{"code": pairRes2.Code}, nil)
+	if rBurnedClaim.StatusCode != http.StatusGone {
+		t.Fatalf("expected burned pair code to return 410 Gone after 5 misses, got %d", rBurnedClaim.StatusCode)
+	}
 	if rReuse.StatusCode != http.StatusGone {
 		t.Fatalf("reused pair code expected 410 Gone, got %d", rReuse.StatusCode)
 	}
@@ -953,20 +970,20 @@ func TestSecurity_PublicQuestionDTOStripsShortAnswerAndOrderingSecrets(t *testin
 		t.Fatalf("force-next failed: %d", rNext.StatusCode)
 	}
 	orderActiveFrame := readNextSSEDataUntil(t, br, `"Ordering Anti-Leak"`)
-	for _, secret := range []string{`"correct_order"`, "SECRET_ORDER_EXPLANATION"} {
+	for _, secret := range []string{`"correct_order"`, "SECRET_ORDER_EXPLANATION", "STEP_ONE", "step_one"} {
 		if strings.Contains(orderActiveFrame, secret) {
-			t.Fatalf("SSE ACTIVE leaked ordering secret %q: %s", secret, orderActiveFrame)
+			t.Fatalf("SSE ACTIVE leaked ordering secret/ID %q: %s", secret, orderActiveFrame)
 		}
 	}
 
 	rLock2, _ := doReq(t, player, "POST", roomBase+"/lockin", map[string]any{
-		"order": []string{"step_one", "step_two", "step_three"},
+		"order": []string{"A", "B", "C"},
 	}, nil)
 	if rLock2.StatusCode != http.StatusOK {
 		t.Fatalf("lockin ordering failed: %d", rLock2.StatusCode)
 	}
 	orderRevFrame := readNextSSEDataUntil(t, br, `"state":"REVEALED"`)
-	if !strings.Contains(orderRevFrame, `"correct_order":["STEP_ONE","STEP_TWO","STEP_THREE"]`) ||
+	if !strings.Contains(orderRevFrame, `"correct_order":[`) ||
 		!strings.Contains(orderRevFrame, "SECRET_ORDER_EXPLANATION") {
 		t.Fatalf("REVEALED ordering missing correct_order or explanation: %s", orderRevFrame)
 	}

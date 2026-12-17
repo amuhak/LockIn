@@ -143,12 +143,12 @@ func TestPairCodeLifecycle(t *testing.T) {
 	if err != nil {
 		t.Fatalf("CreatePairCode: %v", err)
 	}
-	if len(code) != 4 {
-		t.Fatalf("expected 4-digit code, got %q", code)
+	if len(code) != 6 {
+		t.Fatalf("expected 6-char code, got %q", code)
 	}
 	for _, ch := range code {
-		if ch < '0' || ch > '9' {
-			t.Fatalf("expected decimal digit in code %q", code)
+		if !strings.ContainsRune(pairCodeAlphabet, ch) {
+			t.Fatalf("expected unambiguous alphanumeric char in code %q, got %q", code, ch)
 		}
 	}
 	if expUnix != base.Add(PairCodeTTL).Unix() {
@@ -160,8 +160,8 @@ func TestPairCodeLifecycle(t *testing.T) {
 		t.Fatalf("expected ErrInvalidPairCode on wrong room, got %v", err)
 	}
 
-	// First claim succeeds
-	uid, err := mgr.ClaimPairCode("room-1", code)
+	// First claim succeeds (case-insensitive and whitespace-trimmed)
+	uid, err := mgr.ClaimPairCode("room-1", "  "+strings.ToLower(code)+"\t")
 	if err != nil || uid != "usr_abc" {
 		t.Fatalf("ClaimPairCode = (%q, %v), want usr_abc", uid, err)
 	}
@@ -179,6 +179,159 @@ func TestPairCodeLifecycle(t *testing.T) {
 	mgr.nowFunc = func() time.Time { return base.Add(PairCodeTTL + time.Second) }
 	if _, err := mgr.ClaimPairCode("room-1", code2); !errors.Is(err, ErrInvalidPairCode) {
 		t.Fatalf("expected ErrInvalidPairCode after expiry, got %v", err)
+	}
+}
+
+func TestPairCodeBruteForceBurnAndRateLimit(t *testing.T) {
+	mgr, _ := setupAuthManager(t)
+
+	base := time.Date(2026, 12, 17, 9, 0, 0, 0, time.UTC)
+	now := base
+	mgr.nowFunc = func() time.Time { return now }
+
+	// 1. Verify 6-char unambiguous alphanumeric code generation across many samples.
+	const alphabet = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
+	for i := 0; i < 30; i++ {
+		c, _, err := mgr.CreatePairCode("room-gen", "usr_gen")
+		if err != nil {
+			t.Fatalf("CreatePairCode sample %d: %v", i, err)
+		}
+		if len(c) != 6 {
+			t.Fatalf("sample %d: expected len 6, got %q", i, c)
+		}
+		for _, ch := range c {
+			if !strings.ContainsRune(alphabet, ch) {
+				t.Fatalf("sample %d: unexpected char %q in %q", i, ch, c)
+			}
+			if ch == '0' || ch == '1' || ch == 'I' || ch == 'O' {
+				t.Fatalf("sample %d: ambiguous char %q in %q", i, ch, c)
+			}
+		}
+	}
+
+	// 2. Five wrong non-empty guesses burn all active codes for that room only.
+	code1, _, err := mgr.CreatePairCode("room-burn", "usr_1")
+	if err != nil {
+		t.Fatalf("CreatePairCode code1: %v", err)
+	}
+	code2, _, err := mgr.CreatePairCode("room-burn", "usr_2")
+	if err != nil {
+		t.Fatalf("CreatePairCode code2: %v", err)
+	}
+	otherCode, _, err := mgr.CreatePairCode("room-safe", "usr_safe")
+	if err != nil {
+		t.Fatalf("CreatePairCode otherCode: %v", err)
+	}
+
+	for i := 0; i < 4; i++ {
+		if _, err := mgr.ClaimPairCode("room-burn", "WRONG1"); !errors.Is(err, ErrInvalidPairCode) {
+			t.Fatalf("miss %d: expected ErrInvalidPairCode, got %v", i+1, err)
+		}
+	}
+	// Empty/whitespace code must not increment pairFails or burn active codes.
+	if _, err := mgr.ClaimPairCode("room-burn", "   "); !errors.Is(err, ErrInvalidPairCode) {
+		t.Fatalf("empty code: expected ErrInvalidPairCode, got %v", err)
+	}
+	if mgr.pairFails["room-burn"] != 4 {
+		t.Fatalf("expected pairFails=4 before 5th miss, got %d", mgr.pairFails["room-burn"])
+	}
+
+	// 5th non-empty miss burns all active codes for room-burn and resets pairFails.
+	if _, err := mgr.ClaimPairCode("room-burn", "WRONG5"); !errors.Is(err, ErrInvalidPairCode) {
+		t.Fatalf("5th miss: expected ErrInvalidPairCode, got %v", err)
+	}
+	if mgr.pairFails["room-burn"] != 0 {
+		t.Fatalf("expected pairFails reset to 0 after burn, got %d", mgr.pairFails["room-burn"])
+	}
+	for _, burned := range []string{code1, code2} {
+		if _, err := mgr.ClaimPairCode("room-burn", burned); !errors.Is(err, ErrInvalidPairCode) {
+			t.Fatalf("expected burned code %q to fail with ErrInvalidPairCode, got %v", burned, err)
+		}
+	}
+	// Unrelated room's pair code remains intact.
+	if uid, err := mgr.ClaimPairCode("room-safe", otherCode); err != nil || uid != "usr_safe" {
+		t.Fatalf("expected room-safe claim to succeed, got (%q, %v)", uid, err)
+	}
+
+	// 3. Successful claim resets pairFails counter.
+	resetCode1, _, err := mgr.CreatePairCode("room-reset", "usr_r1")
+	if err != nil {
+		t.Fatalf("CreatePairCode resetCode1: %v", err)
+	}
+	for i := 0; i < 4; i++ {
+		_, _ = mgr.ClaimPairCode("room-reset", "BAD000")
+	}
+	if uid, err := mgr.ClaimPairCode("room-reset", resetCode1); err != nil || uid != "usr_r1" {
+		t.Fatalf("expected resetCode1 to succeed after 4 misses, got (%q, %v)", uid, err)
+	}
+	if mgr.pairFails["room-reset"] != 0 {
+		t.Fatalf("expected pairFails=0 after successful claim, got %d", mgr.pairFails["room-reset"])
+	}
+	resetCode2, _, err := mgr.CreatePairCode("room-reset", "usr_r2")
+	if err != nil {
+		t.Fatalf("CreatePairCode resetCode2: %v", err)
+	}
+	for i := 0; i < 4; i++ {
+		_, _ = mgr.ClaimPairCode("room-reset", "BAD000")
+	}
+	if uid, err := mgr.ClaimPairCode("room-reset", resetCode2); err != nil || uid != "usr_r2" {
+		t.Fatalf("expected resetCode2 to succeed (counter was reset), got (%q, %v)", uid, err)
+	}
+
+	// 4. AllowRate sliding window and stale-key pruning.
+	for i := 0; i < 3; i++ {
+		if !mgr.AllowRate("k1", 3, 10*time.Second) {
+			t.Fatalf("AllowRate k1 hit %d unexpectedly rejected", i+1)
+		}
+	}
+	if mgr.AllowRate("k1", 3, 10*time.Second) {
+		t.Fatalf("AllowRate k1 4th hit unexpectedly allowed")
+	}
+	now = now.Add(9 * time.Second)
+	if mgr.AllowRate("k1", 3, 10*time.Second) {
+		t.Fatalf("AllowRate k1 at +9s unexpectedly allowed")
+	}
+	now = now.Add(2 * time.Second) // +11s total -> prior hits expired
+	if !mgr.AllowRate("k1", 3, 10*time.Second) {
+		t.Fatalf("AllowRate k1 after window elapsed unexpectedly rejected")
+	}
+	// Advance past window and call with a new key -> stale k1 must be pruned.
+	now = now.Add(15 * time.Second)
+	if !mgr.AllowRate("k2", 3, 10*time.Second) {
+		t.Fatalf("AllowRate k2 unexpectedly rejected")
+	}
+	mgr.mu.Lock()
+	_, k1Exists := mgr.rateBuckets["k1"]
+	mgr.mu.Unlock()
+	if k1Exists {
+		t.Fatalf("expected stale rate key k1 to be pruned")
+	}
+
+	// 5. ClaimPairCodeWithLimit enforces 10/min per room+IP without blocking other IPs or empty clientIP.
+	validCode, _, err := mgr.CreatePairCode("room-limit", "usr_lim")
+	if err != nil {
+		t.Fatalf("CreatePairCode validCode: %v", err)
+	}
+	for i := 0; i < 10; i++ {
+		if _, err := mgr.ClaimPairCodeWithLimit("room-limit", "", "203.0.113.10"); !errors.Is(err, ErrInvalidPairCode) {
+			t.Fatalf("attempt %d: expected ErrInvalidPairCode, got %v", i+1, err)
+		}
+	}
+	// 11th attempt from same IP is rate limited even with the valid code.
+	if _, err := mgr.ClaimPairCodeWithLimit("room-limit", validCode, "203.0.113.10"); !errors.Is(err, ErrRateLimited) {
+		t.Fatalf("11th attempt: expected ErrRateLimited, got %v", err)
+	}
+	// Empty clientIP bypasses rate limiter; distinct IP has its own bucket.
+	if _, err := mgr.ClaimPairCodeWithLimit("room-limit", "", ""); !errors.Is(err, ErrInvalidPairCode) {
+		t.Fatalf("empty clientIP: expected ErrInvalidPairCode, got %v", err)
+	}
+	if uid, err := mgr.ClaimPairCodeWithLimit("room-limit", validCode, "203.0.113.11"); err != nil || uid != "usr_lim" {
+		t.Fatalf("distinct IP claim: expected usr_lim, got (%q, %v)", uid, err)
+	}
+	// After 1 minute, original IP is allowed again.
+	now = now.Add(time.Minute)
+	if _, err := mgr.ClaimPairCodeWithLimit("room-limit", "NOPE00", "203.0.113.10"); !errors.Is(err, ErrInvalidPairCode) {
+		t.Fatalf("after 1m cooldown: expected ErrInvalidPairCode, got %v", err)
 	}
 }
 

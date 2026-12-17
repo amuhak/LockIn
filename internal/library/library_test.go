@@ -411,3 +411,209 @@ func TestStoreSaveReadDeleteAndPathTraversal(t *testing.T) {
 		t.Fatalf("expected file deleted, got err: %v", err)
 	}
 }
+
+func TestSplitShellArgsAndBuildExtractorArgs(t *testing.T) {
+	args, err := splitShellArgs(`"C:\Program Files\poppler\pdftotext.exe" -layout`)
+	if err != nil {
+		t.Fatalf("splitShellArgs double quotes failed: %v", err)
+	}
+	if len(args) != 2 || args[0] != `C:\Program Files\poppler\pdftotext.exe` || args[1] != "-layout" {
+		t.Fatalf("unexpected splitShellArgs output: %#v", args)
+	}
+
+	sArgs, err := splitShellArgs(`'C:\My Tools\pdftotext.exe' -enc UTF-8 -layout`)
+	if err != nil {
+		t.Fatalf("splitShellArgs single quotes failed: %v", err)
+	}
+	if len(sArgs) != 4 || sArgs[0] != `C:\My Tools\pdftotext.exe` || sArgs[2] != "UTF-8" {
+		t.Fatalf("unexpected single-quote args: %#v", sArgs)
+	}
+
+	if _, err := splitShellArgs(`"C:\Program Files\unterminated`); err == nil {
+		t.Fatal("expected error for unterminated quote")
+	}
+
+	// pdftotext.exe with quoted path + flags should still append [tmpPDF, "-"] for stdout mode.
+	bin, built, usesOut, err := buildExtractorArgs(`"C:\Program Files\poppler\pdftotext.exe" -layout`, `C:\tmp\in.pdf`, `C:\tmp\out.txt`)
+	if err != nil {
+		t.Fatalf("buildExtractorArgs failed: %v", err)
+	}
+	if usesOut || bin != `C:\Program Files\poppler\pdftotext.exe` {
+		t.Fatalf("unexpected bin/usesOut: bin=%q usesOut=%v", bin, usesOut)
+	}
+	if len(built) != 3 || built[0] != "-layout" || built[1] != `C:\tmp\in.pdf` || built[2] != "-" {
+		t.Fatalf("expected [-layout tmpPDF -], got %#v", built)
+	}
+
+	// {in} and {out} placeholders should set usesOut=true and omit trailing "-".
+	_, builtOut, usesOut2, err := buildExtractorArgs(`pdftotext -layout {in} {out}`, `/tmp/in.pdf`, `/tmp/out.txt`)
+	if err != nil {
+		t.Fatalf("buildExtractorArgs {in}/{out} failed: %v", err)
+	}
+	if !usesOut2 || len(builtOut) != 3 || builtOut[0] != "-layout" || builtOut[1] != "/tmp/in.pdf" || builtOut[2] != "/tmp/out.txt" {
+		t.Fatalf("unexpected {in}/{out} args: %#v (usesOut=%v)", builtOut, usesOut2)
+	}
+
+	// {in} without {out} or trailing "-" for pdftotext should append "-".
+	_, builtInOnly, usesOut3, err := buildExtractorArgs(`pdftotext -layout {in}`, `/tmp/in.pdf`, `/tmp/out.txt`)
+	if err != nil {
+		t.Fatalf("buildExtractorArgs {in} only failed: %v", err)
+	}
+	if usesOut3 || len(builtInOnly) != 3 || builtInOnly[2] != "-" {
+		t.Fatalf("expected trailing '-' appended for {in}-only pdftotext, got %#v", builtInOnly)
+	}
+
+	// End-to-end {out} execution via ExtractorCmd.
+	var outCmd string
+	if runtime.GOOS == "windows" {
+		outCmd = `cmd /c "echo OutFile Page 1 > {out}"`
+	} else {
+		outCmd = `sh -c "echo OutFile Page 1 > {out}"`
+	}
+	res, err := ExtractAutoResult(context.Background(), "doc.pdf", "notes", []byte("%PDF-1.4"), nil, ExtractionConfig{
+		ExtractorCmd: outCmd,
+	})
+	if err != nil {
+		t.Fatalf("ExtractAutoResult with {out} failed: %v", err)
+	}
+	if len(res.Pages) != 1 || !strings.Contains(res.Pages[0].Text, "OutFile Page 1") {
+		t.Fatalf("unexpected {out} extraction result: %+v", res)
+	}
+}
+
+func TestScannedPDFEmptyPagesAndWarnings(t *testing.T) {
+	// Empty page with a "Page 1" heading must NOT be turned into text "Page 1".
+	allEmpty := []byte(`[
+		{"page": 1, "heading": "Page 1", "text": "   "},
+		{"page": 2, "heading": "Page 2", "text": ""}
+	]`)
+	if _, err := ParseClientPagesResult(allEmpty); err == nil {
+		t.Fatal("expected actionable scanned-PDF error when all pages are empty")
+	} else if !strings.Contains(strings.ToLower(err.Error()), "scanned") {
+		t.Fatalf("expected scanned PDF error message, got: %v", err)
+	}
+
+	// >50% empty pages (2 of 3) should drop blank pages, track EmptyPagesSkipped, and warn.
+	mostlyEmpty := []byte(`[
+		{"page": 1, "heading": "Page 1", "text": ""},
+		{"page": 2, "heading": "Page 2", "text": "Actual lecture content on page 2."},
+		{"page": 3, "heading": "Page 3", "text": " \n\t "}
+	]`)
+	res, err := ExtractAutoResult(context.Background(), "scan.pdf", "notes", []byte("%PDF-1.4"), mostlyEmpty, ExtractionConfig{})
+	if err != nil {
+		t.Fatalf("ExtractAutoResult mostlyEmpty failed: %v", err)
+	}
+	if res.EmptyPagesSkipped != 2 {
+		t.Fatalf("expected EmptyPagesSkipped=2, got %d", res.EmptyPagesSkipped)
+	}
+	if len(res.Pages) != 1 || res.Pages[0].PageRef != "p.2" {
+		t.Fatalf("unexpected remaining pages: %+v", res.Pages)
+	}
+	if len(res.Warnings) == 0 {
+		t.Fatal("expected warning when >50% of PDF pages were empty")
+	}
+
+	// <=50% empty pages (1 of 3) should skip without warning.
+	oneEmpty := []byte(`[
+		{"page": 1, "heading": "Intro", "text": "Page 1 text"},
+		{"page": 2, "heading": "Page 2", "text": ""},
+		{"page": 3, "heading": "Outro", "text": "Page 3 text"}
+	]`)
+	res2, err := ParseClientPagesResult(oneEmpty)
+	if err != nil {
+		t.Fatalf("ParseClientPagesResult oneEmpty failed: %v", err)
+	}
+	if res2.EmptyPagesSkipped != 1 || len(res2.Pages) != 2 || len(res2.Warnings) != 0 {
+		t.Fatalf("unexpected oneEmpty result: %+v", res2)
+	}
+}
+
+func TestImageUploadsAndVisionHook(t *testing.T) {
+	for _, name := range []string{"board.png", "diagram.jpg", "photo.jpeg", "slide.webp"} {
+		res, err := ExtractAutoResult(context.Background(), name, "notes", []byte("fake-image-bytes"), nil, ExtractionConfig{})
+		if err != nil {
+			t.Fatalf("ExtractAutoResult(%s) failed: %v", name, err)
+		}
+		if !res.IsImage {
+			t.Fatalf("expected IsImage=true for %s", name)
+		}
+		if len(res.Pages) != 1 || !strings.Contains(res.Pages[0].Text, "[IMAGE SOURCE: "+name+" — visual/OCR pending]") {
+			t.Fatalf("unexpected image page for %s: %+v", name, res.Pages)
+		}
+	}
+
+	// VisionFunc hook should populate page text and receive detected MIME type.
+	var gotMime string
+	res, err := ExtractAutoResult(context.Background(), "whiteboard.png", "notes", []byte{0x89, 'P', 'N', 'G'}, nil, ExtractionConfig{
+		VisionFunc: func(_ context.Context, filename, mime string, data []byte) (string, error) {
+			gotMime = mime
+			return "TCP Congestion Window Sawtooth", nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("ExtractAutoResult with VisionFunc failed: %v", err)
+	}
+	if !res.IsImage || gotMime != "image/png" || len(res.Pages) != 1 || res.Pages[0].Text != "TCP Congestion Window Sawtooth" {
+		t.Fatalf("unexpected VisionFunc result: mime=%q res=%+v", gotMime, res)
+	}
+}
+
+func TestChunkPagesMergesAdjacentShortPages(t *testing.T) {
+	slides := []ExtractedPage{
+		{PageRef: "slide 1", Heading: "Intro", Text: "Intro\nWelcome to networking."},
+		{PageRef: "slide 2", Heading: "Layering", Text: "OSI vs TCP/IP model."},
+		{PageRef: "slide 3", Heading: "Delay", Text: "Delay\nPropagation and transmission delay."},
+	}
+	chunks := ChunkPages(slides, 500)
+	if len(chunks) != 1 {
+		t.Fatalf("expected 3 short slides to merge into 1 chunk, got %d: %+v", len(chunks), chunks)
+	}
+	if chunks[0].PageRef != "slide 1-3" {
+		t.Fatalf("expected merged PageRef 'slide 1-3', got %q", chunks[0].PageRef)
+	}
+	if !strings.Contains(chunks[0].Content, "Welcome to networking") ||
+		!strings.Contains(chunks[0].Content, "Layering\nOSI vs TCP/IP model.") ||
+		!strings.Contains(chunks[0].Content, "Propagation and transmission delay.") {
+		t.Fatalf("merged content missing slide bodies: %q", chunks[0].Content)
+	}
+
+	// Numeric p.1 + p.2 merging, followed by an oversized p.3 that splits independently.
+	mixed := []ExtractedPage{
+		{PageRef: "p.1", Heading: "Title", Text: "Short page one."},
+		{PageRef: "p.2", Heading: "Summary", Text: "Short page two."},
+		{PageRef: "p.3", Heading: "Deep Dive", Text: strings.Repeat("packet ", 150)},
+		{PageRef: "p.4", Heading: "End", Text: "Closing note."},
+	}
+	mixedChunks := ChunkPages(mixed, 400)
+	if len(mixedChunks) < 4 {
+		t.Fatalf("expected >=4 chunks, got %d: %+v", len(mixedChunks), mixedChunks)
+	}
+	if mixedChunks[0].PageRef != "p.1-2" {
+		t.Fatalf("expected first merged PageRef 'p.1-2', got %q", mixedChunks[0].PageRef)
+	}
+	if mixedChunks[len(mixedChunks)-1].PageRef != "p.4" {
+		t.Fatalf("expected trailing PageRef 'p.4', got %q", mixedChunks[len(mixedChunks)-1].PageRef)
+	}
+}
+
+func TestExpandedSourceCodeExtensions(t *testing.T) {
+	exts := []string{
+		".h", ".hpp", ".jsx", ".tsx", ".sql", ".sh", ".rb",
+		".kt", ".yml", ".yaml", ".toml", ".xml", ".html", ".css", ".mdx",
+	}
+	for _, ext := range exts {
+		name := "sample" + ext
+		content := "# comment or heading\nbody line for " + ext + "\n"
+		res, err := ExtractAutoResult(context.Background(), name, "reference", []byte(content), nil, ExtractionConfig{})
+		if err != nil {
+			t.Fatalf("ExtractAutoResult(%s) failed: %v", name, err)
+		}
+		if len(res.Pages) == 0 {
+			t.Fatalf("expected extracted pages for %s", name)
+		}
+		// Non-markdown code/config files must not split '# ' comments into headings.
+		if ext != ".mdx" && (len(res.Pages) != 1 || res.Pages[0].Heading != name) {
+			t.Fatalf("expected single page with filename heading for %s, got %+v", name, res.Pages)
+		}
+	}
+}
