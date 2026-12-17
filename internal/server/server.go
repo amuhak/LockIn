@@ -22,6 +22,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/amuhak/grind/internal/agent"
 	"github.com/amuhak/grind/internal/auth"
@@ -536,9 +537,13 @@ func (s *Server) handleSubmitOrReveal(w http.ResponseWriter, r *http.Request) {
 	}
 	// If answer payload fields were passed to /submit, save draft silently before reveal.
 	var in room.AnswerInput
-	bodyBytes, err := io.ReadAll(io.LimitReader(r.Body, maxAPIBodyBytes))
-	if err == nil && len(bytes.TrimSpace(bodyBytes)) > 0 {
-		if json.Unmarshal(bodyBytes, &in) == nil && (len(in.Selected) > 0 || len(in.Choices) > 0 || in.Choice != "" || in.Value != "" || in.Text != "") {
+	body, err := io.ReadAll(io.LimitReader(r.Body, maxAPIBodyBytes))
+	if err == nil && len(bytes.TrimSpace(body)) > 0 {
+		if !utf8.Valid(body) {
+			writeErrorJSON(w, r, http.StatusBadRequest, "invalid UTF-8 JSON body")
+			return
+		}
+		if json.Unmarshal(body, &in) == nil && (len(in.Selected) > 0 || len(in.Choices) > 0 || in.Choice != "" || in.Value != "" || in.Text != "") {
 			_ = s.hub.SaveDraft(user.ID, in)
 		}
 	}
@@ -608,6 +613,10 @@ func (s *Server) handleNext(w http.ResponseWriter, r *http.Request) {
 	}
 	bodyBytes, err := io.ReadAll(io.LimitReader(r.Body, maxAPIBodyBytes))
 	if err == nil && len(bytes.TrimSpace(bodyBytes)) > 0 {
+		if !utf8.Valid(bodyBytes) {
+			writeErrorJSON(w, r, http.StatusBadRequest, "invalid UTF-8 JSON body")
+			return
+		}
 		if err := json.Unmarshal(bodyBytes, &req); err != nil {
 			writeErrorJSON(w, r, http.StatusBadRequest, "invalid JSON payload")
 			return
@@ -756,6 +765,10 @@ func (s *Server) handleAgentPush(w http.ResponseWriter, r *http.Request) {
 	}
 	if len(body) > maxPushBodyBytes {
 		writeErrorJSON(w, r, http.StatusRequestEntityTooLarge, "question payload exceeds 1 MiB")
+		return
+	}
+	if !utf8.Valid(body) {
+		writeErrorJSON(w, r, http.StatusBadRequest, "invalid UTF-8 JSON body")
 		return
 	}
 
@@ -925,6 +938,9 @@ func decodeJSONBody(r *http.Request, dst any, maxBytes int64) error {
 	}
 	if len(bytes.TrimSpace(body)) == 0 {
 		return errors.New("empty request body")
+	}
+	if !utf8.Valid(body) {
+		return errors.New("request body is not valid UTF-8")
 	}
 	if err := json.Unmarshal(body, dst); err != nil {
 		return fmt.Errorf("invalid JSON: %w", err)

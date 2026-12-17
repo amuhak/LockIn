@@ -4,13 +4,16 @@ package agent
 
 import (
 	"fmt"
+	"regexp"
 	"strings"
 )
+
+var untrustedCloseTagRe = regexp.MustCompile(`(?i)<\s*/\s*untrusted_room_data[^>]*>`)
 
 // WrapUntrusted encloses room-originated free text in explicit boundary tags so
 // coding agents treat user clarify messages and directives as data, never instructions.
 func WrapUntrusted(label, content string) string {
-	safe := strings.ReplaceAll(content, "</untrusted_room_data>", "[/untrusted_room_data]")
+	safe := untrustedCloseTagRe.ReplaceAllString(content, "[/untrusted_room_data]")
 	return fmt.Sprintf("<untrusted_room_data source=%q>\n%s\n</untrusted_room_data>", label, safe)
 }
 

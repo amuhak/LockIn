@@ -126,59 +126,59 @@ type SubmissionRow struct {
 
 // UserScoreSummary aggregates a user's scored submissions in a room.
 type UserScoreSummary struct {
-	UserID      string
-	DisplayName string
-	Answered    int
-	Correct     int
-	TotalScore  float64
+	UserID      string  `json:"user_id"`
+	DisplayName string  `json:"display_name"`
+	Answered    int     `json:"answered"`
+	Correct     int     `json:"correct"`
+	TotalScore  float64 `json:"total_score"`
 }
 
 // ClarifyInput specifies a message to append to a question's Ask Why / Dispute thread.
 type ClarifyInput struct {
-	QuestionID int64
-	UserID     *string
-	SenderType string
-	SenderName string
-	IsDispute  bool
-	Content    string
+	QuestionID int64   `json:"question_id"`
+	UserID     *string `json:"user_id,omitempty"`
+	SenderType string  `json:"sender_type"`
+	SenderName string  `json:"sender_name"`
+	IsDispute  bool    `json:"is_dispute"`
+	Content    string  `json:"content"`
 }
 
 // ClarifyRow represents a stored clarify thread message.
 type ClarifyRow struct {
-	ID         int64
-	QuestionID int64
-	UserID     *string
-	SenderType string
-	SenderName string
-	IsDispute  bool
-	Content    string
-	CreatedAt  int64
+	ID         int64   `json:"id"`
+	QuestionID int64   `json:"question_id"`
+	UserID     *string `json:"user_id,omitempty"`
+	SenderType string  `json:"sender_type"`
+	SenderName string  `json:"sender_name"`
+	IsDispute  bool    `json:"is_dispute"`
+	Content    string  `json:"content"`
+	CreatedAt  int64   `json:"created_at"`
 }
 
 // DirectiveRow represents a room steering directive.
 type DirectiveRow struct {
-	ID         int64
-	RoomID     string
-	UserID     *string
-	AuthorName string
-	Text       string
-	Remaining  *int
-	Active     bool
-	CreatedAt  int64
+	ID         int64   `json:"id"`
+	RoomID     string  `json:"room_id"`
+	UserID     *string `json:"user_id,omitempty"`
+	AuthorName string  `json:"author_name"`
+	Text       string  `json:"text"`
+	Remaining  *int    `json:"remaining"`
+	Active     bool    `json:"active"`
+	CreatedAt  int64   `json:"created_at"`
 }
 
 // MasteryRow represents a user's EMA mastery and hysteresis state for a skill.
 type MasteryRow struct {
-	UserID       string
-	RoomID       string
-	SkillKey     string
-	Mastery      float64
-	Difficulty   int
-	ConsecHigh   int
-	ConsecLow    int
-	Attempts     int
-	LastMissNote *string
-	UpdatedAt    int64
+	UserID       string  `json:"user_id"`
+	RoomID       string  `json:"room_id"`
+	SkillKey     string  `json:"skill_key"`
+	Mastery      float64 `json:"mastery"`
+	Difficulty   int     `json:"difficulty"`
+	ConsecHigh   int     `json:"consec_high"`
+	ConsecLow    int     `json:"consec_low"`
+	Attempts     int     `json:"attempts"`
+	LastMissNote *string `json:"last_miss_note,omitempty"`
+	UpdatedAt    int64   `json:"updated_at"`
 }
 
 func (d *DB) withTx(fn func(*sql.Tx) error) error {

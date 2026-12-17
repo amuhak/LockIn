@@ -99,6 +99,7 @@
     mobRailToggle: $('mob-rail-toggle'),
     mobRailArrow: $('mob-rail-arrow'),
     mobSquadCount: $('mob-squad-count'),
+    mobHistoryBtn: $('mob-history-btn'),
     mobPairBtn: $('mob-pair-btn'),
     mobAgentBtn: $('mob-agent-btn'),
     mobPolBtn: $('mob-pol-btn'),
@@ -626,6 +627,19 @@
     const meta = app.meta || {};
     const title = (state && state.title) || meta.title || ('ROOM ' + ROOM_ID.toUpperCase());
     const phase = (state && state.state) ? String(state.state).toUpperCase() : 'CONNECTING';
+    const me = getMe();
+
+    if (!me) {
+      dom.stripSession.textContent = title.toUpperCase() + ' // JOIN GATE';
+      dom.stripTopic.textContent = ROOM_ID.toUpperCase() + ' DEVICE IDENTITY';
+      dom.stripConstraint.textContent = 'AUTHENTICATE';
+      dom.stripTimerLabel.textContent = 'STANDBY';
+      dom.stripPausedTag.hidden = true;
+      dom.stripClock.classList.remove('is-paused');
+      dom.stripClock.classList.add('is-idle');
+      dom.stripClock.textContent = '--:--';
+      return;
+    }
 
     if (q) {
       const seqLabel = q.seq_num ? ('Q' + String(q.seq_num).padStart(3, '0')) : ('Q#' + q.id);
@@ -1699,6 +1713,9 @@
     dom.mobAgentBtn.addEventListener('click', openAgentPanel);
     dom.waitingAgentBtn.addEventListener('click', openAgentPanel);
     dom.btnOpenHistory.addEventListener('click', () => openHistoryPanel(null));
+    if (dom.mobHistoryBtn) {
+      dom.mobHistoryBtn.addEventListener('click', () => openHistoryPanel(null));
+    }
 
     dom.closePairBtn.addEventListener('click', closeAllPanels);
     dom.closeAgentBtn.addEventListener('click', closeAllPanels);

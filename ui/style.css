@@ -274,26 +274,28 @@ code, pre {
 }
 
 .rams-mob-bar button {
-  padding: 10px 12px;
+  padding: 10px 8px;
   font-family: var(--font-mono);
-  font-size: 10.5px;
-  letter-spacing: 0.06em;
+  font-size: 10px;
+  letter-spacing: 0.05em;
   text-transform: uppercase;
   color: var(--fg-dim);
   border-right: 1px solid var(--rule);
   display: flex;
   align-items: center;
-  justify-content: space-between;
-  gap: 6px;
+  justify-content: center;
+  gap: 5px;
+  white-space: nowrap;
 }
 
 .rams-mob-bar button:first-child {
-  flex: 1.6;
+  flex: 1.45;
+  justify-content: space-between;
+  padding: 10px 12px;
 }
 
 .rams-mob-bar button:not(:first-child) {
   flex: 0.7;
-  justify-content: center;
 }
 
 .rams-mob-bar button:last-child {
@@ -466,6 +468,15 @@ code, pre {
   min-height: 58px;
   width: 100%;
   transition: background 90ms ease;
+}
+
+.rams-opt:disabled {
+  opacity: 1;
+  cursor: default;
+}
+
+.rams-opt:disabled:not(.rev-ok):not(.rev-err) .rams-opt-text {
+  color: var(--fg-dim);
 }
 
 .rams-opt:hover:not(:disabled) {
@@ -1232,6 +1243,7 @@ code, pre {
 
   .rams-mob-bar {
     display: flex;
+    order: -2;
   }
 
   .rams-rail {

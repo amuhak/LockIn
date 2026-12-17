@@ -4,6 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>Grind — Adaptive Multiplayer Study Instrument</title>
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Crect width='16' height='16' fill='%23141413'/%3E%3Ccircle cx='8' cy='8' r='4' fill='%23d4602c'/%3E%3C/svg%3E" />
   <link rel="stylesheet" href="./vendor/katex/katex.min.css" />
   <link rel="stylesheet" href="./tokens.css" />
   <link rel="stylesheet" href="./style.css" />
@@ -14,9 +15,10 @@
     <!-- Mobile collapsible drawer & utility bar (< 820px) -->
     <div class="rams-mob-bar">
       <button type="button" id="mob-rail-toggle">
-        <span>SQUAD <span id="mob-squad-count">0/0</span> · STEER · LOG</span>
+        <span>SQUAD <span id="mob-squad-count">0/0</span></span>
         <span id="mob-rail-arrow">&#9662;</span>
       </button>
+      <button type="button" id="mob-history-btn">LOG</button>
       <button type="button" id="mob-pair-btn">PAIR</button>
       <button type="button" id="mob-agent-btn">AGENT</button>
       <button type="button" id="mob-pol-btn">2AM</button>

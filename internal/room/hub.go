@@ -13,6 +13,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode"
 
 	"github.com/amuhak/grind/internal/agent"
 	"github.com/amuhak/grind/internal/db"
@@ -541,6 +542,11 @@ func (h *Hub) Join(displayName string) (*UserView, error) {
 	name := strings.TrimSpace(displayName)
 	if name == "" || len([]rune(name)) > 40 {
 		return nil, fmt.Errorf("%w: display_name must be 1..40 characters", ErrBadInput)
+	}
+	for _, r := range name {
+		if unicode.IsControl(r) || r == '<' || r == '>' {
+			return nil, fmt.Errorf("%w: display_name contains invalid characters", ErrBadInput)
+		}
 	}
 
 	h.mu.Lock()
@@ -1728,24 +1734,14 @@ func (h *Hub) GetHistoryDetail(userID string, qID int64) (*HistoryDetail, error)
 	}, nil
 }
 
-func (h *Hub) buildPerClientStateLocked() []sseDispatch {
-	out := make([]sseDispatch, 0, len(h.sseSubs))
-	for client := range h.sseSubs {
-		out = append(out, sseDispatch{
-			client: client,
-			msg:    h.buildStateSSEForUserLocked(client.userID),
-		})
-	}
-	return out
+type sharedStateBase struct {
+	base            PublicRoomState
+	historyScores   []map[string]float64
+	revealedSubsMap map[string]SubmissionView
+	isRevealed      bool
 }
 
-func (h *Hub) buildStateSSEForUserLocked(userID string) SSEMessage {
-	st := h.buildPublicStateLocked(userID)
-	raw, _ := json.Marshal(st)
-	return SSEMessage{Event: "state", Data: raw}
-}
-
-func (h *Hub) buildPublicStateLocked(userID string) PublicRoomState {
+func (h *Hub) buildSharedBaseLocked() sharedStateBase {
 	buf, _ := h.db.CountBufferedQuestions(h.cfg.RoomID)
 	curSeq, _ := h.db.MaxQuestionSeq(h.cfg.RoomID)
 	due, _ := h.db.CountDueReviews(h.cfg.RoomID, curSeq)
@@ -1758,6 +1754,32 @@ func (h *Hub) buildPublicStateLocked(userID string) PublicRoomState {
 	var lastHB int64
 	if !h.lastAgentHB.IsZero() {
 		lastHB = h.lastAgentHB.Unix()
+	}
+
+	histRows, _ := h.db.ListRevealedQuestions(h.cfg.RoomID, 12)
+	histItems := make([]HistoryItem, 0, len(histRows))
+	histScores := make([]map[string]float64, 0, len(histRows))
+	for _, r := range histRows {
+		seq := 0
+		if r.SeqNum != nil {
+			seq = int(*r.SeqNum)
+		}
+		subs, _ := h.db.ListSubmissionsForQuestion(r.ID)
+		scMap := make(map[string]float64, len(subs))
+		for _, s := range subs {
+			if s.Score != nil {
+				scMap[s.UserID] = *s.Score
+			}
+		}
+		histScores = append(histScores, scMap)
+		histItems = append(histItems, HistoryItem{
+			ID:             r.ID,
+			SeqNum:         seq,
+			Title:          r.Title,
+			Skill:          r.SkillKey,
+			Type:           r.QType,
+			IsSpacedReplay: r.IsSpacedReplay,
+		})
 	}
 
 	st := PublicRoomState{
@@ -1773,13 +1795,13 @@ func (h *Hub) buildPublicStateLocked(userID string) PublicRoomState {
 		ClarifyStreaming:   h.clarifyBusy,
 		Players:            h.buildPlayersLocked(),
 		Directives:         h.listDirectivesLocked(),
-		History:            h.buildHistoryLocked(userID, 12),
+		History:            histItems,
 	}
 
-	if userID != "" {
-		if pr, ok := h.players[userID]; ok {
-			st.Me = &UserView{ID: pr.userID, DisplayName: pr.displayName, Role: pr.role}
-		}
+	sb := sharedStateBase{
+		base:          st,
+		historyScores: histScores,
+		isRevealed:    h.room.State == StateRevealed,
 	}
 
 	if h.currentRow != nil && h.currentPay != nil {
@@ -1788,38 +1810,89 @@ func (h *Hub) buildPublicStateLocked(userID string) PublicRoomState {
 			seq = int(*h.currentRow.SeqNum)
 		}
 		if h.room.State == StateRevealed {
-			// Only after REVEALED may canonical answer, explanation & peer submissions leave server.
-			st.Question = h.currentPay.ToRevealedDTO(h.currentRow.ID, seq, h.currentRow.IsSpacedReplay)
+			sb.base.Question = h.currentPay.ToRevealedDTO(h.currentRow.ID, seq, h.currentRow.IsSpacedReplay)
 			subs, _ := h.db.ListSubmissionsForQuestion(h.currentRow.ID)
-			st.Submissions = make([]SubmissionView, 0, len(subs))
+			sb.base.Submissions = make([]SubmissionView, 0, len(subs))
+			sb.revealedSubsMap = make(map[string]SubmissionView, len(subs))
 			for _, s := range subs {
 				sv := submissionRowToView(s)
-				st.Submissions = append(st.Submissions, sv)
-				if userID != "" && s.UserID == userID {
-					copySV := sv
-					st.MySubmission = &copySV
+				sb.base.Submissions = append(sb.base.Submissions, sv)
+				sb.revealedSubsMap[s.UserID] = sv
+			}
+			sb.base.Clarify, _ = h.db.ListClarifyMessages(h.currentRow.ID)
+		} else {
+			sb.base.Question = h.currentPay.ToPublicDTO(h.currentRow.ID, seq, h.currentRow.IsSpacedReplay)
+		}
+	}
+	return sb
+}
+
+func (h *Hub) personalizeSharedStateLocked(sb sharedStateBase, userID string) PublicRoomState {
+	st := sb.base
+	if len(sb.base.History) > 0 {
+		items := make([]HistoryItem, len(sb.base.History))
+		copy(items, sb.base.History)
+		if userID != "" {
+			for i := range items {
+				if sc, ok := sb.historyScores[i][userID]; ok {
+					v := sc
+					items[i].MyScore = &v
 				}
 			}
-			clarify, _ := h.db.ListClarifyMessages(h.currentRow.ID)
-			st.Clarify = clarify
-		} else {
-			// Strict anti-cheat DTO: NEVER exposes correct, answer.value, expr, accepted_values, or explanation.
-			st.Question = h.currentPay.ToPublicDTO(h.currentRow.ID, seq, h.currentRow.IsSpacedReplay)
-			if userID != "" {
-				if pr, ok := h.players[userID]; ok && (pr.hasDraft || pr.isLockedIn) {
-					st.MySubmission = &SubmissionView{
-						UserID:      pr.userID,
-						DisplayName: pr.displayName,
-						Selected:    pr.sub.Choices,
-						Value:       pr.sub.Text,
-						IsLockedIn:  pr.isLockedIn,
-					}
+		}
+		st.History = items
+	}
+
+	if userID != "" {
+		if pr, ok := h.players[userID]; ok {
+			st.Me = &UserView{ID: pr.userID, DisplayName: pr.displayName, Role: pr.role}
+		}
+		if sb.isRevealed {
+			if sv, ok := sb.revealedSubsMap[userID]; ok {
+				copySV := sv
+				st.MySubmission = &copySV
+			}
+		} else if h.currentRow != nil && h.currentPay != nil {
+			if pr, ok := h.players[userID]; ok && (pr.hasDraft || pr.isLockedIn) {
+				st.MySubmission = &SubmissionView{
+					UserID:      pr.userID,
+					DisplayName: pr.displayName,
+					Selected:    pr.sub.Choices,
+					Value:       pr.sub.Text,
+					IsLockedIn:  pr.isLockedIn,
 				}
 			}
 		}
 	}
-
 	return st
+}
+
+func (h *Hub) buildPerClientStateLocked() []sseDispatch {
+	if len(h.sseSubs) == 0 {
+		return nil
+	}
+	sb := h.buildSharedBaseLocked()
+	out := make([]sseDispatch, 0, len(h.sseSubs))
+	for client := range h.sseSubs {
+		st := h.personalizeSharedStateLocked(sb, client.userID)
+		raw, _ := json.Marshal(st)
+		out = append(out, sseDispatch{
+			client: client,
+			msg:    SSEMessage{Event: "state", Data: raw},
+		})
+	}
+	return out
+}
+
+func (h *Hub) buildStateSSEForUserLocked(userID string) SSEMessage {
+	st := h.buildPublicStateLocked(userID)
+	raw, _ := json.Marshal(st)
+	return SSEMessage{Event: "state", Data: raw}
+}
+
+func (h *Hub) buildPublicStateLocked(userID string) PublicRoomState {
+	sb := h.buildSharedBaseLocked()
+	return h.personalizeSharedStateLocked(sb, userID)
 }
 
 func submissionRowToView(s db.SubmissionRow) SubmissionView {
