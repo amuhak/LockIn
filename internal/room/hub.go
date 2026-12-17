@@ -38,6 +38,7 @@ const (
 	defaultClarifyTimeout      = 60 * time.Second
 	defaultDisconnectGrace     = 15 * time.Second
 	defaultLongQuestionGrace   = 60 * time.Second
+	maxDirectiveRemaining      = 100
 	directiveRateWindow        = 1 * time.Minute
 	directiveRateMax           = 5
 )
@@ -1988,6 +1989,9 @@ func (h *Hub) AddDirective(userID, text string, remaining *int) (*db.DirectiveRo
 	clean := strings.TrimSpace(text)
 	if clean == "" || len([]rune(clean)) > 240 {
 		return nil, fmt.Errorf("%w: directive text must be 1..240 chars", ErrBadInput)
+	}
+	if remaining != nil && (*remaining < 1 || *remaining > maxDirectiveRemaining) {
+		return nil, fmt.Errorf("%w: directive remaining must be 1..%d (omit to pin)", ErrBadInput, maxDirectiveRemaining)
 	}
 
 	h.mu.Lock()
