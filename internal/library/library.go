@@ -1075,10 +1075,9 @@ func ChunkPages(pages []ExtractedPage, targetChars int) []Chunk {
 		pageRef := strings.TrimSpace(page.PageRef)
 		text := strings.TrimSpace(strings.ReplaceAll(page.Text, "\r\n", "\n"))
 		if text == "" {
-			if heading == "" {
-				continue
-			}
-			text = heading
+			// A heading alone (e.g. a scanned page labelled "Page 3") carries no
+			// retrievable content; indexing it would pollute FTS and prompts.
+			continue
 		}
 
 		if len(text) > targetChars {

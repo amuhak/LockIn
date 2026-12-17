@@ -111,6 +111,10 @@ type sourceDTO struct {
 	UploadedByName string  `json:"uploaded_by_name"`
 	CreatedAt      int64   `json:"created_at"`
 	ChunkCount     int     `json:"chunk_count"`
+
+	// Upload-only diagnostics (e.g. most PDF pages had no extractable text).
+	EmptyPagesSkipped int      `json:"empty_pages_skipped,omitempty"`
+	Warnings          []string `json:"warnings,omitempty"`
 }
 
 // Server serves the Grind web app, SSE event streams, player/hosted REST API,
@@ -1767,7 +1771,7 @@ func (s *Server) handleUploadSource(w http.ResponseWriter, r *http.Request) {
 	}
 
 	extractedPagesRaw := strings.TrimSpace(r.FormValue("extracted_pages"))
-	pages, err := library.ExtractAuto(
+	extracted, err := library.ExtractAutoResult(
 		r.Context(),
 		cleanName,
 		tag,
@@ -1780,7 +1784,7 @@ func (s *Server) handleUploadSource(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	chunks := library.ChunkPages(pages, library.DefaultChunkTargetChars)
+	chunks := library.ChunkPages(extracted.Pages, library.DefaultChunkTargetChars)
 	dbChunks := make([]db.SourceChunkInput, 0, len(chunks))
 	for _, c := range chunks {
 		dbChunks = append(dbChunks, db.SourceChunkInput{
@@ -1839,7 +1843,10 @@ func (s *Server) handleUploadSource(w http.ResponseWriter, r *http.Request) {
 		s.notifyAndIndexApprovedSource(hub, roomID, roomMeta.BrainMode, *savedSrc)
 	}
 
-	writeJSON(w, r, http.StatusCreated, toSourceDTO(*savedSrc, len(dbChunks)))
+	dto := toSourceDTO(*savedSrc, len(dbChunks))
+	dto.EmptyPagesSkipped = extracted.EmptyPagesSkipped
+	dto.Warnings = extracted.Warnings
+	writeJSON(w, r, http.StatusCreated, dto)
 }
 
 func (s *Server) handlePatchSource(w http.ResponseWriter, r *http.Request) {
