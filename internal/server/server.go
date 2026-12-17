@@ -19,6 +19,7 @@ import (
 	"mime"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"path"
 	"path/filepath"
@@ -307,7 +308,7 @@ func (s *Server) registerRoutes() {
 
 	// Per-room HTML SPA shell
 	s.mux.HandleFunc("GET /r/{id}", s.handleRoomHTML)
-	s.mux.HandleFunc("GET /r/{id}/{$}", s.handleRoomHTML)
+	s.mux.HandleFunc("GET /r/{id}/{$}", s.handleRoomHTMLTrailingSlash)
 
 	// Player API (multi-room aware)
 	s.mux.HandleFunc("GET /api/r/{id}/meta", s.handleMeta)
@@ -1017,6 +1018,23 @@ func (s *Server) handleRoomHTML(w http.ResponseWriter, r *http.Request) {
 	}
 	w.WriteHeader(http.StatusOK)
 	_, _ = w.Write(rewritten)
+}
+
+// handleRoomHTMLTrailingSlash redirects /r/{id}/ to /r/{id}: the room shell uses ../ asset
+// paths, which would resolve under /r/ when served with a trailing slash.
+func (s *Server) handleRoomHTMLTrailingSlash(w http.ResponseWriter, r *http.Request) {
+	roomID := strings.TrimSpace(r.PathValue("id"))
+	if roomID == "" {
+		http.NotFound(w, r)
+		return
+	}
+	// Relative target ("../{id}") resolves against /r/{id}/ and also survives path-prefix proxies.
+	target := "../" + url.PathEscape(roomID)
+	if r.URL.RawQuery != "" {
+		target += "?" + r.URL.RawQuery
+	}
+	w.Header().Set("Location", target)
+	w.WriteHeader(http.StatusMovedPermanently)
 }
 
 func rewriteRoomHTML(raw []byte) []byte {
