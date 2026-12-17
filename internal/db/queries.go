@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 )
 
@@ -795,6 +796,62 @@ func (d *DB) ListRecentDedupInfo(roomID string, limit int) ([]DedupInfo, error) 
 	}
 	if err := rows.Err(); err != nil {
 		return nil, fmt.Errorf("db.ListRecentDedupInfo: rows: %w", err)
+	}
+	return out, nil
+}
+
+// RevealedQuestionScores holds a revealed question alongside each participant's score.
+type RevealedQuestionScores struct {
+	Question QuestionRow
+	Scores   map[string]float64
+}
+
+// ListRevealedQuestionsWithScores fetches recently revealed questions and their per-user
+// submission scores in two batch queries (eliminating N+1 queries on history/broadcasts).
+func (d *DB) ListRevealedQuestionsWithScores(roomID string, limit int) ([]RevealedQuestionScores, error) {
+	qs, err := d.ListRevealedQuestions(roomID, limit)
+	if err != nil {
+		return nil, err
+	}
+	if len(qs) == 0 {
+		return nil, nil
+	}
+
+	out := make([]RevealedQuestionScores, len(qs))
+	idxByQID := make(map[int64]int, len(qs))
+	placeholders := make([]string, len(qs))
+	args := make([]any, len(qs))
+	for i := range qs {
+		out[i] = RevealedQuestionScores{
+			Question: qs[i],
+			Scores:   make(map[string]float64),
+		}
+		idxByQID[qs[i].ID] = i
+		placeholders[i] = "?"
+		args[i] = qs[i].ID
+	}
+
+	query := `SELECT question_id, user_id, score FROM submissions WHERE score IS NOT NULL AND question_id IN (` +
+		strings.Join(placeholders, ",") + `)`
+	rows, err := d.sql.Query(query, args...)
+	if err != nil {
+		return nil, fmt.Errorf("db.ListRevealedQuestionsWithScores: %w", err)
+	}
+	defer rows.Close()
+
+	for rows.Next() {
+		var qID int64
+		var uid string
+		var score float64
+		if err := rows.Scan(&qID, &uid, &score); err != nil {
+			return nil, fmt.Errorf("db.ListRevealedQuestionsWithScores: scan: %w", err)
+		}
+		if idx, ok := idxByQID[qID]; ok {
+			out[idx].Scores[uid] = score
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("db.ListRevealedQuestionsWithScores: rows: %w", err)
 	}
 	return out, nil
 }

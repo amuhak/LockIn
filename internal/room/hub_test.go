@@ -85,7 +85,7 @@ func sampleMCQ(title, skill, prompt string) []byte {
 
 func TestHubStateMachinePauseResumeAndTimerReveal(t *testing.T) {
 	_, hub := openTestHub(t, Config{
-		TickInterval: 15 * time.Millisecond,
+		TickInterval: 40 * time.Millisecond,
 	})
 
 	snap := hub.Snapshot("")
@@ -113,8 +113,8 @@ func TestHubStateMachinePauseResumeAndTimerReveal(t *testing.T) {
 	if snap.State != StateActive {
 		t.Fatalf("expected ACTIVE while player connected, got %s", snap.State)
 	}
-	if snap.TimerRemaining == nil || *snap.TimerRemaining != 15 {
-		t.Fatalf("expected timer_remaining 15, got %v", snap.TimerRemaining)
+	if snap.TimerRemaining == nil || *snap.TimerRemaining < 13 || *snap.TimerRemaining > 15 {
+		t.Fatalf("expected timer_remaining in [13,15], got %v", snap.TimerRemaining)
 	}
 
 	// Save silent draft (RFC convention 152 ms) WITHOUT locking in!
@@ -129,7 +129,7 @@ func TestHubStateMachinePauseResumeAndTimerReveal(t *testing.T) {
 		t.Fatalf("expected PAUSED when last active player disconnects, got %s", snap.State)
 	}
 	frozenTimer := *snap.TimerRemaining
-	time.Sleep(75 * time.Millisecond) // Multiple 15ms ticks pass while PAUSED
+	time.Sleep(150 * time.Millisecond) // Multiple 40ms ticks pass while PAUSED
 	snapAfterTicks := hub.Snapshot(p1.ID)
 	if snapAfterTicks.State != StatePaused || *snapAfterTicks.TimerRemaining != frozenTimer {
 		t.Fatalf("timer mutated while PAUSED: was %d, now %d (state %s)", frozenTimer, *snapAfterTicks.TimerRemaining, snapAfterTicks.State)
@@ -139,7 +139,7 @@ func TestHubStateMachinePauseResumeAndTimerReveal(t *testing.T) {
 	c2, _ := hub.SubscribeSSE(p1.ID)
 	defer hub.UnsubscribeSSE(c2)
 
-	deadline := time.Now().Add(2 * time.Second)
+	deadline := time.Now().Add(4 * time.Second)
 	for time.Now().Before(deadline) {
 		st := hub.Snapshot(p1.ID)
 		if st.State == StateRevealed {

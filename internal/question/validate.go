@@ -50,6 +50,7 @@ var (
 	boldMarkdownRe = regexp.MustCompile(`\*\*[^*]+\*\*`)
 	crossRefRe     = regexp.MustCompile(`(?i)\b(all\s+of\s+the\s+above|none\s+of\s+the\s+above|both\s+[a-f]\s+and\s+[a-f]|options?\s+[a-f]|choices?\s+[a-f]|[a-e]\s+and\s+[a-e])\b`)
 	numericLitRe   = regexp.MustCompile(`(?i)(?:^|[^a-z0-9_])([+-]?\d+(?:,\d{3})*(?:\.\d+)?(?:e[+-]?\d+)?)`)
+	svgEventRawRe  = regexp.MustCompile(`(?i)\son[a-z]+\s*=`)
 )
 
 var allowedMermaidHeaders = map[string]bool{
@@ -561,6 +562,17 @@ func hasBalancedLatexDollars(s string) bool {
 }
 
 func validateSafeSVG(raw string) error {
+	lowerRaw := strings.ToLower(raw)
+	if strings.Contains(lowerRaw, "<![cdata[") || strings.Contains(lowerRaw, "<!--") {
+		return fmt.Errorf("SVG comments and CDATA sections are forbidden")
+	}
+	if strings.Contains(lowerRaw, "<script") || strings.Contains(lowerRaw, ":script") || strings.Contains(lowerRaw, "foreignobject") {
+		return fmt.Errorf("forbidden SVG script or foreignObject content")
+	}
+	if svgEventRawRe.MatchString(raw) {
+		return fmt.Errorf("forbidden event handler pattern in SVG")
+	}
+
 	dec := xml.NewDecoder(strings.NewReader(raw))
 	hasRootSVG := false
 
@@ -574,8 +586,15 @@ func validateSafeSVG(raw string) error {
 		}
 
 		switch t := tok.(type) {
+		case xml.Comment:
+			return fmt.Errorf("SVG XML comments are forbidden")
 		case xml.Directive:
 			return fmt.Errorf("SVG XML directives are forbidden")
+		case xml.CharData:
+			cd := strings.ToLower(string(t))
+			if strings.Contains(cd, "<script") || strings.Contains(cd, ":script") || strings.Contains(cd, "foreignobject") || strings.Contains(cd, "javascript:") {
+				return fmt.Errorf("forbidden text content inside SVG")
+			}
 		case xml.ProcInst:
 			if !strings.EqualFold(t.Target, "xml") {
 				return fmt.Errorf("SVG processing instruction %q is forbidden", t.Target)
@@ -628,7 +647,10 @@ func validateSVGAttr(attr xml.Attr) error {
 	}
 
 	if name == "style" {
-		if strings.Contains(compact, "http://") || strings.Contains(compact, "https://") || strings.Contains(compact, "expression(") {
+		if strings.Contains(compact, "http://") || strings.Contains(compact, "https://") ||
+			strings.Contains(compact, "url(") || strings.Contains(compact, "//") ||
+			strings.Contains(compact, "\\") || strings.Contains(compact, "@import") ||
+			strings.Contains(compact, "expression(") || strings.Contains(compact, "data:") {
 			return fmt.Errorf("unsafe CSS value in SVG style attribute")
 		}
 	}

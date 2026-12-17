@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"math/rand/v2"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -282,6 +283,19 @@ type Hub struct {
 	waiters   map[chan struct{}]struct{}
 	stopBgCh  chan struct{}
 	bgDoneCh  chan struct{}
+
+	// Cached SQLite-backed read-mostly room snapshot fields (invalidated on DB mutations).
+	dbCacheValid     bool
+	cachedBufCount   int
+	cachedDueReviews int
+	cachedScores     map[string]db.UserScoreSummary
+	cachedDirectives []DirectiveDTO
+	cachedHistItems  []HistoryItem
+	cachedHistScores []map[string]float64
+	cachedRevQID     int64
+	cachedRevSubs    []SubmissionView
+	cachedRevSubsMap map[string]SubmissionView
+	cachedRevClarify []db.ClarifyRow
 }
 
 // NewHub initializes a room Hub from persistent SQLite state and starts its timer/heartbeat loop.
@@ -476,12 +490,18 @@ func (h *Hub) onTick() {
 type sseDispatch struct {
 	client *SSEClient
 	msg    SSEMessage
+	state  *PublicRoomState
 }
 
 func deliverSSE(items []sseDispatch) {
 	for _, it := range items {
+		msg := it.msg
+		if it.state != nil {
+			raw, _ := json.Marshal(it.state)
+			msg = SSEMessage{Event: "state", Data: raw}
+		}
 		select {
-		case it.client.ch <- it.msg:
+		case it.client.ch <- msg:
 		default:
 			// Slow consumer buffer full; drop stale snapshot safely.
 		}
@@ -587,6 +607,7 @@ func (h *Hub) Join(displayName string) (*UserView, error) {
 	pr := h.ensurePlayerLocked(user.ID, user.DisplayName, role)
 	pr.online = true
 	pr.blurred = false
+	h.dbCacheValid = false
 	h.maybeResumeFromPausedLocked()
 	msgs := h.buildPerClientStateLocked()
 	h.mu.Unlock()
@@ -616,6 +637,7 @@ func (h *Hub) RefreshMember(user *db.User) {
 	pr := h.ensurePlayerLocked(user.ID, user.DisplayName, role)
 	pr.online = true
 	pr.blurred = false
+	h.dbCacheValid = false
 	h.maybeResumeFromPausedLocked()
 	msgs := h.buildPerClientStateLocked()
 	h.mu.Unlock()
@@ -702,6 +724,10 @@ func (h *Hub) SetPresence(userID string, focused bool) {
 		h.mu.Unlock()
 		return
 	}
+	wasOnline := pr.online
+	wasBlurred := pr.blurred
+	prevState := h.room.State
+
 	pr.online = true
 	pr.blurred = !focused
 
@@ -720,6 +746,11 @@ func (h *Hub) SetPresence(userID string, focused bool) {
 		if !focused {
 			h.maybeAdvanceAfterRevealLocked()
 		}
+	}
+
+	if wasOnline && wasBlurred == pr.blurred && prevState == h.room.State {
+		h.mu.Unlock()
+		return
 	}
 
 	msgs := h.buildPerClientStateLocked()
@@ -974,6 +1005,7 @@ func (h *Hub) revealCurrentLocked() error {
 		return err
 	}
 
+	h.dbCacheValid = false
 	h.notifyWaitersLocked()
 	return nil
 }
@@ -1066,6 +1098,7 @@ func (h *Hub) popOrWaitLocked() error {
 		if err := h.db.UpdateRoomState(h.cfg.RoomID, StateWaitingForQ, nil, nil); err != nil {
 			return err
 		}
+		h.dbCacheValid = false
 		h.notifyWaitersLocked()
 		return nil
 	}
@@ -1075,6 +1108,7 @@ func (h *Hub) popOrWaitLocked() error {
 		return fmt.Errorf("corrupt question payload: %w", err)
 	}
 	h.activateQuestionInMemoryLocked(nextQ, &pay)
+	h.dbCacheValid = false
 	h.notifyWaitersLocked()
 	return nil
 }
@@ -1154,8 +1188,10 @@ func (h *Hub) enqueueSpacedRepLocked() error {
 			return err
 		}
 		h.activateQuestionInMemoryLocked(row, norm.Payload)
+		h.dbCacheValid = false
 		return nil
 	}
+	h.dbCacheValid = false
 	_ = origPay
 	return nil
 }
@@ -1200,6 +1236,7 @@ func (h *Hub) PostClarify(userID string, qID int64, content string, isDispute bo
 	if h.currentRow != nil && targetQID == h.currentRow.ID {
 		h.clarifyBusy = true
 	}
+	h.dbCacheValid = false
 	h.notifyWaitersLocked()
 
 	clarifyList, _ := h.db.ListClarifyMessages(targetQID)
@@ -1261,6 +1298,7 @@ func (h *Hub) PostAgentReply(qID int64, senderName, content string) (*db.Clarify
 	}
 
 	h.clarifyBusy = false
+	h.dbCacheValid = false
 	h.maybeAdvanceAfterRevealLocked()
 
 	clarifyList, _ := h.db.ListClarifyMessages(targetQID)
@@ -1308,6 +1346,7 @@ func (h *Hub) AddDirective(userID, text string, remaining *int) (*db.DirectiveRo
 		return nil, err
 	}
 
+	h.dbCacheValid = false
 	h.scheduleDirectiveFlushLocked()
 	dispatches := h.buildDirectivesSSELocked()
 	dispatches = append(dispatches, h.buildPerClientStateLocked()...)
@@ -1333,6 +1372,7 @@ func (h *Hub) DeleteDirective(userID string, id int64) error {
 		return ErrNotFound
 	}
 
+	h.dbCacheValid = false
 	h.scheduleDirectiveFlushLocked()
 	dispatches := h.buildDirectivesSSELocked()
 	dispatches = append(dispatches, h.buildPerClientStateLocked()...)
@@ -1345,6 +1385,14 @@ func (h *Hub) DeleteDirective(userID string, id int64) error {
 func (h *Hub) allowDirectiveEditLocked(userID string) bool {
 	now := h.now()
 	cutoff := now.Add(-directiveRateWindow)
+	// Periodically prune stale entries from departed users to prevent unbounded map growth.
+	if len(h.dirEdits) > 64 {
+		for uid, tsList := range h.dirEdits {
+			if len(tsList) == 0 || !tsList[len(tsList)-1].After(cutoff) {
+				delete(h.dirEdits, uid)
+			}
+		}
+	}
 	prev := h.dirEdits[userID]
 	kept := prev[:0]
 	for _, ts := range prev {
@@ -1379,6 +1427,7 @@ func (h *Hub) executeDirectiveFlush() {
 	}
 	h.flushTimer = nil
 	_, _ = h.db.FlushBufferedQuestions(h.cfg.RoomID)
+	h.dbCacheValid = false
 	h.dirChanged = true
 	h.notifyWaitersLocked()
 	msgs := h.buildPerClientStateLocked()
@@ -1448,6 +1497,7 @@ func (h *Hub) PushQuestion(rawBody []byte) (*PushResult, error) {
 	}
 
 	bufCount, _ := h.db.CountBufferedQuestions(h.cfg.RoomID)
+	h.dbCacheValid = false
 	h.notifyWaitersLocked()
 	msgs := h.buildPerClientStateLocked()
 	h.mu.Unlock()
@@ -1461,9 +1511,11 @@ func (h *Hub) PushQuestion(rawBody []byte) (*PushResult, error) {
 	}, nil
 }
 
-func (h *Hub) touchAgentHeartbeatLocked() {
+func (h *Hub) touchAgentHeartbeatLocked() bool {
+	wasOnline := h.brainOnline
 	h.lastAgentHB = h.now()
 	h.brainOnline = true
+	return !wasOnline
 }
 
 func (h *Hub) notifyWaitersLocked() {
@@ -1486,10 +1538,13 @@ func (h *Hub) Wait(ctx context.Context, timeout time.Duration) (*WaitResult, err
 
 	for {
 		h.mu.Lock()
-		h.touchAgentHeartbeatLocked()
+		becameOnline := h.touchAgentHeartbeatLocked()
 		res, ready := h.checkPendingWaitWorkLocked()
 		if ready {
-			msgs := h.buildPerClientStateLocked()
+			var msgs []sseDispatch
+			if becameOnline {
+				msgs = h.buildPerClientStateLocked()
+			}
 			h.mu.Unlock()
 			deliverSSE(msgs)
 			return res, nil
@@ -1498,10 +1553,28 @@ func (h *Hub) Wait(ctx context.Context, timeout time.Duration) (*WaitResult, err
 		rem := deadline.Sub(h.now())
 		if rem <= 0 {
 			snap := h.makeNoopWaitLocked()
-			msgs := h.buildPerClientStateLocked()
+			var msgs []sseDispatch
+			if becameOnline {
+				msgs = h.buildPerClientStateLocked()
+			}
 			h.mu.Unlock()
 			deliverSSE(msgs)
 			return snap, nil
+		}
+		if becameOnline {
+			msgs := h.buildPerClientStateLocked()
+			h.mu.Unlock()
+			deliverSSE(msgs)
+			// Re-acquire before blocking wait so we don't hold h.mu across deliverSSE.
+			h.mu.Lock()
+			if h.closed {
+				h.mu.Unlock()
+				return nil, context.Canceled
+			}
+			if res2, ready2 := h.checkPendingWaitWorkLocked(); ready2 {
+				h.mu.Unlock()
+				return res2, nil
+			}
 		}
 
 		ch := make(chan struct{})
@@ -1741,10 +1814,60 @@ type sharedStateBase struct {
 	isRevealed      bool
 }
 
-func (h *Hub) buildSharedBaseLocked() sharedStateBase {
-	buf, _ := h.db.CountBufferedQuestions(h.cfg.RoomID)
+func (h *Hub) ensureDBCacheLocked() {
+	revQID := int64(0)
+	if h.room.State == StateRevealed && h.currentRow != nil {
+		revQID = h.currentRow.ID
+	}
+	if h.dbCacheValid && h.cachedRevQID == revQID {
+		return
+	}
+
+	h.cachedBufCount, _ = h.db.CountBufferedQuestions(h.cfg.RoomID)
 	curSeq, _ := h.db.MaxQuestionSeq(h.cfg.RoomID)
-	due, _ := h.db.CountDueReviews(h.cfg.RoomID, curSeq)
+	h.cachedDueReviews, _ = h.db.CountDueReviews(h.cfg.RoomID, curSeq)
+	h.cachedScores, _ = h.db.GetRoomUserScores(h.cfg.RoomID)
+	h.cachedDirectives = h.listDirectivesLocked()
+
+	revWithScores, _ := h.db.ListRevealedQuestionsWithScores(h.cfg.RoomID, 50)
+	h.cachedHistItems = make([]HistoryItem, 0, len(revWithScores))
+	h.cachedHistScores = make([]map[string]float64, 0, len(revWithScores))
+	for _, entry := range revWithScores {
+		seq := 0
+		if entry.Question.SeqNum != nil {
+			seq = int(*entry.Question.SeqNum)
+		}
+		h.cachedHistScores = append(h.cachedHistScores, entry.Scores)
+		h.cachedHistItems = append(h.cachedHistItems, HistoryItem{
+			ID:             entry.Question.ID,
+			SeqNum:         seq,
+			Title:          entry.Question.Title,
+			Skill:          entry.Question.SkillKey,
+			Type:           entry.Question.QType,
+			IsSpacedReplay: entry.Question.IsSpacedReplay,
+		})
+	}
+
+	h.cachedRevQID = revQID
+	h.cachedRevSubs = nil
+	h.cachedRevSubsMap = nil
+	h.cachedRevClarify = nil
+	if revQID != 0 {
+		subs, _ := h.db.ListSubmissionsForQuestion(revQID)
+		h.cachedRevSubs = make([]SubmissionView, 0, len(subs))
+		h.cachedRevSubsMap = make(map[string]SubmissionView, len(subs))
+		for _, s := range subs {
+			sv := submissionRowToView(s)
+			h.cachedRevSubs = append(h.cachedRevSubs, sv)
+			h.cachedRevSubsMap[s.UserID] = sv
+		}
+		h.cachedRevClarify, _ = h.db.ListClarifyMessages(revQID)
+	}
+	h.dbCacheValid = true
+}
+
+func (h *Hub) buildSharedBaseLocked() sharedStateBase {
+	h.ensureDBCacheLocked()
 
 	var timerRem *int
 	if h.hasTimer {
@@ -1756,30 +1879,9 @@ func (h *Hub) buildSharedBaseLocked() sharedStateBase {
 		lastHB = h.lastAgentHB.Unix()
 	}
 
-	histRows, _ := h.db.ListRevealedQuestions(h.cfg.RoomID, 12)
-	histItems := make([]HistoryItem, 0, len(histRows))
-	histScores := make([]map[string]float64, 0, len(histRows))
-	for _, r := range histRows {
-		seq := 0
-		if r.SeqNum != nil {
-			seq = int(*r.SeqNum)
-		}
-		subs, _ := h.db.ListSubmissionsForQuestion(r.ID)
-		scMap := make(map[string]float64, len(subs))
-		for _, s := range subs {
-			if s.Score != nil {
-				scMap[s.UserID] = *s.Score
-			}
-		}
-		histScores = append(histScores, scMap)
-		histItems = append(histItems, HistoryItem{
-			ID:             r.ID,
-			SeqNum:         seq,
-			Title:          r.Title,
-			Skill:          r.SkillKey,
-			Type:           r.QType,
-			IsSpacedReplay: r.IsSpacedReplay,
-		})
+	histPreview := h.cachedHistItems
+	if len(histPreview) > 12 {
+		histPreview = histPreview[:12]
 	}
 
 	st := PublicRoomState{
@@ -1788,19 +1890,19 @@ func (h *Hub) buildSharedBaseLocked() sharedStateBase {
 		BrainMode:          h.room.BrainMode,
 		State:              h.room.State,
 		TimerRemaining:     timerRem,
-		BufferCount:        buf,
-		SpacedRepDue:       due,
+		BufferCount:        h.cachedBufCount,
+		SpacedRepDue:       h.cachedDueReviews,
 		BrainOnline:        h.brainOnline,
 		LastAgentHeartbeat: lastHB,
 		ClarifyStreaming:   h.clarifyBusy,
-		Players:            h.buildPlayersLocked(),
-		Directives:         h.listDirectivesLocked(),
-		History:            histItems,
+		Players:            h.buildPlayersWithScoresLocked(h.cachedScores),
+		Directives:         h.cachedDirectives,
+		History:            histPreview,
 	}
 
 	sb := sharedStateBase{
 		base:          st,
-		historyScores: histScores,
+		historyScores: h.cachedHistScores,
 		isRevealed:    h.room.State == StateRevealed,
 	}
 
@@ -1811,15 +1913,9 @@ func (h *Hub) buildSharedBaseLocked() sharedStateBase {
 		}
 		if h.room.State == StateRevealed {
 			sb.base.Question = h.currentPay.ToRevealedDTO(h.currentRow.ID, seq, h.currentRow.IsSpacedReplay)
-			subs, _ := h.db.ListSubmissionsForQuestion(h.currentRow.ID)
-			sb.base.Submissions = make([]SubmissionView, 0, len(subs))
-			sb.revealedSubsMap = make(map[string]SubmissionView, len(subs))
-			for _, s := range subs {
-				sv := submissionRowToView(s)
-				sb.base.Submissions = append(sb.base.Submissions, sv)
-				sb.revealedSubsMap[s.UserID] = sv
-			}
-			sb.base.Clarify, _ = h.db.ListClarifyMessages(h.currentRow.ID)
+			sb.base.Submissions = h.cachedRevSubs
+			sb.revealedSubsMap = h.cachedRevSubsMap
+			sb.base.Clarify = h.cachedRevClarify
 		} else {
 			sb.base.Question = h.currentPay.ToPublicDTO(h.currentRow.ID, seq, h.currentRow.IsSpacedReplay)
 		}
@@ -1857,7 +1953,7 @@ func (h *Hub) personalizeSharedStateLocked(sb sharedStateBase, userID string) Pu
 				st.MySubmission = &SubmissionView{
 					UserID:      pr.userID,
 					DisplayName: pr.displayName,
-					Selected:    pr.sub.Choices,
+					Selected:    slices.Clone(pr.sub.Choices),
 					Value:       pr.sub.Text,
 					IsLockedIn:  pr.isLockedIn,
 				}
@@ -1875,10 +1971,9 @@ func (h *Hub) buildPerClientStateLocked() []sseDispatch {
 	out := make([]sseDispatch, 0, len(h.sseSubs))
 	for client := range h.sseSubs {
 		st := h.personalizeSharedStateLocked(sb, client.userID)
-		raw, _ := json.Marshal(st)
 		out = append(out, sseDispatch{
 			client: client,
-			msg:    SSEMessage{Event: "state", Data: raw},
+			state:  &st,
 		})
 	}
 	return out
@@ -1922,6 +2017,10 @@ func derefStr(p *string) string {
 
 func (h *Hub) buildPlayersLocked() []PlayerSnapshot {
 	scores, _ := h.db.GetRoomUserScores(h.cfg.RoomID)
+	return h.buildPlayersWithScoresLocked(scores)
+}
+
+func (h *Hub) buildPlayersWithScoresLocked(scores map[string]db.UserScoreSummary) []PlayerSnapshot {
 	out := make([]PlayerSnapshot, 0, len(h.players))
 	for _, pr := range h.players {
 		sc := scores[pr.userID]
@@ -1987,33 +2086,48 @@ func (h *Hub) recentTitlesLocked(limit int) []string {
 }
 
 func (h *Hub) buildHistoryLocked(userID string, limit int) []HistoryItem {
-	rows, _ := h.db.ListRevealedQuestions(h.cfg.RoomID, limit)
-	out := make([]HistoryItem, 0, len(rows))
-	for _, r := range rows {
-		seq := 0
-		if r.SeqNum != nil {
-			seq = int(*r.SeqNum)
-		}
-		var myScore *float64
-		if userID != "" {
-			subs, _ := h.db.ListSubmissionsForQuestion(r.ID)
-			for _, s := range subs {
-				if s.UserID == userID && s.Score != nil {
-					v := *s.Score
+	h.ensureDBCacheLocked()
+	if limit <= 0 {
+		limit = len(h.cachedHistItems)
+	}
+	if limit > len(h.cachedHistItems) && len(h.cachedHistItems) == 50 {
+		revWithScores, _ := h.db.ListRevealedQuestionsWithScores(h.cfg.RoomID, limit)
+		out := make([]HistoryItem, 0, len(revWithScores))
+		for _, entry := range revWithScores {
+			seq := 0
+			if entry.Question.SeqNum != nil {
+				seq = int(*entry.Question.SeqNum)
+			}
+			var myScore *float64
+			if userID != "" {
+				if sc, ok := entry.Scores[userID]; ok {
+					v := sc
 					myScore = &v
-					break
 				}
 			}
+			out = append(out, HistoryItem{
+				ID:             entry.Question.ID,
+				SeqNum:         seq,
+				Title:          entry.Question.Title,
+				Skill:          entry.Question.SkillKey,
+				Type:           entry.Question.QType,
+				IsSpacedReplay: entry.Question.IsSpacedReplay,
+				MyScore:        myScore,
+			})
 		}
-		out = append(out, HistoryItem{
-			ID:             r.ID,
-			SeqNum:         seq,
-			Title:          r.Title,
-			Skill:          r.SkillKey,
-			Type:           r.QType,
-			IsSpacedReplay: r.IsSpacedReplay,
-			MyScore:        myScore,
-		})
+		return out
+	}
+
+	n := min(limit, len(h.cachedHistItems))
+	out := make([]HistoryItem, n)
+	copy(out, h.cachedHistItems[:n])
+	if userID != "" {
+		for i := range out {
+			if sc, ok := h.cachedHistScores[i][userID]; ok {
+				v := sc
+				out[i].MyScore = &v
+			}
+		}
 	}
 	return out
 }

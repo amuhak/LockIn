@@ -1,5 +1,7 @@
 grind
-grind.exe
+*.exe
+*.test
+*.prof
 *.db
 *.db-wal
 *.db-shm

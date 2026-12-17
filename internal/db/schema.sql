@@ -195,3 +195,10 @@ CREATE TABLE IF NOT EXISTS settings (
     key   TEXT PRIMARY KEY,
     value TEXT NOT NULL
 );
+
+-- Hot-path query indexes
+CREATE INDEX IF NOT EXISTS idx_sessions_user ON sessions(user_id);
+CREATE INDEX IF NOT EXISTS idx_questions_room_status ON questions(room_id, status, id);
+CREATE INDEX IF NOT EXISTS idx_questions_room_seq ON questions(room_id, seq_num);
+CREATE INDEX IF NOT EXISTS idx_clarify_q_id ON clarify_messages(question_id, id);
+CREATE INDEX IF NOT EXISTS idx_directives_room_active ON directives(room_id, active);

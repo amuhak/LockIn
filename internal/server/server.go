@@ -21,6 +21,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 	"unicode/utf8"
 
@@ -956,13 +957,21 @@ func acceptsGzip(r *http.Request) bool {
 	return strings.Contains(ae, "gzip")
 }
 
+var gzipWriterPool = sync.Pool{
+	New: func() any {
+		return gzip.NewWriter(io.Discard)
+	},
+}
+
 func gzipCompress(raw []byte) ([]byte, bool) {
 	var buf bytes.Buffer
-	gw := gzip.NewWriter(&buf)
-	if _, err := gw.Write(raw); err != nil {
-		return nil, false
-	}
-	if err := gw.Close(); err != nil {
+	gw := gzipWriterPool.Get().(*gzip.Writer)
+	gw.Reset(&buf)
+	_, wErr := gw.Write(raw)
+	cErr := gw.Close()
+	gw.Reset(io.Discard)
+	gzipWriterPool.Put(gw)
+	if wErr != nil || cErr != nil {
 		return nil, false
 	}
 	return buf.Bytes(), true
