@@ -767,7 +767,9 @@ func TestHubWaitPriorityFullOrderAndEngineWork(t *testing.T) {
 	if err != nil || w3.Event != "source_added" || w3.SourceAdded == nil {
 		t.Fatalf("expected priority 3 source_added, got %+v (err=%v)", w3, err)
 	}
-	if w3.SourceAdded.SourceID != "src_1" || w3.SourceAdded.DownloadTextURL != "/sources/src_1?format=text" {
+	if w3.SourceAdded.SourceID != "src_1" ||
+		w3.SourceAdded.DownloadTextURL != "/api/r/default/sources/src_1?format=text" ||
+		w3.SourceAdded.DownloadRawURL != "/api/r/default/sources/src_1" {
 		t.Fatalf("unexpected SourceWaitContext: %+v", w3.SourceAdded)
 	}
 

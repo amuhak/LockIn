@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"math"
 	"math/rand/v2"
+	"net/url"
 	"slices"
 	"sort"
 	"strings"
@@ -219,6 +220,7 @@ type SourceWaitContext struct {
 	Tag             string `json:"tag"`
 	UploadedBy      string `json:"uploaded_by"`
 	DownloadTextURL string `json:"download_text_url"`
+	DownloadRawURL  string `json:"download_raw_url"`
 }
 
 // WaitResult is the JSON response returned by GET /api/r/{id}/wait.
@@ -235,6 +237,19 @@ type WaitResult struct {
 	RecentTitles   []string            `json:"recent_titles,omitempty"`
 	SuggestedSkill string              `json:"suggested_skill,omitempty"`
 	SuggestedDiff  int                 `json:"suggested_difficulty,omitempty"`
+
+	// dequeuedSource is the queued source a source_added result consumed, kept so an
+	// undelivered response can be re-queued via RequeueUndelivered.
+	dequeuedSource *db.SourceRow
+}
+
+// AgentSourceBrief lists an approved, enabled library source in GET /state.
+type AgentSourceBrief struct {
+	ID              string `json:"id"`
+	Filename        string `json:"filename"`
+	Tag             string `json:"tag"`
+	DownloadTextURL string `json:"download_text_url"`
+	DownloadRawURL  string `json:"download_raw_url"`
 }
 
 // AgentQuestionBrief summarizes the current question for GET /state without full bloat.
@@ -261,6 +276,7 @@ type AgentStateSnapshot struct {
 	Skills       []db.RoomSkillRow   `json:"skills,omitempty"`
 	Directives   []UntrustedText     `json:"directives"`
 	RecentTitles []string            `json:"recent_titles"`
+	Sources      []AgentSourceBrief  `json:"approved_sources"`
 }
 
 // PushResult is returned by POST /push.
@@ -2219,6 +2235,11 @@ func (h *Hub) waitInternal(
 			h.mu.Unlock()
 			return nil, context.Canceled
 		}
+		// Never dequeue work for a caller that has already gone away.
+		if err := ctx.Err(); err != nil {
+			h.mu.Unlock()
+			return nil, err
+		}
 
 		var becameOnline bool
 		if isExternalAgent {
@@ -2295,6 +2316,22 @@ func (h *Hub) waitInternal(
 			return res, nil
 		}
 	}
+}
+
+// RequeueUndelivered returns the source consumed by a source_added result to the head
+// of the queue. Call it when the /wait response could not be delivered to the agent.
+func (h *Hub) RequeueUndelivered(res *WaitResult) {
+	if res == nil || res.dequeuedSource == nil {
+		return
+	}
+	src := *res.dequeuedSource
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if slices.ContainsFunc(h.pendingSources, func(p db.SourceRow) bool { return p.ID == src.ID }) {
+		return
+	}
+	h.pendingSources = append([]db.SourceRow{src}, h.pendingSources...)
+	h.notifyWaitersLocked()
 }
 
 func (h *Hub) makeNoopWaitLocked() *WaitResult {
@@ -2397,16 +2434,19 @@ func (h *Hub) checkPendingWaitWorkFilteredLocked(includeClarifyAndGrade, include
 		if uploadedBy == "" && src.UploadedBy != nil {
 			uploadedBy = *src.UploadedBy
 		}
+		textURL, rawURL := h.sourceDownloadURLs(src.ID)
 		return &WaitResult{
-			Event:       "source_added",
-			BufferCount: buf,
-			RoomState:   h.room.State,
+			Event:          "source_added",
+			BufferCount:    buf,
+			RoomState:      h.room.State,
+			dequeuedSource: &src,
 			SourceAdded: &SourceWaitContext{
 				SourceID:        src.ID,
-				Filename:        src.Filename,
-				Tag:             src.Tag,
-				UploadedBy:      uploadedBy,
-				DownloadTextURL: "/sources/" + src.ID + "?format=text",
+				Filename:        wrapUntrustedField("source_filename", src.Filename),
+				Tag:             wrapUntrustedField("source_tag", src.Tag),
+				UploadedBy:      wrapUntrustedField("source_uploaded_by", uploadedBy),
+				DownloadTextURL: textURL,
+				DownloadRawURL:  rawURL,
 			},
 		}, true
 	}
@@ -2440,6 +2480,21 @@ func (h *Hub) checkPendingWaitWorkFilteredLocked(includeClarifyAndGrade, include
 	}
 
 	return nil, false
+}
+
+// wrapUntrustedField frames a non-empty user-supplied string for agents; empty stays empty.
+func wrapUntrustedField(label, v string) string {
+	if v == "" {
+		return ""
+	}
+	return agent.WrapUntrusted(label, v)
+}
+
+// sourceDownloadURLs returns server-root-relative URLs for the extracted Markdown
+// (?format=text) and raw uploaded file of sourceID in this room.
+func (h *Hub) sourceDownloadURLs(sourceID string) (textURL, rawURL string) {
+	rawURL = "/api/r/" + url.PathEscape(h.cfg.RoomID) + "/sources/" + url.PathEscape(sourceID)
+	return rawURL + "?format=text", rawURL
 }
 
 func (h *Hub) activeUserIDsLocked() []string {
@@ -2478,6 +2533,7 @@ func (h *Hub) GetAgentState() AgentStateSnapshot {
 	due, _ := h.db.CountDueReviews(h.cfg.RoomID, curSeq)
 	masteryRows, _ := h.db.ListRoomMastery(h.cfg.RoomID)
 	skills, _ := h.db.ListRoomSkills(h.cfg.RoomID)
+	sources := h.approvedSourcesLocked()
 
 	var brief *AgentQuestionBrief
 	if h.currentRow != nil {
@@ -2508,7 +2564,28 @@ func (h *Hub) GetAgentState() AgentStateSnapshot {
 		Skills:       skills,
 		Directives:   h.wrappedDirectivesLocked(),
 		RecentTitles: h.recentTitlesLocked(12),
+		Sources:      sources,
 	}
+}
+
+// approvedSourcesLocked lists host-approved, enabled library sources for GET /state.
+func (h *Hub) approvedSourcesLocked() []AgentSourceBrief {
+	rows, _ := h.db.ListRoomSources(h.cfg.RoomID)
+	out := make([]AgentSourceBrief, 0, len(rows))
+	for _, src := range rows {
+		if !src.Approved || !src.Enabled {
+			continue
+		}
+		textURL, rawURL := h.sourceDownloadURLs(src.ID)
+		out = append(out, AgentSourceBrief{
+			ID:              src.ID,
+			Filename:        wrapUntrustedField("source_filename", src.Filename),
+			Tag:             wrapUntrustedField("source_tag", src.Tag),
+			DownloadTextURL: textURL,
+			DownloadRawURL:  rawURL,
+		})
+	}
+	return out
 }
 
 // Snapshot returns the player-safe PublicRoomState for userID (answers stripped unless REVEALED).

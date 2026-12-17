@@ -521,7 +521,7 @@ func TestClarifyRequestAndGradeRequest(t *testing.T) {
 	var gradeSawVerifier atomic.Bool
 
 	genSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		t.Errorf("expected clarify and grade to route to Verifier in hybrid mode, not LLM")
+		t.Errorf("expected clarify and grade to route to Verifier, not LLM")
 		http.Error(w, "unexpected generator call", http.StatusInternalServerError)
 	}))
 	defer genSrv.Close()
@@ -557,7 +557,8 @@ func TestClarifyRequestAndGradeRequest(t *testing.T) {
 	}))
 	defer verSrv.Close()
 
-	database, _, h := openTestRoomEnv(t, "hybrid")
+	// api mode: the engine owns clarify/grade (hybrid leaves them to the agent).
+	database, _, h := openTestRoomEnv(t, "api")
 	uid := joinOnlinePlayer(t, h, "Clara")
 
 	// Push 1 short_answer question directly so buffer=0? Wait: we keep buffer >= 2 so engine doesn't call genSrv!

@@ -1076,7 +1076,7 @@ func (s *Server) handleMeta(w http.ResponseWriter, r *http.Request) {
 		"trust_names":           s.opts.TrustNames,
 		"me":                    snap.Me,
 		"is_host":               isHost,
-		"agent_md_url":          baseURL + "/agent.md",
+		"agent_md_url":          agent.AgentMDURL(baseURL, roomID),
 		"room_url":              baseURL + "/api/r/" + roomID,
 		"agent_prompt_template": agent.BuildAgentPrompt(baseURL, roomID, tokForPrompt),
 		"room_state":            snap,
@@ -2019,7 +2019,7 @@ func (s *Server) handleGetSource(w http.ResponseWriter, r *http.Request) {
 				Content:  c.Content,
 			})
 		}
-		md := library.FormatExtractedMarkdown(src.Filename, src.Tag, libChunks)
+		md := agent.WrapUntrusted("source:"+src.ID, library.FormatExtractedMarkdown(src.Filename, src.Tag, libChunks))
 		w.Header().Set("Content-Type", "text/markdown; charset=utf-8")
 		w.Header().Set("Cache-Control", "no-store")
 		w.WriteHeader(http.StatusOK)
@@ -2287,7 +2287,15 @@ func (s *Server) handleAgentWait(w http.ResponseWriter, r *http.Request, _ strin
 		writeErrorJSON(w, r, http.StatusInternalServerError, err.Error())
 		return
 	}
+	if r.Context().Err() != nil {
+		hub.RequeueUndelivered(res)
+		return
+	}
 	writeJSON(w, r, http.StatusOK, res)
+	// Flush to surface a dropped long-poll so a dequeued source_added is not lost.
+	if err := http.NewResponseController(w).Flush(); err != nil && !errors.Is(err, http.ErrNotSupported) {
+		hub.RequeueUndelivered(res)
+	}
 }
 
 func (s *Server) handleAgentPush(w http.ResponseWriter, r *http.Request, _ string, hub *room.Hub) {

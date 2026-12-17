@@ -1113,11 +1113,20 @@ func TestServerHostedMultiRoomSSEAndFallbackAPI(t *testing.T) {
 	_, rawMetaB := doReq(t, userClient, "GET", ts.URL+"/api/r/"+roomB.ID+"/meta", nil, nil)
 	var metaA, metaB struct {
 		AgentToken string `json:"agent_token"`
+		AgentMDURL string `json:"agent_md_url"`
 	}
 	_ = json.Unmarshal(rawMetaA, &metaA)
 	_ = json.Unmarshal(rawMetaB, &metaB)
 	if metaA.AgentToken == "" || metaB.AgentToken == "" || metaA.AgentToken == metaB.AgentToken {
 		t.Fatalf("expected distinct non-empty tokens per room, got A=%q B=%q", metaA.AgentToken, metaB.AgentToken)
+	}
+	// agent_md_url must be scoped to the room so the doc's base URL matches the prompt (#22).
+	if !strings.HasSuffix(metaA.AgentMDURL, "/agent.md?room="+roomA.ID) {
+		t.Fatalf("agent_md_url not room-scoped: %q", metaA.AgentMDURL)
+	}
+	_, rawMDA := doReq(t, &http.Client{}, "GET", metaA.AgentMDURL, nil, nil)
+	if !strings.Contains(string(rawMDA), "/api/r/"+roomA.ID+"/wait") {
+		t.Fatalf("agent.md from agent_md_url does not target room %s", roomA.ID)
 	}
 
 	// Room A token MUST be rejected on Room B
