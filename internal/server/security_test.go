@@ -1132,6 +1132,17 @@ func TestSecurity_GuestUploadBlockedAndNonHostRequiresApproval(t *testing.T) {
 	if rAgentGetApp.StatusCode != http.StatusOK || !strings.Contains(string(rawAgentText), "Congestion avoidance uses AIMD.") {
 		t.Fatalf("agent GET approved source text failed: %d %s", rAgentGetApp.StatusCode, string(rawAgentText))
 	}
+
+	// The URLs in source_added must resolve as given against the server origin (#6).
+	agentHdr := map[string]string{"Authorization": "Bearer " + metaResp.AgentToken}
+	rFollowText, rawFollowText := doReq(t, &http.Client{}, "GET", ts.URL+waitRes.SourceAdded.DownloadTextURL, nil, agentHdr)
+	if rFollowText.StatusCode != http.StatusOK || !strings.Contains(string(rawFollowText), "Congestion avoidance uses AIMD.") {
+		t.Fatalf("following download_text_url %q failed: %d %s", waitRes.SourceAdded.DownloadTextURL, rFollowText.StatusCode, string(rawFollowText))
+	}
+	rFollowRaw, rawFollowRaw := doReq(t, &http.Client{}, "GET", ts.URL+waitRes.SourceAdded.DownloadRawURL, nil, agentHdr)
+	if rFollowRaw.StatusCode != http.StatusOK || string(rawFollowRaw) != "# Lecture 4\nCongestion avoidance uses AIMD." {
+		t.Fatalf("following download_raw_url %q failed: %d %s", waitRes.SourceAdded.DownloadRawURL, rFollowRaw.StatusCode, string(rawFollowRaw))
+	}
 }
 
 func TestSecurity_HostedInviteCodeAndGuestDisabledRoom(t *testing.T) {

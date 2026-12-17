@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"math"
 	"math/rand/v2"
+	"net/url"
 	"slices"
 	"sort"
 	"strings"
@@ -219,6 +220,7 @@ type SourceWaitContext struct {
 	Tag             string `json:"tag"`
 	UploadedBy      string `json:"uploaded_by"`
 	DownloadTextURL string `json:"download_text_url"`
+	DownloadRawURL  string `json:"download_raw_url"`
 }
 
 // WaitResult is the JSON response returned by GET /api/r/{id}/wait.
@@ -2397,6 +2399,7 @@ func (h *Hub) checkPendingWaitWorkFilteredLocked(includeClarifyAndGrade, include
 		if uploadedBy == "" && src.UploadedBy != nil {
 			uploadedBy = *src.UploadedBy
 		}
+		textURL, rawURL := h.sourceDownloadURLs(src.ID)
 		return &WaitResult{
 			Event:       "source_added",
 			BufferCount: buf,
@@ -2406,7 +2409,8 @@ func (h *Hub) checkPendingWaitWorkFilteredLocked(includeClarifyAndGrade, include
 				Filename:        src.Filename,
 				Tag:             src.Tag,
 				UploadedBy:      uploadedBy,
-				DownloadTextURL: "/sources/" + src.ID + "?format=text",
+				DownloadTextURL: textURL,
+				DownloadRawURL:  rawURL,
 			},
 		}, true
 	}
@@ -2440,6 +2444,13 @@ func (h *Hub) checkPendingWaitWorkFilteredLocked(includeClarifyAndGrade, include
 	}
 
 	return nil, false
+}
+
+// sourceDownloadURLs returns server-root-relative URLs for the extracted Markdown
+// (?format=text) and raw uploaded file of sourceID in this room.
+func (h *Hub) sourceDownloadURLs(sourceID string) (textURL, rawURL string) {
+	rawURL = "/api/r/" + url.PathEscape(h.cfg.RoomID) + "/sources/" + url.PathEscape(sourceID)
+	return rawURL + "?format=text", rawURL
 }
 
 func (h *Hub) activeUserIDsLocked() []string {
