@@ -1133,6 +1133,17 @@ func TestSecurity_GuestUploadBlockedAndNonHostRequiresApproval(t *testing.T) {
 		t.Fatalf("agent GET approved source text failed: %d %s", rAgentGetApp.StatusCode, string(rawAgentText))
 	}
 
+	// Uploaded text and the event's user-supplied strings reach the agent framed as untrusted (#14).
+	agentText := strings.TrimSpace(string(rawAgentText))
+	if !strings.HasPrefix(agentText, "<untrusted_room_data") || !strings.HasSuffix(agentText, "</untrusted_room_data>") {
+		t.Fatalf("?format=text output not framed as untrusted: %s", agentText)
+	}
+	for field, v := range map[string]string{"filename": waitRes.SourceAdded.Filename, "tag": waitRes.SourceAdded.Tag, "uploaded_by": waitRes.SourceAdded.UploadedBy} {
+		if !strings.HasPrefix(v, "<untrusted_room_data") || !strings.HasSuffix(v, "</untrusted_room_data>") {
+			t.Fatalf("source_added.%s not framed as untrusted: %q", field, v)
+		}
+	}
+
 	// The URLs in source_added must resolve as given against the server origin (#6).
 	agentHdr := map[string]string{"Authorization": "Bearer " + metaResp.AgentToken}
 	rFollowText, rawFollowText := doReq(t, &http.Client{}, "GET", ts.URL+waitRes.SourceAdded.DownloadTextURL, nil, agentHdr)

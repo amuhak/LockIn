@@ -2442,9 +2442,9 @@ func (h *Hub) checkPendingWaitWorkFilteredLocked(includeClarifyAndGrade, include
 			dequeuedSource: &src,
 			SourceAdded: &SourceWaitContext{
 				SourceID:        src.ID,
-				Filename:        src.Filename,
-				Tag:             src.Tag,
-				UploadedBy:      uploadedBy,
+				Filename:        wrapUntrustedField("source_filename", src.Filename),
+				Tag:             wrapUntrustedField("source_tag", src.Tag),
+				UploadedBy:      wrapUntrustedField("source_uploaded_by", uploadedBy),
 				DownloadTextURL: textURL,
 				DownloadRawURL:  rawURL,
 			},
@@ -2480,6 +2480,14 @@ func (h *Hub) checkPendingWaitWorkFilteredLocked(includeClarifyAndGrade, include
 	}
 
 	return nil, false
+}
+
+// wrapUntrustedField frames a non-empty user-supplied string for agents; empty stays empty.
+func wrapUntrustedField(label, v string) string {
+	if v == "" {
+		return ""
+	}
+	return agent.WrapUntrusted(label, v)
 }
 
 // sourceDownloadURLs returns server-root-relative URLs for the extracted Markdown
@@ -2571,8 +2579,8 @@ func (h *Hub) approvedSourcesLocked() []AgentSourceBrief {
 		textURL, rawURL := h.sourceDownloadURLs(src.ID)
 		out = append(out, AgentSourceBrief{
 			ID:              src.ID,
-			Filename:        src.Filename,
-			Tag:             src.Tag,
+			Filename:        wrapUntrustedField("source_filename", src.Filename),
+			Tag:             wrapUntrustedField("source_tag", src.Tag),
 			DownloadTextURL: textURL,
 			DownloadRawURL:  rawURL,
 		})

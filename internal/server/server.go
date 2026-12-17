@@ -2018,7 +2018,7 @@ func (s *Server) handleGetSource(w http.ResponseWriter, r *http.Request) {
 				Content:  c.Content,
 			})
 		}
-		md := library.FormatExtractedMarkdown(src.Filename, src.Tag, libChunks)
+		md := agent.WrapUntrusted("source:"+src.ID, library.FormatExtractedMarkdown(src.Filename, src.Tag, libChunks))
 		w.Header().Set("Content-Type", "text/markdown; charset=utf-8")
 		w.Header().Set("Cache-Control", "no-store")
 		w.WriteHeader(http.StatusOK)
