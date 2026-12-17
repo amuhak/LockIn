@@ -47,6 +47,7 @@ const (
 	maxAPIBodyBytes   = 256 << 10
 	maxImportBytes    = 2 << 20 // 2 MiB
 	sseKeepalive      = 15 * time.Second
+	loginRateLimit    = 10 // attempts per minute, per client IP and per username
 	defaultAppVersion = "0.4.0"
 )
 
@@ -670,6 +671,13 @@ func (s *Server) handleAuthLogin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// Per-client-IP and per-username sliding windows bound online password guessing.
+	if !s.auth.AllowRate("login:ip:"+remoteIP(r), loginRateLimit, time.Minute) ||
+		!s.auth.AllowRate("login:user:"+strings.ToLower(strings.TrimSpace(req.Username)), loginRateLimit, time.Minute) {
+		writeErrorJSON(w, r, http.StatusTooManyRequests, auth.ErrRateLimited.Error())
+		return
+	}
+
 	u, err := s.auth.AuthenticatePassword(req.Username, req.Password)
 	if err != nil {
 		if errors.Is(err, auth.ErrInvalidCredentials) {
@@ -1232,8 +1240,12 @@ func (s *Server) handlePairClaim(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	targetUID, err := s.auth.ClaimPairCode(roomID, req.Code)
+	targetUID, err := s.auth.ClaimPairCodeWithLimit(roomID, req.Code, remoteIP(r))
 	if err != nil {
+		if errors.Is(err, auth.ErrRateLimited) {
+			writeErrorJSON(w, r, http.StatusTooManyRequests, err.Error())
+			return
+		}
 		writeErrorJSON(w, r, http.StatusGone, "invalid, already used, or expired pair code")
 		return
 	}
@@ -2607,6 +2619,16 @@ func requestBaseURL(r *http.Request) string {
 		host = "localhost:8080"
 	}
 	return scheme + "://" + host
+}
+
+// remoteIP returns the TCP peer IP. Forwarding headers are deliberately ignored: they are
+// client-controlled and the server has no trusted-proxy configuration.
+func remoteIP(r *http.Request) string {
+	host, _, err := net.SplitHostPort(r.RemoteAddr)
+	if err != nil {
+		host = r.RemoteAddr
+	}
+	return strings.TrimSpace(host)
 }
 
 func isLoopbackRemote(remoteAddr string) bool {
