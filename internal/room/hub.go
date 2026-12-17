@@ -1524,7 +1524,7 @@ func (h *Hub) VoteOrAdvance(userID string, force bool, spacedRep bool) error {
 	}
 
 	if spacedRep {
-		if err := h.enqueueSpacedRepLocked(); err != nil {
+		if err := h.enqueueSpacedRepLocked(true); err != nil {
 			h.mu.Unlock()
 			return err
 		}
@@ -1642,7 +1642,29 @@ func (h *Hub) activateQuestionInMemoryLocked(row *db.QuestionRow, pay *question.
 	_ = h.db.UpdateRoomState(h.cfg.RoomID, nextState, &qID, &rem)
 }
 
-func (h *Hub) enqueueSpacedRepLocked() error {
+// EnqueueSpacedReplayFallback buffers a replay of the next due spaced-repetition item as a
+// zero-cost fallback when question generation fails. Unlike the Replay button it never
+// force-activates over a REVEALED explanation (it is only promoted immediately if the room is
+// idle in WAITING_FOR_Q), and it is a no-op if a replay of that item is already queued or being
+// answered. Returns ErrNoSpacedRep if nothing is due.
+func (h *Hub) EnqueueSpacedReplayFallback() error {
+	h.mu.Lock()
+	if err := h.enqueueSpacedRepLocked(false); err != nil {
+		h.mu.Unlock()
+		return err
+	}
+	h.notifyWaitersLocked()
+	msgs := h.buildPerClientStateLocked()
+	h.mu.Unlock()
+	deliverSSE(msgs)
+	return nil
+}
+
+// enqueueSpacedRepLocked buffers a replay of the next due review item (reusing an already
+// buffered replay of the same item instead of stacking duplicates) and activates it right away
+// when the room is WAITING_FOR_Q, or when REVEALED and activateFromRevealed is set (explicit
+// user Replay action).
+func (h *Hub) enqueueSpacedRepLocked(activateFromRevealed bool) error {
 	curSeq, err := h.db.MaxQuestionSeq(h.cfg.RoomID)
 	if err != nil {
 		return err
@@ -1654,36 +1676,52 @@ func (h *Hub) enqueueSpacedRepLocked() error {
 	if origRow == nil {
 		return ErrNoSpacedRep
 	}
-
-	var origPay question.QuestionPayload
-	if err := json.Unmarshal([]byte(origRow.PayloadJSON), &origPay); err != nil {
-		return err
-	}
-	// Clear recent dedup constraint when replaying known spaced-rep item, while re-shuffling options cleanly.
-	norm, verrs := question.ValidateAndNormalize([]byte(origRow.PayloadJSON), nil, h.rng)
-	if len(verrs) > 0 {
-		return fmt.Errorf("replay normalize failed: %s", verrs[0].Error())
-	}
-
 	origID := origRow.ID
-	newID, err := h.db.InsertQuestion(&db.QuestionInput{
-		RoomID:           h.cfg.RoomID,
-		Status:           "buffered",
-		SkillKey:         norm.Skill,
-		Difficulty:       norm.Difficulty,
-		QType:            norm.QType,
-		Title:            norm.Title,
-		PayloadJSON:      string(norm.CanonicalJSON),
-		DedupSignature:   norm.DedupSignature,
-		IsSpacedReplay:   true,
-		SourceQuestionID: &origID,
-	})
+
+	isReplayOfOrig := func(r *db.QuestionRow) bool {
+		return r != nil && r.IsSpacedReplay && r.SourceQuestionID != nil && *r.SourceQuestionID == origID
+	}
+	if h.room.State != StateRevealed && h.room.State != StateWaitingForQ && isReplayOfOrig(h.currentRow) {
+		return nil // already being answered; review_schedule updates at its reveal
+	}
+
+	var replayID int64
+	buffered, err := h.db.ListQuestionsByStatus(h.cfg.RoomID, "buffered")
 	if err != nil {
 		return err
 	}
+	for i := range buffered {
+		if isReplayOfOrig(&buffered[i]) {
+			replayID = buffered[i].ID
+			break
+		}
+	}
 
-	if h.room.State == StateWaitingForQ || h.room.State == StateRevealed {
-		// Force-activate this replay right now cleanly.
+	if replayID == 0 {
+		// Clear recent dedup constraint when replaying known spaced-rep item, while re-shuffling options cleanly.
+		norm, verrs := question.ValidateAndNormalize([]byte(origRow.PayloadJSON), nil, h.rng)
+		if len(verrs) > 0 {
+			return fmt.Errorf("replay normalize failed: %s", verrs[0].Error())
+		}
+		replayID, err = h.db.InsertQuestion(&db.QuestionInput{
+			RoomID:           h.cfg.RoomID,
+			Status:           "buffered",
+			SkillKey:         norm.Skill,
+			Difficulty:       norm.Difficulty,
+			QType:            norm.QType,
+			Title:            norm.Title,
+			PayloadJSON:      string(norm.CanonicalJSON),
+			DedupSignature:   norm.DedupSignature,
+			IsSpacedReplay:   true,
+			SourceQuestionID: &origID,
+		})
+		if err != nil {
+			return err
+		}
+	}
+
+	if h.room.State == StateWaitingForQ || (h.room.State == StateRevealed && activateFromRevealed) {
+		// Activate this replay right now cleanly.
 		for _, pr := range h.players {
 			pr.hasDraft = false
 			pr.isLockedIn = false
@@ -1691,19 +1729,22 @@ func (h *Hub) enqueueSpacedRepLocked() error {
 			pr.sub = question.AnswerSubmission{}
 		}
 		h.resetClarifyPendingLocked()
-		if err := h.db.ActivateQuestion(h.cfg.RoomID, newID); err != nil {
+		if err := h.db.ActivateQuestion(h.cfg.RoomID, replayID); err != nil {
 			return err
 		}
-		row, err := h.db.GetQuestion(newID)
+		row, err := h.db.GetQuestion(replayID)
 		if err != nil {
 			return err
 		}
-		h.activateQuestionInMemoryLocked(row, norm.Payload)
+		var pay question.QuestionPayload
+		if err := json.Unmarshal([]byte(row.PayloadJSON), &pay); err != nil {
+			return fmt.Errorf("corrupt replay payload: %w", err)
+		}
+		h.activateQuestionInMemoryLocked(row, &pay)
 		h.dbCacheValid = false
 		return nil
 	}
 	h.dbCacheValid = false
-	_ = origPay
 	return nil
 }
 

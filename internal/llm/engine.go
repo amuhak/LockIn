@@ -344,14 +344,18 @@ func (e *Engine) generateAndPushQuestion(
 		SourceChunks: chunksPrompt,
 	})
 
-	for attempt := 0; attempt < maxGenerationAttempts; attempt++ {
+	// genErr records a transport/API failure (after the client's own retries); like exhausted
+	// validation retries it routes to the spaced-replay fallback below instead of returning early.
+	var genErr error
+	for attempt := 0; attempt < maxGenerationAttempts && genErr == nil; attempt++ {
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
 
 		rawJSON, _, err := e.client.ChatCompletionJSON(ctx, roomID, cfg.LLM, messages, 0.7, 1600)
 		if err != nil {
-			return err
+			genErr = err
+			continue
 		}
 
 		norm, verrs := question.ValidateAndNormalize(rawJSON, recentDedup, nil)
@@ -363,7 +367,8 @@ func (e *Engine) generateAndPushQuestion(
 		if norm.QType == "single" || norm.QType == "multiple" {
 			verified, hint, vErr := verifyChoiceQuestion(ctx, e.client, roomID, pickVerifierOrLLM(cfg), norm.Payload)
 			if vErr != nil {
-				return vErr
+				genErr = vErr
+				continue
 			}
 			if !verified {
 				messages = appendRetryFeedback(messages, string(rawJSON), hint)
@@ -385,11 +390,16 @@ func (e *Engine) generateAndPushQuestion(
 		return pushErr
 	}
 
-	// Exhausted generation retries; fall back once to zero-cost spaced-rep replay if due.
-	if err := h.VoteOrAdvance("", false, true); err != nil && !errors.Is(err, room.ErrNoSpacedRep) {
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	// Generation failed (retries exhausted or LLM unreachable): fall back once to a zero-cost
+	// spaced-rep replay if one is due. This only enqueues (deduplicated); it never pulls a
+	// REVEALED room off its explanation or bypasses votes / pending Ask Why.
+	if err := h.EnqueueSpacedReplayFallback(); err != nil && !errors.Is(err, room.ErrNoSpacedRep) {
 		return err
 	}
-	return nil
+	return genErr
 }
 
 func (e *Engine) loadRecentQuestionContext(roomID string, waitTitles []string) ([]string, []question.DedupRecord) {
