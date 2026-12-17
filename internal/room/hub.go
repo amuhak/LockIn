@@ -36,6 +36,8 @@ const (
 	defaultGradingTimeout      = 30 * time.Second
 	defaultTickInterval        = 1 * time.Second
 	defaultClarifyTimeout      = 60 * time.Second
+	defaultDisconnectGrace     = 15 * time.Second
+	defaultLongQuestionGrace   = 60 * time.Second
 	directiveRateWindow        = 1 * time.Minute
 	directiveRateMax           = 5
 )
@@ -69,6 +71,8 @@ type Config struct {
 	GradingTimeout      time.Duration
 	TickInterval        time.Duration
 	ClarifyTimeout      time.Duration // how long an unanswered Ask Why blocks vote-to-next (default 60s)
+	DisconnectGrace     time.Duration // dropped SSE stream counts as idle only after this (default 15s; <0 disables)
+	LongQuestionGrace   time.Duration // extra blur grace on numeric/short_answer while ACTIVE (default 60s; <0 disables)
 	RNG                 *rand.Rand
 	NowFunc             func() time.Time
 	OnUserActivity      func(roomID string)
@@ -306,6 +310,9 @@ type playerRuntime struct {
 	isLockedIn  bool
 	votedNext   bool
 	sub         question.AnswerSubmission
+
+	offlineAt time.Time // when the last SSE stream dropped (zero once DisconnectGrace has been processed)
+	blurredAt time.Time // when the player last reported blur
 }
 
 // Hub owns the live in-memory coordination for a single study room backed by SQLite.
@@ -380,6 +387,18 @@ func NewHub(database *db.DB, cfg Config) (*Hub, error) {
 	}
 	if cfg.ClarifyTimeout <= 0 {
 		cfg.ClarifyTimeout = defaultClarifyTimeout
+	}
+	switch {
+	case cfg.DisconnectGrace == 0:
+		cfg.DisconnectGrace = defaultDisconnectGrace
+	case cfg.DisconnectGrace < 0:
+		cfg.DisconnectGrace = 0
+	}
+	switch {
+	case cfg.LongQuestionGrace == 0:
+		cfg.LongQuestionGrace = defaultLongQuestionGrace
+	case cfg.LongQuestionGrace < 0:
+		cfg.LongQuestionGrace = 0
 	}
 	rng := cfg.RNG
 	if rng == nil {
@@ -532,6 +551,14 @@ func (h *Hub) onTick() {
 	if h.brainOnline && !h.lastAgentHB.IsZero() && h.now().Sub(h.lastAgentHB) > h.cfg.BrainOfflineAfter {
 		h.brainOnline = false
 		if !h.engineOnline {
+			changed = true
+		}
+	}
+
+	// Disconnect grace expired: the player now counts as idle (pause/vote re-evaluated below).
+	for _, p := range h.players {
+		if !p.online && !p.offlineAt.IsZero() && h.now().Sub(p.offlineAt) >= h.cfg.DisconnectGrace {
+			p.offlineAt = time.Time{}
 			changed = true
 		}
 	}
@@ -696,11 +723,22 @@ func (h *Hub) TargetRecommendation() mastery.TargetRecommendation {
 
 func (h *Hub) isEffectivelyIdleLocked(p *playerRuntime) bool {
 	if !p.online {
-		return true
+		// A dropped SSE stream (page refresh, network blip) only counts after DisconnectGrace.
+		if p.offlineAt.IsZero() || h.now().Sub(p.offlineAt) >= h.cfg.DisconnectGrace {
+			return true
+		}
 	}
 	if h.room.State == StateActive {
 		// Smart idle: connected player who has saved a draft or locked in is never marked idle mid-round.
-		return p.blurred && !p.hasDraft && !p.isLockedIn
+		if !p.blurred || p.hasDraft || p.isLockedIn {
+			return false
+		}
+		// Extended grace on long numeric/short_answer questions (alt-tab to a calculator/notes).
+		if h.currentPay != nil && (h.currentPay.Type == "numeric" || h.currentPay.Type == "short_answer") &&
+			!p.blurredAt.IsZero() && h.now().Sub(p.blurredAt) < h.cfg.LongQuestionGrace {
+			return false
+		}
+		return true
 	}
 	return p.blurred
 }
@@ -708,7 +746,7 @@ func (h *Hub) isEffectivelyIdleLocked(p *playerRuntime) bool {
 func (h *Hub) activeConnectedCountLocked() int {
 	n := 0
 	for _, p := range h.players {
-		if p.online && !h.isEffectivelyIdleLocked(p) {
+		if !h.isEffectivelyIdleLocked(p) {
 			n++
 		}
 	}
@@ -946,7 +984,7 @@ func (h *Hub) UnsubscribeSSE(c *SSEClient) {
 			}
 			if pr.sseConns == 0 {
 				pr.online = false
-				pr.blurred = true
+				pr.offlineAt = h.now()
 				switch h.room.State {
 				case StateActive:
 					if h.activeConnectedCountLocked() == 0 {
@@ -987,6 +1025,9 @@ func (h *Hub) SetPresence(userID string, focused bool) {
 	prevState := h.room.State
 
 	pr.online = true
+	if !focused && !pr.blurred {
+		pr.blurredAt = h.now()
+	}
 	pr.blurred = !focused
 
 	switch h.room.State {
@@ -2658,8 +2699,8 @@ func (h *Hub) checkPendingWaitWorkFilteredLocked(includeClarifyAndGrade, include
 		}, true
 	}
 
-	// Priority 5: Low question buffer (< 2).
-	if buf < 2 {
+	// Priority 5: Low question buffer (< 2); not while PAUSED (nobody is active to answer).
+	if buf < 2 && h.room.State != StatePaused {
 		skill, diff := h.suggestTargetLocked(masteryRows)
 		return &WaitResult{
 			Event:          "need_question",

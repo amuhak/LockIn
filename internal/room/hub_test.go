@@ -87,7 +87,8 @@ func sampleMCQ(title, skill, prompt string) []byte {
 
 func TestHubStateMachinePauseResumeAndTimerReveal(t *testing.T) {
 	_, hub := openTestHub(t, Config{
-		TickInterval: 40 * time.Millisecond,
+		TickInterval:    40 * time.Millisecond,
+		DisconnectGrace: -1, // pause on the last disconnect immediately (grace covered in idle_grace_test.go)
 	})
 
 	snap := hub.Snapshot("")
