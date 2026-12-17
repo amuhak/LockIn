@@ -53,18 +53,32 @@ func TestHybridEngineLeavesClarifyAndGradeToAgent(t *testing.T) {
 	if err := h.LockIn(uid, room.AnswerInput{QuestionID: first.ID, Text: "Additive increase, multiplicative decrease."}); err != nil {
 		t.Fatalf("LockIn: %v", err)
 	}
+	time.Sleep(400 * time.Millisecond)
+
+	if n := llmCalls.Load(); n != 0 {
+		t.Fatalf("engine made %d model calls for grading in hybrid mode", n)
+	}
+	if st := h.Snapshot(uid); st.State != room.StateGrading {
+		t.Fatalf("engine graded the short answer in hybrid mode (state=%s)", st.State)
+	}
+	res, err := h.Wait(context.Background(), 100*time.Millisecond)
+	if err != nil || res.Event != "grade_request" {
+		t.Fatalf("expected grade_request left for the agent, got %+v (err=%v)", res, err)
+	}
+
+	// The agent grades; Ask Why is only allowed once the question is revealed.
+	if err := h.SubmitGrades(first.ID, []room.GradeSubmissionInput{{UserID: uid, Score: 1}}); err != nil {
+		t.Fatalf("SubmitGrades: %v", err)
+	}
 	if _, err := h.PostClarify(uid, first.ID, "Why does this converge?", false); err != nil {
 		t.Fatalf("PostClarify: %v", err)
 	}
 	time.Sleep(400 * time.Millisecond)
 
 	if n := llmCalls.Load(); n != 0 {
-		t.Fatalf("engine made %d model calls for clarify/grade in hybrid mode", n)
+		t.Fatalf("engine made %d model calls for clarify in hybrid mode", n)
 	}
-	if st := h.Snapshot(uid); st.State != room.StateGrading {
-		t.Fatalf("engine graded the short answer in hybrid mode (state=%s)", st.State)
-	}
-	res, err := h.Wait(context.Background(), 100*time.Millisecond)
+	res, err = h.Wait(context.Background(), 100*time.Millisecond)
 	if err != nil || res.Event != "clarify_request" {
 		t.Fatalf("expected clarify_request left for the agent, got %+v (err=%v)", res, err)
 	}

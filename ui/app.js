@@ -1527,9 +1527,9 @@
     const qType = String(q.type || q.q_type || 'single').toLowerCase();
 
     // Self-grade bar for ungraded short_answer or when backend signals self_grade_required
+    // Server accepts self-grade only once, for the caller's own ungraded short_answer.
     const needsSelfGrade = Boolean(
-      (state && state.self_grade_required) ||
-      (qType === 'short_answer' && mySub && (mySub.score === null || mySub.score === undefined))
+      qType === 'short_answer' && mySub && (mySub.score === null || mySub.score === undefined)
     );
     dom.selfGradeBar.hidden = !needsSelfGrade;
     dom.selfGradeGroup.querySelectorAll('button').forEach((b) => { b.disabled = false; });
@@ -1635,7 +1635,7 @@
         ? ('BRAIN OFFLINE — ' + spacedDue + ' SPACED-REP ITEM(S) DUE FOR ZERO-COST REPLAY.')
         : 'BRAIN OFFLINE — NO RECENT HEARTBEAT. SPACED-REP REPLAY AVAILABLE WHEN ITEMS ARE DUE.';
       dom.btnPlaySpacedRep.hidden = false;
-      dom.btnFallbackApi.hidden = !hasFallback;
+      dom.btnFallbackApi.hidden = !hasFallback || !isRoomHost();
     } else {
       dom.brainOfflineWarn.hidden = true;
       dom.btnFallbackApi.hidden = true;
@@ -2052,6 +2052,8 @@
     const quotaBytes = (res && res.quota_bytes) ? Number(res.quota_bytes) : (100 * 1024 * 1024);
 
     dom.railSourcesCount.textContent = items.length + ' SOURCES';
+    dom.btnImportPack.hidden = !isRoomHost();
+
     dom.sourcesQuotaText.textContent = 'USED ' + formatBytes(usedBytes) + ' / ' + formatBytes(quotaBytes);
     const pct = Math.min(100, Math.max(0, quotaBytes > 0 ? (usedBytes / quotaBytes) * 100 : 0));
     dom.sourcesQuotaFill.style.width = pct.toFixed(1) + '%';
@@ -2062,6 +2064,9 @@
       : false;
     const isGuestBlocked = Boolean(me && String(me.role || '').toLowerCase() === 'guest' && !allowGuestUploads);
     dom.sourcesGuestNote.hidden = !isGuestBlocked;
+    // Guests may steer only when the host allows guest contributions (server enforces the same).
+    dom.directiveInput.disabled = isGuestBlocked;
+    document.querySelectorAll('[data-directive-chip]').forEach((chip) => { chip.disabled = isGuestBlocked; });
     dom.sourcesUploadWrap.hidden = isGuestBlocked;
 
     dom.sourcesList.textContent = '';
