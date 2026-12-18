@@ -3466,18 +3466,24 @@ func (h *Hub) buildPerClientStateLocked() []sseDispatch {
 type stateWireShared struct {
 	PublicRoomState
 	Me           *UserView       `json:"me,omitempty"`
+	IsHost       *bool           `json:"is_host,omitempty"`
+	CanUpload    *bool           `json:"can_upload,omitempty"`
+	CanSteer     *bool           `json:"can_steer,omitempty"`
 	MySubmission *SubmissionView `json:"my_submission,omitempty"`
 	History      []HistoryItem   `json:"history,omitempty"`
 }
 
 type stateWirePersonal struct {
 	Me           *UserView       `json:"me,omitempty"`
+	IsHost       bool            `json:"is_host"`
+	CanUpload    bool            `json:"can_upload"`
+	CanSteer     bool            `json:"can_steer"`
 	MySubmission *SubmissionView `json:"my_submission,omitempty"`
 	History      []HistoryItem   `json:"history"`
 }
 
 // buildAllClientStatesLocked marshals the shared snapshot once and splices a small per-user
-// section (me, my_submission, history scores) onto it for each subscriber. The result is
+// section (me, capabilities, my_submission, history scores) onto it for each subscriber. The result is
 // byte-equivalent (modulo key order) to marshaling a personalized PublicRoomState.
 func (h *Hub) buildAllClientStatesLocked() []sseDispatch {
 	if len(h.sseSubs) == 0 {
@@ -3495,7 +3501,7 @@ func (h *Hub) buildAllClientStatesLocked() []sseDispatch {
 		data, ok := perUser[client.userID]
 		if !ok {
 			st := h.personalizeSharedStateLocked(sb, client.userID)
-			personal, _ := json.Marshal(stateWirePersonal{Me: st.Me, MySubmission: st.MySubmission, History: st.History})
+			personal, _ := json.Marshal(stateWirePersonal{Me: st.Me, IsHost: st.IsHost, CanUpload: st.CanUpload, CanSteer: st.CanSteer, MySubmission: st.MySubmission, History: st.History})
 			data = make([]byte, 0, len(shared)+len(personal))
 			data = append(data, shared...)
 			data = append(data, ',')
