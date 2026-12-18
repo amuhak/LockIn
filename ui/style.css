@@ -1392,6 +1392,13 @@ code, pre {
   gap: 5px;
 }
 
+.rams-field-hint {
+  font-size: 12px;
+  line-height: 1.45;
+  color: var(--fg-dim);
+  min-height: 2.9em;
+}
+
 .rams-field-wide {
   grid-column: 1 / -1;
 }

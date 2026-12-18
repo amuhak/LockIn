@@ -152,20 +152,22 @@
                 <input type="text" id="create-room-title" maxlength="80" placeholder="e.g. CS 3251 Midterm Cram" required />
               </label>
               <label class="rams-field">
-                <span class="micro">BRAIN MODE</span>
-                <select id="create-room-brain">
-                  <option value="agent">agent</option>
-                  <option value="api">api</option>
-                  <option value="hybrid">hybrid</option>
+                <span class="micro">WHO WRITES THE QUESTIONS</span>
+                <select id="create-room-brain" aria-describedby="create-room-brain-hint">
+                  <option value="api">Built-in AI</option>
+                  <option value="agent">Your coding agent</option>
+                  <option value="hybrid">Built-in AI + your coding agent</option>
                 </select>
+                <span class="rams-field-hint" id="create-room-brain-hint"></span>
               </label>
               <label class="rams-field">
-                <span class="micro">TARGET POLICY</span>
-                <select id="create-room-policy">
-                  <option value="weakest_active">weakest_active</option>
-                  <option value="rotating_focus">rotating_focus</option>
-                  <option value="group_average">group_average</option>
+                <span class="micro">WHAT TO PRACTICE NEXT</span>
+                <select id="create-room-policy" aria-describedby="create-room-policy-hint">
+                  <option value="weakest_active">Weakest skill in the room</option>
+                  <option value="rotating_focus">Take turns</option>
+                  <option value="group_average">Lowest group average</option>
                 </select>
+                <span class="rams-field-hint" id="create-room-policy-hint"></span>
               </label>
               <div class="rams-check-row rams-field-wide">
                 <label class="rams-check">
