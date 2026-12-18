@@ -1594,29 +1594,26 @@ func (h *Hub) revealCurrentLocked() error {
 
 	if h.currentPay.Type == "short_answer" {
 		nonEmpty := 0
+		var misses []db.RevealGrade
+		missNote := fmt.Sprintf("missed '%s'", h.currentRow.Title)
 		for _, sub := range subs {
 			var ans question.AnswerSubmission
 			_ = json.Unmarshal([]byte(sub.AnswerJSON), &ans)
 			if strings.TrimSpace(ans.Text) == "" {
-				sc := 0.0
-				fb := "No answer submitted"
-				if err := h.db.UpsertSubmission(&db.SubmissionInput{
-					QuestionID: qID,
+				misses = append(misses, db.RevealGrade{
 					UserID:     sub.UserID,
 					AnswerJSON: sub.AnswerJSON,
 					IsLockedIn: sub.IsLockedIn,
-					Score:      &sc,
-					Feedback:   &fb,
-				}); err != nil {
-					return err
-				}
-				missNote := fmt.Sprintf("missed '%s'", h.currentRow.Title)
-				if err := h.db.UpdateUserSkillMastery(sub.UserID, h.cfg.RoomID, h.currentRow.SkillKey, sc, missNote); err != nil {
-					return err
-				}
+					Score:      0,
+					Feedback:   "No answer submitted",
+					MissNote:   missNote,
+				})
 			} else {
 				nonEmpty++
 			}
+		}
+		if err := h.db.ApplyRevealGrades(h.cfg.RoomID, h.currentRow.SkillKey, qID, misses); err != nil {
+			return err
 		}
 
 		if question.NeedsAsyncGrading(h.currentPay) && nonEmpty > 0 {
@@ -1636,33 +1633,30 @@ func (h *Hub) revealCurrentLocked() error {
 		return h.finalizeRevealLocked(qID)
 	}
 
-	// Deterministic grading for single, multiple, numeric, and ordering.
+	// Deterministic grading for single, multiple, numeric, and ordering. All writes go in one
+	// transaction: per-player commits (each an fsync) made a 1000-player reveal take ~1s.
+	grades := make([]db.RevealGrade, 0, len(subs))
 	for _, sub := range subs {
 		score, feedback, gErr := question.Grade(h.currentPay, []byte(sub.AnswerJSON))
 		if gErr != nil {
 			score = 0
 			feedback = gErr.Error()
 		}
-		sc := score
-		fb := feedback
-		if err := h.db.UpsertSubmission(&db.SubmissionInput{
-			QuestionID: qID,
-			UserID:     sub.UserID,
-			AnswerJSON: sub.AnswerJSON,
-			IsLockedIn: sub.IsLockedIn,
-			Score:      &sc,
-			Feedback:   &fb,
-		}); err != nil {
-			return err
-		}
-
 		missNote := ""
 		if score < 1.0 {
 			missNote = fmt.Sprintf("missed '%s'", h.currentRow.Title)
 		}
-		if err := h.db.UpdateUserSkillMastery(sub.UserID, h.cfg.RoomID, h.currentRow.SkillKey, score, missNote); err != nil {
-			return err
-		}
+		grades = append(grades, db.RevealGrade{
+			UserID:     sub.UserID,
+			AnswerJSON: sub.AnswerJSON,
+			IsLockedIn: sub.IsLockedIn,
+			Score:      score,
+			Feedback:   feedback,
+			MissNote:   missNote,
+		})
+	}
+	if err := h.db.ApplyRevealGrades(h.cfg.RoomID, h.currentRow.SkillKey, qID, grades); err != nil {
+		return err
 	}
 
 	return h.finalizeRevealLocked(qID)
@@ -1784,10 +1778,16 @@ func (h *Hub) SubmitGrades(qID int64, grades []GradeSubmissionInput) error {
 
 	// Late agent grades must not override (or double-count mastery on top of) a learner's self-grade.
 	selfGraded := make(map[string]bool)
+	// hadScore tracks submissions that already carry a score (from the reveal, an earlier grade
+	// call, or earlier in this one): re-grading them must replace, not stack on, the old mastery step.
+	hadScore := make(map[string]bool)
 	if subs, err := h.db.ListSubmissionsForQuestion(qID); err == nil {
 		for _, sub := range subs {
-			if sub.Score != nil && sub.Feedback != nil && *sub.Feedback == selfGradedFeedback {
-				selfGraded[sub.UserID] = true
+			if sub.Score != nil {
+				hadScore[sub.UserID] = true
+				if sub.Feedback != nil && *sub.Feedback == selfGradedFeedback {
+					selfGraded[sub.UserID] = true
+				}
 			}
 		}
 	}
@@ -1805,14 +1805,24 @@ func (h *Hub) SubmitGrades(qID int64, grades []GradeSubmissionInput) error {
 			}
 			return err
 		}
-		missNote := ""
-		if g.Score < 1.0 {
-			missNote = fmt.Sprintf("missed '%s'", qRow.Title)
+		if hadScore[uid] {
+			// Idempotent re-grade (#29): recompute mastery from the stored scores instead of
+			// applying a second EMA step for the same submission.
+			if err := h.db.RebuildUserSkillMastery(uid, h.cfg.RoomID, qRow.SkillKey); err != nil {
+				h.mu.Unlock()
+				return err
+			}
+		} else {
+			missNote := ""
+			if g.Score < 1.0 {
+				missNote = fmt.Sprintf("missed '%s'", qRow.Title)
+			}
+			if err := h.db.UpdateUserSkillMastery(uid, h.cfg.RoomID, qRow.SkillKey, g.Score, missNote); err != nil {
+				h.mu.Unlock()
+				return err
+			}
 		}
-		if err := h.db.UpdateUserSkillMastery(uid, h.cfg.RoomID, qRow.SkillKey, g.Score, missNote); err != nil {
-			h.mu.Unlock()
-			return err
-		}
+		hadScore[uid] = true
 		h.updateReviewScheduleLocked(qID, seq, qRow.IsSpacedReplay, qRow.SourceQuestionID, g.Score)
 	}
 
