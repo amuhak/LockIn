@@ -1979,12 +1979,11 @@ code, pre {
     font-size: 11px;
   }
 
-  /* Locked state's four labels (~375px) must fit one line at 360px: tighten type and padding, never wrap (#64). */
+  /* Locked state's four labels (~375px) must fit one line at 360px: tighten tracking and padding, keep 11px, never wrap (#64). */
   @media (max-width: 380px) {
     .rams-act {
-      font-size: 10px;
       letter-spacing: 0.04em;
-      padding: 14px 4px;
+      padding: 14px 3px;
     }
   }
 
@@ -2135,7 +2134,7 @@ a:focus-visible,
 .rams-latex-scope,
 .rams-scope {
   scrollbar-width: thin;
-  scrollbar-color: var(--rule-heavy) var(--bg-recess);
+  scrollbar-color: var(--fg-mute) var(--bg-recess);
 }
 
 .rams-latex-scope::-webkit-scrollbar,
@@ -2151,11 +2150,11 @@ a:focus-visible,
 
 .rams-latex-scope::-webkit-scrollbar-thumb,
 .rams-scope::-webkit-scrollbar-thumb {
-  background: var(--rule-heavy);
+  background: var(--fg-mute);
   border: 2px solid var(--bg-recess);
 }
 
 .rams-latex-scope::-webkit-scrollbar-thumb:hover,
 .rams-scope::-webkit-scrollbar-thumb:hover {
-  background: var(--fg-mute);
+  background: var(--fg-dim);
 }
