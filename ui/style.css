@@ -1957,6 +1957,54 @@ code, pre {
   color: var(--warn);
 }
 
+.rams-upload-list {
+  margin-top: 8px;
+  max-height: 260px;
+  overflow-y: auto;
+  border: 1px solid var(--rule);
+}
+
+.rams-upload-row {
+  display: flex;
+  justify-content: space-between;
+  align-items: baseline;
+  gap: 10px;
+  padding: 5px 8px;
+  border-bottom: 1px solid var(--rule);
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+}
+
+.rams-upload-row:last-child {
+  border-bottom: none;
+}
+
+.rams-upload-row.child {
+  padding-left: 22px;
+}
+
+.rams-upload-name {
+  min-width: 0;
+  flex: 1 1 auto;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--fg);
+}
+
+.rams-upload-state {
+  flex: 0 1 auto;
+  max-width: 55%;
+  text-align: right;
+  overflow-wrap: anywhere;
+  color: var(--fg-dim);
+}
+
+.rams-upload-row.st-uploading .rams-upload-state { color: var(--accent); }
+.rams-upload-row.st-done .rams-upload-state { color: var(--ok-ink); }
+.rams-upload-row.st-skipped .rams-upload-state { color: var(--warn); }
+.rams-upload-row.st-failed .rams-upload-state { color: var(--err-ink); }
+
 .rams-source-row {
   padding: 10px 0;
   border-bottom: 1px solid var(--rule);
