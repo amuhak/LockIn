@@ -99,6 +99,25 @@ func migrate(sqlDB *sql.DB) error {
 			return fmt.Errorf("db.Open: add sessions.room_scope: %w", err)
 		}
 	}
+
+	// Room setup + question settings. Existing rooms get the defaults: already started
+	// (setup_pending=0), every question type, adaptive difficulty, AI-decided timer.
+	roomCols := []struct{ name, ddl string }{
+		{"setup_pending", "INTEGER NOT NULL DEFAULT 0"},
+		{"question_types", "TEXT NOT NULL DEFAULT ''"},
+		{"difficulty", "TEXT NOT NULL DEFAULT 'adaptive'"},
+		{"timer_sec", "INTEGER NOT NULL DEFAULT 0"},
+	}
+	for _, c := range roomCols {
+		if err := sqlDB.QueryRow(`SELECT COUNT(*) FROM pragma_table_info('rooms') WHERE name = ?`, c.name).Scan(&n); err != nil {
+			return fmt.Errorf("db.Open: inspect rooms: %w", err)
+		}
+		if n == 0 {
+			if _, err := sqlDB.Exec(`ALTER TABLE rooms ADD COLUMN ` + c.name + ` ` + c.ddl); err != nil {
+				return fmt.Errorf("db.Open: add rooms.%s: %w", c.name, err)
+			}
+		}
+	}
 	return nil
 }
 

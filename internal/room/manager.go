@@ -171,6 +171,34 @@ func (m *Manager) UpdateRoomSettings(
 	return updated, nil
 }
 
+// UpdateQuestionSettings persists partial question-setting updates (allowed types, difficulty,
+// per-question timer) and applies them live to the Hub. Callers validate the values.
+func (m *Manager) UpdateQuestionSettings(roomID string, types *[]string, difficulty *string, timerSec *int) (*db.Room, error) {
+	updated, err := m.db.UpdateRoomQuestionSettings(roomID, types, difficulty, timerSec)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil, ErrNotFound
+		}
+		return nil, err
+	}
+	m.mu.RLock()
+	h := m.hubs[roomID]
+	m.mu.RUnlock()
+	if h != nil {
+		h.ApplyRoomSettings(updated)
+	}
+	return updated, nil
+}
+
+// StartRoom ends the room's setup phase (idempotent). The room's Hub is loaded if needed.
+func (m *Manager) StartRoom(roomID string) error {
+	h, err := m.GetOrLoad(roomID)
+	if err != nil {
+		return err
+	}
+	return h.Start()
+}
+
 // DeleteRoom closes and removes any active Hub for roomID, fires OnHubClose, and deletes the room from SQLite.
 func (m *Manager) DeleteRoom(roomID string) error {
 	m.mu.Lock()

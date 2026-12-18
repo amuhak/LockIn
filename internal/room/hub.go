@@ -14,6 +14,7 @@ import (
 	"net/url"
 	"slices"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -57,7 +58,31 @@ var (
 
 	// ErrAnswerLocked rejects answer changes after lock-in until the player unlocks (409).
 	ErrAnswerLocked = fmt.Errorf("%w: answer is locked in (unlock to change it)", ErrInvalidState)
+
+	// ErrRoomInSetup rejects question pushes while the host is still on the setup screen (409).
+	ErrRoomInSetup = fmt.Errorf("%w: the host is still setting up this room; questions are accepted after START", ErrInvalidState)
 )
+
+// QuestionSettings is the host-chosen question policy every brain (built-in engine or coding
+// agent) must follow. It is embedded flat into snapshots so agents and the UI read the same keys.
+type QuestionSettings struct {
+	QuestionTypes []string `json:"question_types"` // allow-list; never empty on the wire
+	Difficulty    string   `json:"difficulty"`     // easy | medium | hard | adaptive
+	TimerSec      int      `json:"timer_sec"`      // 0 = the brain decides per question
+}
+
+// QuestionSettingsOf extracts the effective question settings from a room row.
+func QuestionSettingsOf(r db.Room) QuestionSettings {
+	d := r.Difficulty
+	if d == "" {
+		d = question.DifficultyAdaptive
+	}
+	return QuestionSettings{
+		QuestionTypes: slices.Clone(question.EffectiveTypes(r.QuestionTypes)),
+		Difficulty:    d,
+		TimerSec:      r.TimerSec,
+	}
+}
 
 // ValidationRejectedError carries structured 422 validation errors on /push.
 type ValidationRejectedError struct {
@@ -165,13 +190,16 @@ type DirectiveDTO struct {
 // PublicRoomState is serialized to browsers via /meta, /snapshot, and SSE.
 // Question uses PublicQuestionDTO while ACTIVE/GRADING/PAUSED so answers never leak on wire.
 type PublicRoomState struct {
-	RoomID             string    `json:"room_id"`
-	Title              string    `json:"title"`
-	BrainMode          string    `json:"brain_mode"`
-	TargetPolicy       string    `json:"target_policy"`
-	AllowGuests        bool      `json:"allow_guests"`
-	AllowGuestUploads  bool      `json:"allow_guest_uploads"`
-	State              string    `json:"state"`
+	RoomID            string `json:"room_id"`
+	Title             string `json:"title"`
+	BrainMode         string `json:"brain_mode"`
+	TargetPolicy      string `json:"target_policy"`
+	AllowGuests       bool   `json:"allow_guests"`
+	AllowGuestUploads bool   `json:"allow_guest_uploads"`
+	State             string `json:"state"`
+	// Setup is true until the host presses START; no question is generated or served before.
+	Setup bool `json:"setup"`
+	QuestionSettings
 	TimerRemaining     *int      `json:"timer_remaining"`
 	BufferCount        int       `json:"buffer_count"`
 	SpacedRepDue       int       `json:"spaced_rep_due"`
@@ -261,6 +289,9 @@ type WaitResult struct {
 	RecentTitles   []string            `json:"recent_titles,omitempty"`
 	SuggestedSkill string              `json:"suggested_skill,omitempty"`
 	SuggestedDiff  int                 `json:"suggested_difficulty,omitempty"`
+	// Settings (flattened) accompany need_question / directives_changed: the host's allowed
+	// types, difficulty and timer that every pushed question must respect.
+	*QuestionSettings
 
 	// dequeuedSource is the queued source a source_added result consumed, kept so an
 	// undelivered response can be re-queued via RequeueUndelivered.
@@ -287,11 +318,15 @@ type AgentQuestionBrief struct {
 
 // AgentStateSnapshot is the compact snapshot returned to GET /api/r/{id}/state.
 type AgentStateSnapshot struct {
-	RoomID       string              `json:"room_id"`
-	Title        string              `json:"title"`
-	BrainMode    string              `json:"brain_mode"`
-	TargetPolicy string              `json:"target_policy,omitempty"`
-	State        string              `json:"state"`
+	RoomID       string `json:"room_id"`
+	Title        string `json:"title"`
+	BrainMode    string `json:"brain_mode"`
+	TargetPolicy string `json:"target_policy,omitempty"`
+	State        string `json:"state"`
+	// Setup is true while the host is configuring the room: /wait yields no need_question
+	// and /push is refused (409) until START.
+	Setup bool `json:"setup"`
+	QuestionSettings
 	BufferCount  int                 `json:"buffer_count"`
 	SpacedRepDue int                 `json:"spaced_rep_due"`
 	Question     *AgentQuestionBrief `json:"current_question,omitempty"`
@@ -905,7 +940,46 @@ func (h *Hub) RoomMetaSnapshot() db.Room {
 		v := *h.room.TimerRemaining
 		cp.TimerRemaining = &v
 	}
+	cp.QuestionTypes = slices.Clone(h.room.QuestionTypes)
 	return cp
+}
+
+// IsSetup reports whether the host has not yet pressed START.
+func (h *Hub) IsSetup() bool {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.room.Setup
+}
+
+// Start ends the setup phase: from now on the brain may generate and the room serves questions.
+// It is idempotent. A question already buffered (e.g. an imported pack) is served at once.
+func (h *Hub) Start() error {
+	h.mu.Lock()
+	if !h.room.Setup {
+		h.mu.Unlock()
+		return nil
+	}
+	if err := h.db.SetRoomSetup(h.cfg.RoomID, false); err != nil {
+		h.mu.Unlock()
+		return err
+	}
+	h.room.Setup = false
+	if h.room.State == StateWaitingForQ && h.currentRow == nil {
+		popped, err := h.db.PopNextBufferedQuestion(h.cfg.RoomID)
+		if err == nil && popped != nil {
+			var pay question.QuestionPayload
+			if json.Unmarshal([]byte(popped.PayloadJSON), &pay) == nil {
+				h.activateQuestionInMemoryLocked(popped, &pay)
+			}
+		}
+	}
+	h.dbCacheValid = false
+	h.notifyWaitersLocked()
+	msgs := h.buildPerClientStateLocked()
+	h.mu.Unlock()
+
+	deliverSSE(msgs)
+	return nil
 }
 
 // TargetRecommendation returns the next recommended skill, difficulty, and focus user
@@ -1186,6 +1260,10 @@ func (h *Hub) ApplyRoomSettings(r *db.Room) {
 	h.room.OwnerID = r.OwnerID
 	h.room.AgentTokenHash = r.AgentTokenHash
 	h.room.LLMConfigJSON = r.LLMConfigJSON
+	h.room.QuestionTypes = slices.Clone(r.QuestionTypes)
+	h.room.Difficulty = r.Difficulty
+	h.room.TimerSec = r.TimerSec
+	// Setup is deliberately not copied: only Start() clears it.
 	h.dbCacheValid = false
 	h.notifyWaitersLocked()
 	msgs := h.buildPerClientStateLocked()
@@ -2141,6 +2219,9 @@ func (h *Hub) EnqueueSpacedReplayFallback() error {
 // when the room is WAITING_FOR_Q, or when REVEALED and activateFromRevealed is set (explicit
 // user Replay action).
 func (h *Hub) enqueueSpacedRepLocked(activateFromRevealed bool) error {
+	if h.room.Setup {
+		return ErrRoomInSetup
+	}
 	curSeq, err := h.db.MaxQuestionSeq(h.cfg.RoomID)
 	if err != nil {
 		return err
@@ -2563,6 +2644,17 @@ func (h *Hub) buildDirectivesSSELocked() []sseDispatch {
 func (h *Hub) PushQuestion(rawBody []byte) (*PushResult, error) {
 	h.mu.Lock()
 	h.touchAgentHeartbeatLocked()
+	if h.room.Setup {
+		h.mu.Unlock()
+		return nil, ErrRoomInSetup
+	}
+	if verr := h.disallowedTypeErrLocked(rawBody); verr != nil {
+		h.mu.Unlock()
+		return nil, verr
+	}
+	if h.room.TimerSec > 0 {
+		rawBody = overrideTimerSec(rawBody, h.room.TimerSec)
+	}
 
 	dedupRows, err := h.db.ListRecentDedupInfo(h.cfg.RoomID, 50)
 	if err != nil {
@@ -2623,6 +2715,41 @@ func (h *Hub) PushQuestion(rawBody []byte) (*PushResult, error) {
 	}, nil
 }
 
+// disallowedTypeErrLocked rejects a pushed question whose type the host switched off. Unknown
+// types fall through to normal validation, which reports the full list of supported types.
+func (h *Hub) disallowedTypeErrLocked(raw []byte) *ValidationRejectedError {
+	var probe struct {
+		Type string `json:"type"`
+	}
+	if json.Unmarshal(raw, &probe) != nil || !slices.Contains(question.AllTypes, probe.Type) {
+		return nil
+	}
+	if question.TypeAllowed(h.room.QuestionTypes, probe.Type) {
+		return nil
+	}
+	return &ValidationRejectedError{Errors: []question.ValidationError{{
+		Field: "type",
+		Code:  "type_not_allowed",
+		Message: fmt.Sprintf("question type %q is disabled in this room; allowed types: %s",
+			probe.Type, strings.Join(question.EffectiveTypes(h.room.QuestionTypes), ", ")),
+	}}}
+}
+
+// overrideTimerSec forces timer_sec on a raw question object (the host fixed the time per
+// question). Unparseable bodies are returned unchanged so validation reports the real error.
+func overrideTimerSec(raw []byte, sec int) []byte {
+	var m map[string]json.RawMessage
+	if json.Unmarshal(raw, &m) != nil || m == nil {
+		return raw
+	}
+	m["timer_sec"] = json.RawMessage(strconv.Itoa(sec))
+	out, err := json.Marshal(m)
+	if err != nil {
+		return raw
+	}
+	return out
+}
+
 // ImportPack validates and inserts a batch of question payloads into the room buffer,
 // activating the first valid question if the room is currently WAITING_FOR_Q.
 func (h *Hub) ImportPack(questions []json.RawMessage) (imported int, errs []string, err error) {
@@ -2664,7 +2791,7 @@ func (h *Hub) ImportPack(questions []json.RawMessage) (imported int, errs []stri
 		recent = append(recent, question.DedupRecord{Title: norm.Title, Signature: norm.DedupSignature})
 		imported++
 
-		if h.room.State == StateWaitingForQ {
+		if h.room.State == StateWaitingForQ && !h.room.Setup {
 			popped, popErr := h.db.PopNextBufferedQuestion(h.cfg.RoomID)
 			if popErr == nil && popped != nil && popped.ID == qID {
 				h.activateQuestionInMemoryLocked(popped, norm.Payload)
@@ -3159,31 +3286,41 @@ func (h *Hub) checkPendingWaitWorkFilteredLocked(includeClarifyAndGrade, include
 		}, true
 	}
 
+	// Nothing below is generation work: during setup the host has not started the room, so
+	// directive edits stay pending (they ride along on the first need_question after START).
+	if h.room.Setup {
+		return nil, false
+	}
+	settings := QuestionSettingsOf(*h.room)
+
 	// Priority 4: Debounced directive change & buffer flush.
 	if h.dirChanged {
 		h.dirChanged = false
 		return &WaitResult{
-			Event:        "directives_changed",
-			BufferCount:  buf,
-			RoomState:    h.room.State,
-			Directives:   h.wrappedDirectivesLocked(),
-			Mastery:      masteryRows,
-			RecentTitles: h.recentTitlesLocked(10),
+			QuestionSettings: &settings,
+			Event:            "directives_changed",
+			BufferCount:      buf,
+			RoomState:        h.room.State,
+			Directives:       h.wrappedDirectivesLocked(),
+			Mastery:          masteryRows,
+			RecentTitles:     h.recentTitlesLocked(10),
 		}, true
 	}
 
 	// Priority 5: Low question buffer (< 2); not while PAUSED (nobody is active to answer).
 	if buf < 2 && h.room.State != StatePaused {
 		skill, diff := h.suggestTargetLocked(masteryRows)
+		diff = question.ClampDifficulty(settings.Difficulty, diff)
 		return &WaitResult{
-			Event:          "need_question",
-			BufferCount:    buf,
-			RoomState:      h.room.State,
-			Directives:     h.wrappedDirectivesLocked(),
-			Mastery:        masteryRows,
-			RecentTitles:   h.recentTitlesLocked(10),
-			SuggestedSkill: skill,
-			SuggestedDiff:  diff,
+			QuestionSettings: &settings,
+			Event:            "need_question",
+			BufferCount:      buf,
+			RoomState:        h.room.State,
+			Directives:       h.wrappedDirectivesLocked(),
+			Mastery:          masteryRows,
+			RecentTitles:     h.recentTitlesLocked(10),
+			SuggestedSkill:   skill,
+			SuggestedDiff:    diff,
 		}, true
 	}
 
@@ -3259,20 +3396,22 @@ func (h *Hub) GetAgentState() AgentStateSnapshot {
 	}
 
 	return AgentStateSnapshot{
-		RoomID:       h.cfg.RoomID,
-		Title:        h.room.Title,
-		BrainMode:    h.room.BrainMode,
-		TargetPolicy: h.room.TargetPolicy,
-		State:        h.room.State,
-		BufferCount:  buf,
-		SpacedRepDue: due,
-		Question:     brief,
-		Players:      h.buildPlayersLocked(),
-		Mastery:      masteryRows,
-		Skills:       skills,
-		Directives:   h.wrappedDirectivesLocked(),
-		RecentTitles: h.recentTitlesLocked(12),
-		Sources:      sources,
+		RoomID:           h.cfg.RoomID,
+		Title:            h.room.Title,
+		BrainMode:        h.room.BrainMode,
+		TargetPolicy:     h.room.TargetPolicy,
+		State:            h.room.State,
+		Setup:            h.room.Setup,
+		QuestionSettings: QuestionSettingsOf(*h.room),
+		BufferCount:      buf,
+		SpacedRepDue:     due,
+		Question:         brief,
+		Players:          h.buildPlayersLocked(),
+		Mastery:          masteryRows,
+		Skills:           skills,
+		Directives:       h.wrappedDirectivesLocked(),
+		RecentTitles:     h.recentTitlesLocked(12),
+		Sources:          sources,
 	}
 }
 
@@ -3442,6 +3581,8 @@ func (h *Hub) buildSharedBaseLocked() sharedStateBase {
 		AllowGuests:        h.room.AllowGuests,
 		AllowGuestUploads:  h.room.AllowGuestUploads,
 		State:              h.room.State,
+		Setup:              h.room.Setup,
+		QuestionSettings:   QuestionSettingsOf(*h.room),
 		TimerRemaining:     timerRem,
 		BufferCount:        h.cachedBufCount,
 		SpacedRepDue:       h.cachedDueReviews,

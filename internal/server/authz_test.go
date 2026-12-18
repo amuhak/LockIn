@@ -92,7 +92,17 @@ func newHostedRoom(t *testing.T, srv *Server, ts *httptest.Server, owner *http.C
 	if rm.AgentToken == "" {
 		t.Fatalf("create response missing one-time agent_token")
 	}
+	startHostedRoom(t, ts, owner, rm.ID)
 	return hostedRoomFixture{srv: srv, ts: ts, owner: owner, roomID: rm.ID, roomBase: base, token: rm.AgentToken}
+}
+
+// startHostedRoom presses START: hosted rooms are created in setup (nothing generated or
+// served) and most tests want the live room.
+func startHostedRoom(t *testing.T, ts *httptest.Server, owner *http.Client, roomID string) {
+	t.Helper()
+	if r, raw := doReq(t, owner, "POST", ts.URL+"/api/rooms/"+roomID+"/start", nil, nil); r.StatusCode != http.StatusOK {
+		t.Fatalf("start room %s failed: %d %s", roomID, r.StatusCode, string(raw))
+	}
 }
 
 func registerAccount(t *testing.T, ts *httptest.Server, username string) *http.Client {

@@ -1054,6 +1054,7 @@ func TestSecurity_GuestUploadBlockedAndNonHostRequiresApproval(t *testing.T) {
 	}
 	_ = json.Unmarshal(rawCreate, &rm)
 	roomBase := ts.URL + "/api/r/" + rm.ID
+	startHostedRoom(t, ts, ownerClient, rm.ID)
 
 	// The room token is returned once, in the create response.
 	var metaResp struct {

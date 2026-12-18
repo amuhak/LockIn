@@ -485,7 +485,7 @@ func mcpToolsList() []mcpTool {
 	return []mcpTool{
 		{
 			Name:        "grind_state",
-			Description: "Fetch a compact snapshot of the study room (phase, buffer count, players, EMA mastery, directives, approved sources).",
+			Description: "Fetch a compact snapshot of the study room (phase, buffer count, players, EMA mastery, directives, approved sources) plus the host's binding settings: setup (true = host has not pressed START; do not generate), question_types, difficulty, timer_sec.",
 			InputSchema: map[string]any{
 				"type":                 "object",
 				"properties":           map[string]any{},
@@ -494,7 +494,7 @@ func mcpToolsList() []mcpTool {
 		},
 		{
 			Name:        "grind_wait",
-			Description: "Long-poll GET /wait for prioritized room events (clarify_request -> grade_request -> source_added -> directives_changed -> need_question -> noop).",
+			Description: "Long-poll GET /wait for prioritized room events (clarify_request -> grade_request -> source_added -> directives_changed -> need_question -> noop). need_question and directives_changed carry the host's question_types, difficulty and timer_sec; no need_question arrives while the room is in setup.",
 			InputSchema: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
@@ -511,7 +511,7 @@ func mcpToolsList() []mcpTool {
 		},
 		{
 			Name:        "grind_push",
-			Description: "Validate and enqueue a question (single, multiple, numeric, short_answer, or ordering) into the room buffer.",
+			Description: "Validate and enqueue a question (single, multiple, numeric, short_answer, or ordering) into the room buffer. Only the room's allowed question_types are accepted (422 type_not_allowed otherwise), timer_sec is overwritten when the host fixed it, and pushes are refused (409) while the host is still in setup.",
 			InputSchema: map[string]any{
 				"type": "object",
 				"properties": map[string]any{

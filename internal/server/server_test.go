@@ -1118,6 +1118,7 @@ func TestServerHostedMultiRoomSSEAndFallbackAPI(t *testing.T) {
 		AgentToken string `json:"agent_token"`
 	}
 	_ = json.Unmarshal(rawA, &roomA)
+	startHostedRoom(t, ts, userClient, roomA.ID)
 
 	rB, rawB := doReq(t, userClient, "POST", ts.URL+"/api/rooms", map[string]any{
 		"title": "Systems Room B", "brain_mode": "agent",
@@ -1130,6 +1131,7 @@ func TestServerHostedMultiRoomSSEAndFallbackAPI(t *testing.T) {
 		AgentToken string `json:"agent_token"`
 	}
 	_ = json.Unmarshal(rawB, &roomB)
+	startHostedRoom(t, ts, userClient, roomB.ID)
 
 	// GET /api/rooms lists both
 	rRooms, rawRooms := doReq(t, userClient, "GET", ts.URL+"/api/rooms", nil, nil)
