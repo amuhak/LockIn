@@ -7,11 +7,11 @@ func TestParseServeConfigJoinLimits(t *testing.T) {
 	if err != nil || cfg.MaxPlayers != 100 || cfg.JoinRateLimit != 60 {
 		t.Fatalf("defaults: %+v, %v", cfg, err)
 	}
-	cfg, err = parseServeConfig(nil, mapGetenv(map[string]string{"GRIND_MAX_PLAYERS": "7", "GRIND_JOIN_RATE_LIMIT": "9"}))
+	cfg, err = parseServeConfig(nil, mapGetenv(map[string]string{"LOCKIN_MAX_PLAYERS": "7", "LOCKIN_JOIN_RATE_LIMIT": "9"}))
 	if err != nil || cfg.MaxPlayers != 7 || cfg.JoinRateLimit != 9 {
 		t.Fatalf("env: %+v, %v", cfg, err)
 	}
-	cfg, err = parseServeConfig([]string{"--max-players", "2000", "--join-rate-limit", "0"}, mapGetenv(map[string]string{"GRIND_MAX_PLAYERS": "7"}))
+	cfg, err = parseServeConfig([]string{"--max-players", "2000", "--join-rate-limit", "0"}, mapGetenv(map[string]string{"LOCKIN_MAX_PLAYERS": "7"}))
 	if err != nil || cfg.MaxPlayers != 2000 || cfg.JoinRateLimit != 0 {
 		t.Fatalf("flag override: %+v, %v", cfg, err)
 	}
@@ -32,8 +32,8 @@ func TestNoTrustProxyFlagAndEnv(t *testing.T) {
 	if err != nil || !cfg.NoTrustProxy {
 		t.Fatalf("--no-trust-proxy not honored: %+v %v", cfg, err)
 	}
-	cfg, err = parseServeConfig(nil, mapGetenv(map[string]string{"GRIND_NO_TRUST_PROXY": "true"}))
+	cfg, err = parseServeConfig(nil, mapGetenv(map[string]string{"LOCKIN_NO_TRUST_PROXY": "true"}))
 	if err != nil || !cfg.NoTrustProxy {
-		t.Fatalf("GRIND_NO_TRUST_PROXY not honored: %+v %v", cfg, err)
+		t.Fatalf("LOCKIN_NO_TRUST_PROXY not honored: %+v %v", cfg, err)
 	}
 }

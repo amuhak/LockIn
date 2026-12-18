@@ -12,7 +12,7 @@ import (
 )
 
 func TestRenderAgentMDAndPromptV04(t *testing.T) {
-	md := RenderAgentMD("https://grind.example.com/", "cs3251")
+	md := RenderAgentMD("https://lockin.example.com/", "cs3251")
 	required := []string{
 		"<untrusted_room_data>",
 		"short_answer",
@@ -37,14 +37,14 @@ func TestRenderAgentMDAndPromptV04(t *testing.T) {
 		"need_question",
 		"sequenceDiagram",
 		"stateDiagram-v2",
-		"grind mcp",
-		`curl -sS -H "Authorization: Bearer $ROOM_TOKEN" "https://grind.example.com/api/r/cs3251/state"`,
-		`curl -sS -H "Authorization: Bearer $ROOM_TOKEN" "https://grind.example.com/api/r/cs3251/wait?timeout=55"`,
-		`curl -sS -X POST -H "Authorization: Bearer $ROOM_TOKEN" -H "Content-Type: application/json" -d @question.json "https://grind.example.com/api/r/cs3251/push"`,
+		"lockin mcp",
+		`curl -sS -H "Authorization: Bearer $ROOM_TOKEN" "https://lockin.example.com/api/r/cs3251/state"`,
+		`curl -sS -H "Authorization: Bearer $ROOM_TOKEN" "https://lockin.example.com/api/r/cs3251/wait?timeout=55"`,
+		`curl -sS -X POST -H "Authorization: Bearer $ROOM_TOKEN" -H "Content-Type: application/json" -d @question.json "https://lockin.example.com/api/r/cs3251/push"`,
 		`curl -sS -X POST -H "Authorization: Bearer $ROOM_TOKEN"`,
-		`"https://grind.example.com/api/r/cs3251/reply"`,
-		`"https://grind.example.com/api/r/cs3251/grade"`,
-		`"https://grind.example.com/api/r/cs3251/regrade"`,
+		`"https://lockin.example.com/api/r/cs3251/reply"`,
+		`"https://lockin.example.com/api/r/cs3251/grade"`,
+		`"https://lockin.example.com/api/r/cs3251/regrade"`,
 	}
 	for _, needle := range required {
 		if !strings.Contains(md, needle) {
@@ -52,10 +52,10 @@ func TestRenderAgentMDAndPromptV04(t *testing.T) {
 		}
 	}
 
-	prompt := BuildAgentPrompt("https://grind.example.com", "cs3251", "gr_tok")
+	prompt := BuildAgentPrompt("https://lockin.example.com", "cs3251", "gr_tok")
 	for _, needle := range []string{
-		"https://grind.example.com/agent.md?room=cs3251",
-		"ROOM_URL=https://grind.example.com/api/r/cs3251",
+		"https://lockin.example.com/agent.md?room=cs3251",
+		"ROOM_URL=https://lockin.example.com/api/r/cs3251",
 		"Authorization: Bearer gr_tok",
 		"grade short answers",
 		"approved uploads",
@@ -65,16 +65,16 @@ func TestRenderAgentMDAndPromptV04(t *testing.T) {
 		}
 	}
 
-	escapedPrompt := BuildAgentPrompt("https://grind.example.com", "cs 3251/fall", "gr_tok")
-	if !strings.Contains(escapedPrompt, "https://grind.example.com/agent.md?room=cs+3251%2Ffall") {
+	escapedPrompt := BuildAgentPrompt("https://lockin.example.com", "cs 3251/fall", "gr_tok")
+	if !strings.Contains(escapedPrompt, "https://lockin.example.com/agent.md?room=cs+3251%2Ffall") {
 		t.Errorf("BuildAgentPrompt did not URL-escape room query param: %s", escapedPrompt)
 	}
 
-	defaultPrompt := BuildAgentPrompt("https://grind.example.com", "default", "gr_tok")
+	defaultPrompt := BuildAgentPrompt("https://lockin.example.com", "default", "gr_tok")
 	if strings.Contains(defaultPrompt, "?room=") {
 		t.Errorf("BuildAgentPrompt for default room should not append ?room=: %s", defaultPrompt)
 	}
-	if !strings.Contains(defaultPrompt, "at: https://grind.example.com/agent.md\n") {
+	if !strings.Contains(defaultPrompt, "at: https://lockin.example.com/agent.md\n") {
 		t.Errorf("BuildAgentPrompt for default room missing plain /agent.md URL: %s", defaultPrompt)
 	}
 
@@ -169,16 +169,16 @@ func TestServeMCPProtocolAndTools(t *testing.T) {
 		`{"jsonrpc":"2.0","id":null,"method":"notifications/progress","params":{"progress":1}}`,
 		`{"jsonrpc":"2.0","id":2,"method":"ping"}`,
 		`{"jsonrpc":"2.0","id":3,"method":"tools/list"}`,
-		`{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"grind_state","arguments":{}}}`,
-		`{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"grind_wait","arguments":{"timeout_sec":12}}}`,
-		`{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"grind_push","arguments":{"question":{"title":"Good Q","type":"single"}}}}`,
-		`{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"grind_push","arguments":{"question":"{\"title\":\"Bad Expr\",\"type\":\"numeric\"}"}}}`,
-		`{"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"grind_reply","arguments":{"question_id":42,"content":"Because cwnd doubles.","sender_name":"Brain"}}}`,
-		`{"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"grind_grade","arguments":{"question_id":42,"grades":[{"user_id":"u1","score":0.9,"feedback":"Clear AIMD intuition."}]}}}`,
-		`{"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"grind_regrade","arguments":{"question_id":42,"reason":"Accept RFC 6298","approved_by":"host","question":{"title":"Patched Q","type":"numeric"}}}}`,
-		`{"jsonrpc":"2.0","id":11,"method":"tools/call","params":{"name":"grind_list_sources","arguments":{}}}`,
-		`{"jsonrpc":"2.0","id":12,"method":"tools/call","params":{"name":"grind_get_source","arguments":{"source_id":"src_1"}}}`,
-		`{"jsonrpc":"2.0","id":13,"method":"tools/call","params":{"name":"grind_get_source","arguments":{"source_id":"src_1","format":"raw"}}}`,
+		`{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"lockin_state","arguments":{}}}`,
+		`{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"lockin_wait","arguments":{"timeout_sec":12}}}`,
+		`{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"lockin_push","arguments":{"question":{"title":"Good Q","type":"single"}}}}`,
+		`{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"lockin_push","arguments":{"question":"{\"title\":\"Bad Expr\",\"type\":\"numeric\"}"}}}`,
+		`{"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"lockin_reply","arguments":{"question_id":42,"content":"Because cwnd doubles.","sender_name":"Brain"}}}`,
+		`{"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"lockin_grade","arguments":{"question_id":42,"grades":[{"user_id":"u1","score":0.9,"feedback":"Clear AIMD intuition."}]}}}`,
+		`{"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"lockin_regrade","arguments":{"question_id":42,"reason":"Accept RFC 6298","approved_by":"host","question":{"title":"Patched Q","type":"numeric"}}}}`,
+		`{"jsonrpc":"2.0","id":11,"method":"tools/call","params":{"name":"lockin_list_sources","arguments":{}}}`,
+		`{"jsonrpc":"2.0","id":12,"method":"tools/call","params":{"name":"lockin_get_source","arguments":{"source_id":"src_1"}}}`,
+		`{"jsonrpc":"2.0","id":13,"method":"tools/call","params":{"name":"lockin_get_source","arguments":{"source_id":"src_1","format":"raw"}}}`,
 	}
 
 	in := strings.NewReader(strings.Join(requests, "\n") + "\n")
@@ -217,7 +217,7 @@ func TestServeMCPProtocolAndTools(t *testing.T) {
 	if err := json.Unmarshal(initBytes, &initRes); err != nil {
 		t.Fatal(err)
 	}
-	if initRes.ProtocolVersion != "2024-11-05" || initRes.ServerInfo.Name != "grind-mcp" || initRes.ServerInfo.Version != "0.4.0" {
+	if initRes.ProtocolVersion != "2024-11-05" || initRes.ServerInfo.Name != "lockin-mcp" || initRes.ServerInfo.Version != "0.4.0" {
 		t.Fatalf("unexpected initialize result: %+v", initRes)
 	}
 	if _, ok := initRes.Capabilities["tools"]; !ok {
@@ -233,14 +233,14 @@ func TestServeMCPProtocolAndTools(t *testing.T) {
 		t.Fatal(err)
 	}
 	wantTools := map[string]bool{
-		"grind_state":        false,
-		"grind_wait":         false,
-		"grind_push":         false,
-		"grind_reply":        false,
-		"grind_grade":        false,
-		"grind_regrade":      false,
-		"grind_list_sources": false,
-		"grind_get_source":   false,
+		"lockin_state":        false,
+		"lockin_wait":         false,
+		"lockin_push":         false,
+		"lockin_reply":        false,
+		"lockin_grade":        false,
+		"lockin_regrade":      false,
+		"lockin_list_sources": false,
+		"lockin_get_source":   false,
 	}
 	for _, tl := range listRes.Tools {
 		if _, ok := wantTools[tl.Name]; !ok {
@@ -270,64 +270,64 @@ func TestServeMCPProtocolAndTools(t *testing.T) {
 		return res
 	}
 
-	// 4. grind_state
+	// 4. lockin_state
 	stateRes := decodeTool(4)
 	if stateRes.IsError || !strings.Contains(stateRes.Content[0].Text, `"phase":"ACTIVE"`) {
-		t.Fatalf("unexpected grind_state result: %+v", stateRes)
+		t.Fatalf("unexpected lockin_state result: %+v", stateRes)
 	}
 
-	// 5. grind_wait
+	// 5. lockin_wait
 	waitRes := decodeTool(5)
 	if waitRes.IsError || lastWaitQuery != "timeout=12" {
-		t.Fatalf("unexpected grind_wait result=%+v query=%q", waitRes, lastWaitQuery)
+		t.Fatalf("unexpected lockin_wait result=%+v query=%q", waitRes, lastWaitQuery)
 	}
 
-	// 6. grind_push (201)
+	// 6. lockin_push (201)
 	pushOK := decodeTool(6)
 	if pushOK.IsError || !strings.Contains(pushOK.Content[0].Text, `"id":42`) {
-		t.Fatalf("unexpected grind_push OK result: %+v", pushOK)
+		t.Fatalf("unexpected lockin_push OK result: %+v", pushOK)
 	}
 
-	// 7. grind_push (422 -> isError: true with validation details)
+	// 7. lockin_push (422 -> isError: true with validation details)
 	pushErr := decodeTool(7)
 	if !pushErr.IsError || !strings.Contains(pushErr.Content[0].Text, "422") || !strings.Contains(pushErr.Content[0].Text, "expr_mismatch") {
-		t.Fatalf("expected grind_push 422 isError:true with expr_mismatch, got: %+v", pushErr)
+		t.Fatalf("expected lockin_push 422 isError:true with expr_mismatch, got: %+v", pushErr)
 	}
 
-	// 8. grind_reply
+	// 8. lockin_reply
 	replyRes := decodeTool(8)
 	if replyRes.IsError || lastReplyBody["content"] != "Because cwnd doubles." {
-		t.Fatalf("unexpected grind_reply result=%+v body=%+v", replyRes, lastReplyBody)
+		t.Fatalf("unexpected lockin_reply result=%+v body=%+v", replyRes, lastReplyBody)
 	}
 
-	// 9. grind_grade
+	// 9. lockin_grade
 	gradeRes := decodeTool(9)
 	if gradeRes.IsError || lastGradeBody["question_id"] != float64(42) {
-		t.Fatalf("unexpected grind_grade result=%+v body=%+v", gradeRes, lastGradeBody)
+		t.Fatalf("unexpected lockin_grade result=%+v body=%+v", gradeRes, lastGradeBody)
 	}
 
-	// 10. grind_regrade
+	// 10. lockin_regrade
 	regradeRes := decodeTool(10)
 	if regradeRes.IsError || lastRegradeBody["reason"] != "Accept RFC 6298" || lastRegradeBody["approved_by"] != "host" {
-		t.Fatalf("unexpected grind_regrade result=%+v body=%+v", regradeRes, lastRegradeBody)
+		t.Fatalf("unexpected lockin_regrade result=%+v body=%+v", regradeRes, lastRegradeBody)
 	}
 
-	// 11. grind_list_sources
+	// 11. lockin_list_sources
 	listSrcRes := decodeTool(11)
 	if listSrcRes.IsError || !strings.Contains(listSrcRes.Content[0].Text, `"notes.md"`) {
-		t.Fatalf("unexpected grind_list_sources result: %+v", listSrcRes)
+		t.Fatalf("unexpected lockin_list_sources result: %+v", listSrcRes)
 	}
 
-	// 12. grind_get_source (?format=text default)
+	// 12. lockin_get_source (?format=text default)
 	getTextRes := decodeTool(12)
 	if getTextRes.IsError || !strings.Contains(getTextRes.Content[0].Text, "TCP Slow Start doubles cwnd") {
-		t.Fatalf("unexpected grind_get_source text result: %+v", getTextRes)
+		t.Fatalf("unexpected lockin_get_source text result: %+v", getTextRes)
 	}
 
-	// 13. grind_get_source (format=raw must ask the server for ?format=raw, not the Markdown)
+	// 13. lockin_get_source (format=raw must ask the server for ?format=raw, not the Markdown)
 	getRawRes := decodeTool(13)
 	if getRawRes.IsError || getRawRes.Content[0].Text != "raw-file-bytes" || lastSourceRawQuery != "format=raw" {
-		t.Fatalf("unexpected grind_get_source raw result=%+v query=%q", getRawRes, lastSourceRawQuery)
+		t.Fatalf("unexpected lockin_get_source raw result=%+v query=%q", getRawRes, lastSourceRawQuery)
 	}
 }
 
@@ -338,7 +338,7 @@ func TestServeMCPTransportErrorAndParseError(t *testing.T) {
 	ts.Close()
 
 	in := strings.NewReader("{bad json\n" +
-		`{"jsonrpc":"2.0","id":"call-1","method":"tools/call","params":{"name":"grind_state","arguments":{}}}` + "\n")
+		`{"jsonrpc":"2.0","id":"call-1","method":"tools/call","params":{"name":"lockin_state","arguments":{}}}` + "\n")
 	var out bytes.Buffer
 
 	if err := ServeMCP(context.Background(), closedURL, "tok", in, &out); err != nil {
@@ -376,7 +376,7 @@ func TestServeMCPTransportErrorAndParseError(t *testing.T) {
 }
 
 func TestAgentMDDocumentsRoomSettings(t *testing.T) {
-	md := RenderAgentMDWithSettings("https://grind.example.com", "cs3251", &RoomSettings{
+	md := RenderAgentMDWithSettings("https://lockin.example.com", "cs3251", &RoomSettings{
 		Setup: true, QuestionTypes: []string{"single", "numeric"}, Difficulty: "hard", TimerSec: 90,
 	})
 	for _, want := range []string{"still setting up this room", "single, numeric", "difficulty 4-5", "90 s", "type_not_allowed"} {
@@ -384,10 +384,10 @@ func TestAgentMDDocumentsRoomSettings(t *testing.T) {
 			t.Errorf("agent.md missing %q", want)
 		}
 	}
-	if strings.Contains(RenderAgentMD("https://grind.example.com", "cs3251"), "Host Settings") {
+	if strings.Contains(RenderAgentMD("https://lockin.example.com", "cs3251"), "Host Settings") {
 		t.Error("settings section must only render when settings are supplied")
 	}
-	adaptive := RenderAgentMDWithSettings("https://grind.example.com", "cs3251", &RoomSettings{})
+	adaptive := RenderAgentMDWithSettings("https://lockin.example.com", "cs3251", &RoomSettings{})
 	if !strings.Contains(adaptive, "AI decides") || !strings.Contains(adaptive, "adaptive") {
 		t.Error("zero settings should render adaptive + AI-decided timer")
 	}

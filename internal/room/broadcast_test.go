@@ -9,7 +9,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/amuhak/grind/internal/question"
+	"github.com/amuhak/lockin/internal/question"
 )
 
 // collectMsgs drains c.Events() in the background and returns a stop func yielding every

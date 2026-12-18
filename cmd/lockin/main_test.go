@@ -11,9 +11,9 @@ import (
 	"sync/atomic"
 	"testing"
 
-	"github.com/amuhak/grind/internal/db"
-	"github.com/amuhak/grind/internal/export"
-	"github.com/amuhak/grind/internal/llm"
+	"github.com/amuhak/lockin/internal/db"
+	"github.com/amuhak/lockin/internal/export"
+	"github.com/amuhak/lockin/internal/llm"
 )
 
 func mapGetenv(env map[string]string) func(string) string {
@@ -36,8 +36,8 @@ func TestParseServeConfigDefaults(t *testing.T) {
 	if cfg.Bind != "0.0.0.0" {
 		t.Errorf("Bind = %q, want 0.0.0.0", cfg.Bind)
 	}
-	if cfg.DBPath != "grind.db" {
-		t.Errorf("DBPath = %q, want grind.db", cfg.DBPath)
+	if cfg.DBPath != "lockin.db" {
+		t.Errorf("DBPath = %q, want lockin.db", cfg.DBPath)
 	}
 	if cfg.UploadsDir != "uploads" {
 		t.Errorf("UploadsDir = %q, want uploads", cfg.UploadsDir)
@@ -63,13 +63,13 @@ func TestParseServeConfigDefaults(t *testing.T) {
 }
 
 func TestParseServeConfigDataDirDerivation(t *testing.T) {
-	// 1. CLI --data-dir derives <data-dir>/grind.db and <data-dir>/uploads
-	dataDir := filepath.Join("var", "lib", "grind")
+	// 1. CLI --data-dir derives <data-dir>/lockin.db and <data-dir>/uploads
+	dataDir := filepath.Join("var", "lib", "lockin")
 	cfg, err := parseServeConfig([]string{"--data-dir", dataDir}, mapGetenv(nil))
 	if err != nil {
 		t.Fatalf("parseServeConfig(--data-dir): %v", err)
 	}
-	wantDB := filepath.Join(dataDir, "grind.db")
+	wantDB := filepath.Join(dataDir, "lockin.db")
 	wantUploads := filepath.Join(dataDir, "uploads")
 	if cfg.DBPath != wantDB {
 		t.Errorf("DBPath = %q, want %q", cfg.DBPath, wantDB)
@@ -78,27 +78,27 @@ func TestParseServeConfigDataDirDerivation(t *testing.T) {
 		t.Errorf("UploadsDir = %q, want %q", cfg.UploadsDir, wantUploads)
 	}
 
-	// 2. GRIND_DATA_DIR env var derives both paths unless explicitly overridden
+	// 2. LOCKIN_DATA_DIR env var derives both paths unless explicitly overridden
 	cfgEnv, err := parseServeConfig(nil, mapGetenv(map[string]string{
-		"GRIND_DATA_DIR": "/data",
+		"LOCKIN_DATA_DIR": "/data",
 	}))
 	if err != nil {
-		t.Fatalf("parseServeConfig(GRIND_DATA_DIR): %v", err)
+		t.Fatalf("parseServeConfig(LOCKIN_DATA_DIR): %v", err)
 	}
-	if cfgEnv.DBPath != filepath.Join("/data", "grind.db") {
-		t.Errorf("DBPath = %q, want %q", cfgEnv.DBPath, filepath.Join("/data", "grind.db"))
+	if cfgEnv.DBPath != filepath.Join("/data", "lockin.db") {
+		t.Errorf("DBPath = %q, want %q", cfgEnv.DBPath, filepath.Join("/data", "lockin.db"))
 	}
 	if cfgEnv.UploadsDir != filepath.Join("/data", "uploads") {
 		t.Errorf("UploadsDir = %q, want %q", cfgEnv.UploadsDir, filepath.Join("/data", "uploads"))
 	}
 
-	// 3. Explicit GRIND_DB overrides GRIND_DATA_DIR derivation while uploads stays derived
+	// 3. Explicit LOCKIN_DB overrides LOCKIN_DATA_DIR derivation while uploads stays derived
 	cfgPartialEnv, err := parseServeConfig(nil, mapGetenv(map[string]string{
-		"GRIND_DATA_DIR": "/data",
-		"GRIND_DB":       "/custom/study.db",
+		"LOCKIN_DATA_DIR": "/data",
+		"LOCKIN_DB":       "/custom/study.db",
 	}))
 	if err != nil {
-		t.Fatalf("parseServeConfig(GRIND_DATA_DIR+GRIND_DB): %v", err)
+		t.Fatalf("parseServeConfig(LOCKIN_DATA_DIR+LOCKIN_DB): %v", err)
 	}
 	if cfgPartialEnv.DBPath != "/custom/study.db" {
 		t.Errorf("DBPath = %q, want /custom/study.db", cfgPartialEnv.DBPath)
@@ -112,8 +112,8 @@ func TestParseServeConfigDataDirDerivation(t *testing.T) {
 	if err != nil {
 		t.Fatalf("parseServeConfig(partial CLI): %v", err)
 	}
-	if cfgPartialCLI.DBPath != filepath.Join("/data", "grind.db") {
-		t.Errorf("DBPath = %q, want %q", cfgPartialCLI.DBPath, filepath.Join("/data", "grind.db"))
+	if cfgPartialCLI.DBPath != filepath.Join("/data", "lockin.db") {
+		t.Errorf("DBPath = %q, want %q", cfgPartialCLI.DBPath, filepath.Join("/data", "lockin.db"))
 	}
 	if cfgPartialCLI.UploadsDir != "/fast/uploads" {
 		t.Errorf("UploadsDir = %q, want /fast/uploads", cfgPartialCLI.UploadsDir)
@@ -122,27 +122,27 @@ func TestParseServeConfigDataDirDerivation(t *testing.T) {
 
 func TestParseServeConfigEnvAndCLIOverride(t *testing.T) {
 	env := map[string]string{
-		"GRIND_PORT":                 "9090",
-		"GRIND_BIND":                 "127.0.0.1",
-		"GRIND_DATA_DIR":             "/srv/grind",
-		"GRIND_ROOM":                 "cs3251",
-		"GRIND_TITLE":                "Networking Room",
-		"GRIND_ROOM_TOKEN":           "tok-env",
-		"GRIND_HOSTED":               "true",
-		"GRIND_INVITE_CODE":          "fall2026",
-		"GRIND_BRAIN_MODE":           "hybrid",
-		"GRIND_TARGET_POLICY":        "rotating_focus",
-		"GRIND_AUTO_APPROVE_UPLOADS": "true",
-		"GRIND_TRUST_NAMES":          "true",
-		"GRIND_UI_DIR":               "/tmp/ui",
-		"GRIND_EXTRACTOR":            "pdftotext",
-		"GRIND_LLM_URL":              "http://localhost:11434/v1",
-		"GRIND_LLM_API_KEY":          "sk-env",
-		"GRIND_LLM_MODEL":            "qwen2.5:14b",
-		"GRIND_VERIFIER_URL":         "https://openrouter.ai/api/v1",
-		"GRIND_VERIFIER_API_KEY":     "sk-ver-env",
-		"GRIND_VERIFIER_MODEL":       "claude-haiku",
-		"GRIND_LLM_MAX_CONCURRENCY":  "4",
+		"LOCKIN_PORT":                 "9090",
+		"LOCKIN_BIND":                 "127.0.0.1",
+		"LOCKIN_DATA_DIR":             "/srv/lockin",
+		"LOCKIN_ROOM":                 "cs3251",
+		"LOCKIN_TITLE":                "Networking Room",
+		"LOCKIN_ROOM_TOKEN":           "tok-env",
+		"LOCKIN_HOSTED":               "true",
+		"LOCKIN_INVITE_CODE":          "fall2026",
+		"LOCKIN_BRAIN_MODE":           "hybrid",
+		"LOCKIN_TARGET_POLICY":        "rotating_focus",
+		"LOCKIN_AUTO_APPROVE_UPLOADS": "true",
+		"LOCKIN_TRUST_NAMES":          "true",
+		"LOCKIN_UI_DIR":               "/tmp/ui",
+		"LOCKIN_EXTRACTOR":            "pdftotext",
+		"LOCKIN_LLM_URL":              "http://localhost:11434/v1",
+		"LOCKIN_LLM_API_KEY":          "sk-env",
+		"LOCKIN_LLM_MODEL":            "qwen2.5:14b",
+		"LOCKIN_VERIFIER_URL":         "https://openrouter.ai/api/v1",
+		"LOCKIN_VERIFIER_API_KEY":     "sk-ver-env",
+		"LOCKIN_VERIFIER_MODEL":       "claude-haiku",
+		"LOCKIN_LLM_MAX_CONCURRENCY":  "4",
 	}
 
 	cfg, err := parseServeConfig(nil, mapGetenv(env))
@@ -198,12 +198,12 @@ func TestParseServeConfigEnvAndCLIOverride(t *testing.T) {
 
 	// Empty string env vars (as in .env / docker-compose defaults) must not break parsing.
 	emptyEnvCfg, err := parseServeConfig(nil, mapGetenv(map[string]string{
-		"GRIND_PORT":                 "",
-		"GRIND_HOSTED":               "",
-		"GRIND_BRAIN_MODE":           "",
-		"GRIND_TARGET_POLICY":        "",
-		"GRIND_AUTO_APPROVE_UPLOADS": "",
-		"GRIND_LLM_MAX_CONCURRENCY":  "",
+		"LOCKIN_PORT":                 "",
+		"LOCKIN_HOSTED":               "",
+		"LOCKIN_BRAIN_MODE":           "",
+		"LOCKIN_TARGET_POLICY":        "",
+		"LOCKIN_AUTO_APPROVE_UPLOADS": "",
+		"LOCKIN_LLM_MAX_CONCURRENCY":  "",
 	}))
 	if err != nil {
 		t.Fatalf("parseServeConfig(empty env values): %v", err)
@@ -220,14 +220,14 @@ func TestParseServeConfigValidationErrors(t *testing.T) {
 		env  map[string]string
 	}{
 		{name: "invalid brain-mode CLI", args: []string{"--brain-mode", "magic"}},
-		{name: "invalid brain-mode env", env: map[string]string{"GRIND_BRAIN_MODE": "solo"}},
+		{name: "invalid brain-mode env", env: map[string]string{"LOCKIN_BRAIN_MODE": "solo"}},
 		{name: "invalid target-policy CLI", args: []string{"--target-policy", "random"}},
-		{name: "invalid target-policy env", env: map[string]string{"GRIND_TARGET_POLICY": "oldest"}},
+		{name: "invalid target-policy env", env: map[string]string{"LOCKIN_TARGET_POLICY": "oldest"}},
 		{name: "invalid port CLI", args: []string{"--port", "70000"}},
-		{name: "invalid port env", env: map[string]string{"GRIND_PORT": "notanint"}},
-		{name: "invalid hosted bool env", env: map[string]string{"GRIND_HOSTED": "maybe"}},
+		{name: "invalid port env", env: map[string]string{"LOCKIN_PORT": "notanint"}},
+		{name: "invalid hosted bool env", env: map[string]string{"LOCKIN_HOSTED": "maybe"}},
 		{name: "invalid concurrency CLI", args: []string{"--llm-max-concurrency", "0"}},
-		{name: "invalid concurrency env", env: map[string]string{"GRIND_LLM_MAX_CONCURRENCY": "abc"}},
+		{name: "invalid concurrency env", env: map[string]string{"LOCKIN_LLM_MAX_CONCURRENCY": "abc"}},
 	}
 
 	for _, tc := range cases {
@@ -405,7 +405,7 @@ func TestRunExportOfflineDB(t *testing.T) {
 	if _, err := database.InsertClarifyMessage(&db.ClarifyInput{
 		QuestionID: q1ID,
 		SenderType: "agent",
-		SenderName: "GRIND AI",
+		SenderName: "LOCKIN AI",
 		Content:    "Additive steps keep |x-y| constant while multiplicative decrease halves it.",
 	}); err != nil {
 		t.Fatalf("InsertClarifyMessage: %v", err)

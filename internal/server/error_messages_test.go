@@ -6,7 +6,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/amuhak/grind/internal/room"
+	"github.com/amuhak/lockin/internal/room"
 )
 
 func errBody(t *testing.T, raw []byte) string {

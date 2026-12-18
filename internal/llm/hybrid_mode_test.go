@@ -10,7 +10,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/amuhak/grind/internal/room"
+	"github.com/amuhak/lockin/internal/room"
 )
 
 func TestHybridEngineLeavesClarifyAndGradeToAgent(t *testing.T) {

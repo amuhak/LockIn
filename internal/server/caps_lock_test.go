@@ -7,7 +7,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/amuhak/grind/internal/room"
+	"github.com/amuhak/lockin/internal/room"
 )
 
 type capsSnap struct {

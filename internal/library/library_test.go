@@ -53,7 +53,7 @@ func TestSanitizeFilename(t *testing.T) {
 }
 
 func TestComputeSHA256(t *testing.T) {
-	data := []byte("grind-test-payload")
+	data := []byte("lockin-test-payload")
 	sum := sha256.Sum256(data)
 	want := hex.EncodeToString(sum[:])
 	if got := ComputeSHA256(data); got != want {

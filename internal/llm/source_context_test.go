@@ -4,8 +4,8 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/amuhak/grind/internal/db"
-	"github.com/amuhak/grind/internal/mastery"
+	"github.com/amuhak/lockin/internal/db"
+	"github.com/amuhak/lockin/internal/mastery"
 )
 
 // Retrieved chunks must be injected whole when the ~1,400-token budget allows,

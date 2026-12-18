@@ -9,10 +9,10 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/amuhak/grind/internal/auth"
-	"github.com/amuhak/grind/internal/db"
-	"github.com/amuhak/grind/internal/room"
-	"github.com/amuhak/grind/ui"
+	"github.com/amuhak/lockin/internal/auth"
+	"github.com/amuhak/lockin/internal/db"
+	"github.com/amuhak/lockin/internal/room"
+	"github.com/amuhak/lockin/ui"
 )
 
 func newUIDirServer(t *testing.T, uiDir string) *Server {
@@ -53,7 +53,7 @@ func newUIDirServer(t *testing.T, uiDir string) *Server {
 
 func getStatic(srv *Server, p string) *httptest.ResponseRecorder {
 	rec := httptest.NewRecorder()
-	srv.Handler().ServeHTTP(rec, httptest.NewRequest("GET", "http://grind.local"+p, nil))
+	srv.Handler().ServeHTTP(rec, httptest.NewRequest("GET", "http://lockin.local"+p, nil))
 	return rec
 }
 
@@ -131,7 +131,7 @@ func TestUIDirBlocksTraversalAndSymlinkEscape(t *testing.T) {
 	if err := os.MkdirAll(uiDir, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	const canary = "GRIND_UIDIR_CANARY_31c7"
+	const canary = "LOCKIN_UIDIR_CANARY_31c7"
 	secret := filepath.Join(parent, "secret.txt")
 	if err := os.WriteFile(secret, []byte(canary), 0o600); err != nil {
 		t.Fatal(err)

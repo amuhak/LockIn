@@ -5,7 +5,7 @@ import (
 	"math"
 	"testing"
 
-	"github.com/amuhak/grind/internal/db"
+	"github.com/amuhak/lockin/internal/db"
 )
 
 func currentCorrectChoice(t *testing.T, h *Hub) (right, wrong string) {

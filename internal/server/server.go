@@ -33,16 +33,16 @@ import (
 	"unicode"
 	"unicode/utf8"
 
-	"github.com/amuhak/grind/internal/agent"
-	"github.com/amuhak/grind/internal/auth"
-	"github.com/amuhak/grind/internal/db"
-	"github.com/amuhak/grind/internal/export"
-	"github.com/amuhak/grind/internal/library"
-	"github.com/amuhak/grind/internal/llm"
-	"github.com/amuhak/grind/internal/question"
-	"github.com/amuhak/grind/internal/room"
-	"github.com/amuhak/grind/internal/vision"
-	"github.com/amuhak/grind/ui"
+	"github.com/amuhak/lockin/internal/agent"
+	"github.com/amuhak/lockin/internal/auth"
+	"github.com/amuhak/lockin/internal/db"
+	"github.com/amuhak/lockin/internal/export"
+	"github.com/amuhak/lockin/internal/library"
+	"github.com/amuhak/lockin/internal/llm"
+	"github.com/amuhak/lockin/internal/question"
+	"github.com/amuhak/lockin/internal/room"
+	"github.com/amuhak/lockin/internal/vision"
+	"github.com/amuhak/lockin/ui"
 )
 
 const (
@@ -142,7 +142,7 @@ type sourceDTO struct {
 	Warnings          []string `json:"warnings,omitempty"`
 }
 
-// Server serves the Grind web app, SSE event streams, player/hosted REST API,
+// Server serves the LockIn web app, SSE event streams, player/hosted REST API,
 // room document library, exports/imports, and coding-agent bridge.
 type Server struct {
 	db           *db.DB
@@ -222,7 +222,7 @@ func newServer(database *db.DB, authMgr *auth.Manager, mgr *room.Manager, defaul
 	}
 	libStore := opts.Library
 	if libStore == nil {
-		libStore = &library.Store{RootDir: filepath.Join(os.TempDir(), "grind_library")}
+		libStore = &library.Store{RootDir: filepath.Join(os.TempDir(), "lockin_library")}
 	}
 
 	s := &Server{
@@ -440,7 +440,7 @@ func (s *Server) requireAgentBearer(next func(http.ResponseWriter, *http.Request
 		}
 		expectedHash := s.expectedRoomTokenHash(roomID, hub)
 		if expectedHash == "" || !auth.VerifyBearer(r, expectedHash) {
-			w.Header().Set("WWW-Authenticate", `Bearer realm="grind-agent"`)
+			w.Header().Set("WWW-Authenticate", `Bearer realm="lockin-agent"`)
 			writeErrorJSON(w, r, http.StatusUnauthorized, "invalid or missing room agent bearer token")
 			return
 		}
@@ -530,7 +530,7 @@ func (s *Server) resolveAgentOrMember(w http.ResponseWriter, r *http.Request, ro
 	if strings.TrimSpace(r.Header.Get("Authorization")) != "" {
 		expectedHash := s.expectedRoomTokenHash(roomID, hub)
 		if expectedHash == "" || !auth.VerifyBearer(r, expectedHash) {
-			w.Header().Set("WWW-Authenticate", `Bearer realm="grind-agent"`)
+			w.Header().Set("WWW-Authenticate", `Bearer realm="lockin-agent"`)
 			writeErrorJSON(w, r, http.StatusUnauthorized, "invalid or missing room agent bearer token")
 			return false, false, nil, false
 		}
@@ -2399,7 +2399,7 @@ func (s *Server) handleZipUpload(w http.ResponseWriter, r *http.Request, hub *ro
 	if err != nil {
 		for _, src := range added {
 			if derr := s.db.DeleteSource(up.roomID, src.ID); derr != nil {
-				log.Printf("grind: zip rollback: delete source %s in room %s: %v", src.ID, up.roomID, derr)
+				log.Printf("lockin: zip rollback: delete source %s in room %s: %v", src.ID, up.roomID, derr)
 			}
 			s.forgetSource(&src)
 		}
@@ -2749,7 +2749,7 @@ func (s *Server) startSourceIndexing(roomID, brainMode, sourceID, filename strin
 	_ = s.db.SetSourceIndexStatus(sourceID, db.SourceIndexProcessing, "")
 	go func() {
 		if err := s.opts.LLM.IndexSource(context.Background(), roomID, sourceID); err != nil {
-			log.Printf("grind: skill indexing for source %s (%s) in room %s failed: %v", sourceID, filename, roomID, err)
+			log.Printf("lockin: skill indexing for source %s (%s) in room %s failed: %v", sourceID, filename, roomID, err)
 			_ = s.db.SetSourceIndexStatus(sourceID, db.SourceIndexFailed, "skill indexing failed; see the server log")
 			return
 		}
@@ -2764,7 +2764,7 @@ func (s *Server) ResumeSourceIndexing() {
 	s.resumeConversions()
 	cands, err := s.db.ListSourceIndexCandidates(library.ImagePlaceholderPrefix)
 	if err != nil {
-		log.Printf("grind: resume source indexing: %v", err)
+		log.Printf("lockin: resume source indexing: %v", err)
 		return
 	}
 	for _, c := range cands {
@@ -2914,14 +2914,14 @@ func (s *Server) handleExport(w http.ResponseWriter, r *http.Request) {
 	case "misses-md":
 		md := export.ExportMissesMarkdown(roomTitle, exportQs)
 		w.Header().Set("Content-Type", "text/markdown; charset=utf-8")
-		w.Header().Set("Content-Disposition", `attachment; filename="grind-misses.md"`)
+		w.Header().Set("Content-Disposition", `attachment; filename="lockin-misses.md"`)
 		w.Header().Set("Cache-Control", "no-store")
 		w.WriteHeader(http.StatusOK)
 		_, _ = io.WriteString(w, md)
 	case "misses-tex":
 		tex := export.ExportMissesLaTeX(roomTitle, exportQs)
 		w.Header().Set("Content-Type", "application/x-tex; charset=utf-8")
-		w.Header().Set("Content-Disposition", `attachment; filename="grind-cheatsheet.tex"`)
+		w.Header().Set("Content-Disposition", `attachment; filename="lockin-cheatsheet.tex"`)
 		w.Header().Set("Cache-Control", "no-store")
 		w.WriteHeader(http.StatusOK)
 		_, _ = io.WriteString(w, tex)
@@ -2932,7 +2932,7 @@ func (s *Server) handleExport(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		w.Header().Set("Content-Type", "application/json; charset=utf-8")
-		w.Header().Set("Content-Disposition", `attachment; filename="grind-pack.grind.json"`)
+		w.Header().Set("Content-Disposition", `attachment; filename="lockin-pack.lockin.json"`)
 		w.Header().Set("Cache-Control", "no-store")
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write(raw)

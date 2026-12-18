@@ -7,13 +7,13 @@ import (
 	"testing"
 	"time"
 
-	"github.com/amuhak/grind/internal/db"
+	"github.com/amuhak/lockin/internal/db"
 )
 
 // openFileHub is like openTestHub but backed by an on-disk WAL database so commit cost is real.
 func openFileHub(t *testing.T, cfg Config) (*db.DB, *Hub) {
 	t.Helper()
-	database, err := db.Open(filepath.Join(t.TempDir(), "grind.db"))
+	database, err := db.Open(filepath.Join(t.TempDir(), "lockin.db"))
 	if err != nil {
 		t.Fatalf("db.Open: %v", err)
 	}

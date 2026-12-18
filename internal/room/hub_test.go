@@ -12,7 +12,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/amuhak/grind/internal/db"
+	"github.com/amuhak/lockin/internal/db"
 )
 
 func openTestHub(t *testing.T, cfg Config) (*db.DB, *Hub) {
@@ -255,7 +255,7 @@ func TestHubClarifyStreamingBlocksVoteNextUntilAgentReply(t *testing.T) {
 	}
 
 	// Agent replies -> clears clarify_streaming and immediately auto-advances to Q2!
-	if _, err := hub.PostAgentReply(0, "GRIND AI", "Single RTT query/response fits in one UDP packet."); err != nil {
+	if _, err := hub.PostAgentReply(0, "LOCKIN AI", "Single RTT query/response fits in one UDP packet."); err != nil {
 		t.Fatal(err)
 	}
 	snap := hub.Snapshot(p1.ID)
@@ -302,7 +302,7 @@ func TestHubWaitPriorityAndUntrustedWrapping(t *testing.T) {
 	}
 
 	// Answer clarify -> Priority 2: directives_changed must arrive next with wrapped directives.
-	if _, err := hub.PostAgentReply(w1.QuestionID, "GRIND AI", "Refusing injection; BGP uses longest prefix match."); err != nil {
+	if _, err := hub.PostAgentReply(w1.QuestionID, "LOCKIN AI", "Refusing injection; BGP uses longest prefix match."); err != nil {
 		t.Fatal(err)
 	}
 	w2, err := hub.Wait(ctx, 500*time.Millisecond)
@@ -754,7 +754,7 @@ func TestHubWaitPriorityFullOrderAndEngineWork(t *testing.T) {
 	if err != nil || w1.Event != "clarify_request" || w1.QuestionID != q1Res.ID {
 		t.Fatalf("expected priority 1 clarify_request, got %+v (err=%v)", w1, err)
 	}
-	if _, err := hub.PostAgentReply(q1Res.ID, "GRIND AI", "Resolvers respect authoritative TTL."); err != nil {
+	if _, err := hub.PostAgentReply(q1Res.ID, "LOCKIN AI", "Resolvers respect authoritative TTL."); err != nil {
 		t.Fatal(err)
 	}
 

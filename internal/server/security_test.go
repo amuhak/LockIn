@@ -17,10 +17,10 @@ import (
 	"testing"
 	"time"
 
-	"github.com/amuhak/grind/internal/auth"
-	"github.com/amuhak/grind/internal/db"
-	"github.com/amuhak/grind/internal/library"
-	"github.com/amuhak/grind/internal/room"
+	"github.com/amuhak/lockin/internal/auth"
+	"github.com/amuhak/lockin/internal/db"
+	"github.com/amuhak/lockin/internal/library"
+	"github.com/amuhak/lockin/internal/room"
 )
 
 func pushTestQuestion(t *testing.T, roomBase, token string, idx int) {
@@ -170,11 +170,11 @@ func TestSecurity_UIDirPathTraversal(t *testing.T) {
 	if err := os.MkdirAll(uiDir, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(uiDir, "index.html"), []byte("<html><body>Grind UI</body></html>"), 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(uiDir, "index.html"), []byte("<html><body>LockIn UI</body></html>"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 
-	const canary = "GRIND_SECRET_OUTSIDE_UI_CANARY_9f8a7b"
+	const canary = "LOCKIN_SECRET_OUTSIDE_UI_CANARY_9f8a7b"
 	canaryPath := filepath.Join(filepath.Dir(uiDir), "secret_outside.txt")
 	if err := os.WriteFile(canaryPath, []byte(canary), 0o600); err != nil {
 		t.Fatal(err)
@@ -217,7 +217,7 @@ func TestSecurity_UIDirPathTraversal(t *testing.T) {
 
 	// Sanity check: valid index.html serves 200.
 	okResp, okBody := doReq(t, &http.Client{}, "GET", ts.URL+"/", nil, nil)
-	if okResp.StatusCode != http.StatusOK || !strings.Contains(string(okBody), "Grind UI") {
+	if okResp.StatusCode != http.StatusOK || !strings.Contains(string(okBody), "LockIn UI") {
 		t.Fatalf("expected UIDir index.html to serve 200, got %d %q", okResp.StatusCode, string(okBody))
 	}
 
@@ -255,7 +255,7 @@ func TestSecurity_UIDirPathTraversal(t *testing.T) {
 		}
 
 		// 3. Direct Handler() call with httptest.NewRequest (preserves raw URL path / escapes)
-		req := httptest.NewRequest("GET", "http://grind.local"+p, nil)
+		req := httptest.NewRequest("GET", "http://lockin.local"+p, nil)
 		rec := httptest.NewRecorder()
 		srv.Handler().ServeHTTP(rec, req)
 		if rec.Code == http.StatusOK {

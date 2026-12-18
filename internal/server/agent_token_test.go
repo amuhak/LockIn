@@ -8,9 +8,9 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/amuhak/grind/internal/auth"
-	"github.com/amuhak/grind/internal/db"
-	"github.com/amuhak/grind/internal/room"
+	"github.com/amuhak/lockin/internal/auth"
+	"github.com/amuhak/lockin/internal/db"
+	"github.com/amuhak/lockin/internal/room"
 )
 
 // assertNoPlaintext fails if needle appears in any cell of any table.

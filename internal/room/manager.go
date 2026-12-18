@@ -7,7 +7,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/amuhak/grind/internal/db"
+	"github.com/amuhak/lockin/internal/db"
 )
 
 // ManagerConfig configures runtime Hub creation and lifecycle hooks for Manager.

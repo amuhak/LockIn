@@ -111,7 +111,7 @@ func TestClarifyReplyClearsOnlyAnsweredRequests(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := hub.PostAgentReply(0, "GRIND AI", "UDP: single round trip."); err != nil {
+	if _, err := hub.PostAgentReply(0, "LOCKIN AI", "UDP: single round trip."); err != nil {
 		t.Fatal(err)
 	}
 	snap := hub.Snapshot(ids[0])
@@ -123,7 +123,7 @@ func TestClarifyReplyClearsOnlyAnsweredRequests(t *testing.T) {
 	if err != nil || again.Event != "clarify_request" || again.Clarify == nil || again.Clarify.MessageID != second.ID {
 		t.Fatalf("expected the unanswered Ask Why %d to be re-offered, got %+v (%v)", second.ID, again, err)
 	}
-	if _, err := hub.PostAgentReply(0, "GRIND AI", "TCP handshake costs an extra RTT."); err != nil {
+	if _, err := hub.PostAgentReply(0, "LOCKIN AI", "TCP handshake costs an extra RTT."); err != nil {
 		t.Fatal(err)
 	}
 	if st := hub.Snapshot(ids[0]).State; st != StateActive {

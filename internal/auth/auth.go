@@ -20,13 +20,13 @@ import (
 	"unicode"
 	"unicode/utf8"
 
-	"github.com/amuhak/grind/internal/db"
+	"github.com/amuhak/lockin/internal/db"
 	"golang.org/x/crypto/argon2"
 )
 
 const (
 	// DeviceCookieName is the HttpOnly signed session cookie identifying a participant device.
-	DeviceCookieName = "grind_sid"
+	DeviceCookieName = "lockin_sid"
 
 	// PairCodeTTL is the validity window for a 6-character device-handoff code.
 	PairCodeTTL = 5 * time.Minute
@@ -127,7 +127,7 @@ func NewManagerWithSecret(database *db.DB, secret []byte) (*Manager, error) {
 }
 
 // IssueDeviceCookie creates a 32-byte random device session, persists its SHA-256 hash
-// in SQLite sessions, and writes an HMAC-signed HttpOnly grind_sid cookie.
+// in SQLite sessions, and writes an HMAC-signed HttpOnly lockin_sid cookie.
 func (m *Manager) IssueDeviceCookie(w http.ResponseWriter, r *http.Request, userID string, ttl time.Duration) error {
 	return m.IssueScopedDeviceCookie(w, r, userID, "", ttl)
 }
@@ -172,7 +172,7 @@ func (m *Manager) IssueScopedDeviceCookie(w http.ResponseWriter, r *http.Request
 }
 
 // ClearDeviceCookie best-effort deletes the active session from SQLite and overwrites
-// the grind_sid cookie with an immediately expired cookie.
+// the lockin_sid cookie with an immediately expired cookie.
 func (m *Manager) ClearDeviceCookie(w http.ResponseWriter, r *http.Request) {
 	if r != nil {
 		if c, err := r.Cookie(DeviceCookieName); err == nil {
@@ -403,7 +403,7 @@ func dummyPasswordHash() string {
 	return dummyHash
 }
 
-// AuthenticateRequest validates the grind_sid cookie HMAC in constant time and resolves
+// AuthenticateRequest validates the lockin_sid cookie HMAC in constant time and resolves
 // the active session user from SQLite, returning the user and session token hash.
 // Room-scoped (pair-claimed) sessions authenticate only for /api/r/{their room}/ requests.
 func (m *Manager) AuthenticateRequest(r *http.Request) (*db.User, string, error) {

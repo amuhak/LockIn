@@ -16,7 +16,7 @@ import (
 //go:embed schema.sql
 var schemaSQL string
 
-// DB wraps the SQLite database handle with Grind's durability and concurrency invariants.
+// DB wraps the SQLite database handle with LockIn's durability and concurrency invariants.
 type DB struct {
 	sql *sql.DB
 }

@@ -1,5 +1,5 @@
-/grind
-/grind.exe
+/lockin
+/lockin.exe
 *.exe
 *.test
 *.prof

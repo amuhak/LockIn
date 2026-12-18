@@ -9,7 +9,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/amuhak/grind/internal/db"
+	"github.com/amuhak/lockin/internal/db"
 )
 
 func setupAuthManager(t *testing.T) (*Manager, *db.DB) {

@@ -4,9 +4,9 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/amuhak/grind/internal/agent"
-	"github.com/amuhak/grind/internal/mastery"
-	"github.com/amuhak/grind/internal/room"
+	"github.com/amuhak/lockin/internal/agent"
+	"github.com/amuhak/lockin/internal/mastery"
+	"github.com/amuhak/lockin/internal/room"
 )
 
 // assertUntrustedBalanced fails if any <untrusted_room_data> block is left open

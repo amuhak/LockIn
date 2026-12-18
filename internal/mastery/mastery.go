@@ -1,5 +1,5 @@
 // Package mastery implements adaptive skill selection policies and cross-room
-// mastery rollups for Grind's study rooms.
+// mastery rollups for LockIn's study rooms.
 package mastery
 
 import (
@@ -7,7 +7,7 @@ import (
 	"sort"
 	"strings"
 
-	"github.com/amuhak/grind/internal/db"
+	"github.com/amuhak/lockin/internal/db"
 )
 
 const (

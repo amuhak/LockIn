@@ -5,7 +5,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/amuhak/grind/internal/db"
+	"github.com/amuhak/lockin/internal/db"
 )
 
 // gradedMastery runs one short-answer question for a fresh hub, applies the given SubmitGrades

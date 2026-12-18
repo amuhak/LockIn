@@ -16,8 +16,8 @@ import (
 	"sync"
 	"time"
 
-	"github.com/amuhak/grind/internal/db"
-	"github.com/amuhak/grind/internal/library"
+	"github.com/amuhak/lockin/internal/db"
+	"github.com/amuhak/lockin/internal/library"
 )
 
 // Conversion job kinds.
@@ -63,7 +63,7 @@ func (c visionDBCache) GetPage(sha256, scope string, page int) (string, bool) {
 
 func (c visionDBCache) PutPage(sha256, scope string, page int, markdown string) {
 	if err := c.db.PutVisionPage(sha256, scope, page, markdown, c.sourceID); err != nil {
-		log.Printf("grind: vision cache write: %v", err)
+		log.Printf("lockin: vision cache write: %v", err)
 	}
 }
 
@@ -121,7 +121,7 @@ func (q *convertQueue) work() {
 		func() {
 			defer func() {
 				if r := recover(); r != nil {
-					log.Printf("grind: conversion of source %s panicked: %v", j.sourceID, r)
+					log.Printf("lockin: conversion of source %s panicked: %v", j.sourceID, r)
 				}
 				q.mu.Lock()
 				delete(q.active, j.sourceID)
@@ -300,7 +300,7 @@ func (s *Server) completeConversion(src *db.SourceRow, md string) {
 func (s *Server) deleteOriginals(src *db.SourceRow) {
 	if src.StoragePath != "" {
 		if err := s.libStore.DeleteFile(src.StoragePath); err != nil && !errors.Is(err, os.ErrNotExist) {
-			log.Printf("grind: delete original of source %s: %v", src.ID, err)
+			log.Printf("lockin: delete original of source %s: %v", src.ID, err)
 		}
 	}
 	unlock := s.lockSource(src.ID)
@@ -323,7 +323,7 @@ func (s *Server) failConversion(src *db.SourceRow, cause error) {
 	if _, err := s.db.GetSource(src.RoomID, src.ID); err != nil {
 		return // deleted meanwhile
 	}
-	log.Printf("grind: vision conversion of %s (%s) in room %s failed: %v", src.ID, src.Filename, src.RoomID, cause)
+	log.Printf("lockin: vision conversion of %s (%s) in room %s failed: %v", src.ID, src.Filename, src.RoomID, cause)
 	unlock := s.lockSource(src.ID)
 	_ = s.libStore.RemovePages(src.RoomID, src.ID)
 	_ = s.db.SetSourcePagesBytes(src.ID, 0)
@@ -346,13 +346,13 @@ func (s *Server) fallbackToTextLayer(src *db.SourceRow, cause error) {
 		s.failConversion(src, cause)
 		return
 	}
-	log.Printf("grind: vision conversion of PDF %s (%s) failed, keeping its text layer: %v", src.ID, src.Filename, cause)
+	log.Printf("lockin: vision conversion of PDF %s (%s) failed, keeping its text layer: %v", src.ID, src.Filename, cause)
 	unlock := s.lockSource(src.ID)
 	err := s.db.SettleSourceOnMarkdown(src.RoomID, src.ID)
 	_ = s.libStore.RemovePages(src.RoomID, src.ID)
 	unlock()
 	if err != nil {
-		log.Printf("grind: settle source %s on its text layer: %v", src.ID, err)
+		log.Printf("lockin: settle source %s on its text layer: %v", src.ID, err)
 		return
 	}
 	s.deleteOriginals(src)
@@ -373,7 +373,7 @@ func (s *Server) afterConversion(roomID, sourceID string) {
 	}
 	hub, err := s.mgr.GetOrLoad(roomID)
 	if err != nil {
-		log.Printf("grind: after conversion of %s: load room %s: %v", sourceID, roomID, err)
+		log.Printf("lockin: after conversion of %s: load room %s: %v", sourceID, roomID, err)
 		return
 	}
 	s.notifyAndIndexApprovedSource(hub, roomID, hub.RoomMetaSnapshot().BrainMode, *src)
@@ -512,7 +512,7 @@ func (s *Server) handleUploadSourcePages(w http.ResponseWriter, r *http.Request)
 				}
 				msg := fmt.Sprintf("page %d: %v", next, stageErr)
 				if status == http.StatusInternalServerError {
-					log.Printf("grind: stage page %d of %s: %v", next, sourceID, stageErr)
+					log.Printf("lockin: stage page %d of %s: %v", next, sourceID, stageErr)
 					msg = fmt.Sprintf("page %d could not be stored", next)
 				}
 				writeErrorJSON(w, r, status, msg)
@@ -572,7 +572,7 @@ func (s *Server) handleUploadSourcePages(w http.ResponseWriter, r *http.Request)
 func (s *Server) resumeConversions() {
 	cands, err := s.db.ListConvertCandidates()
 	if err != nil {
-		log.Printf("grind: resume conversions: %v", err)
+		log.Printf("lockin: resume conversions: %v", err)
 		return
 	}
 	for _, c := range cands {

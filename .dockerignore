@@ -7,7 +7,7 @@ node_modules
 *.exe
 *.test
 *.prof
-grind
+lockin
 uploads
 data
 ejected-ui

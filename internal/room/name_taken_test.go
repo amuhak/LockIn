@@ -1,7 +1,7 @@
 package room
 
 import (
-	"github.com/amuhak/grind/internal/db"
+	"github.com/amuhak/lockin/internal/db"
 	"errors"
 	"strings"
 	"testing"

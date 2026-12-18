@@ -12,8 +12,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/amuhak/grind/internal/db"
-	"github.com/amuhak/grind/internal/question"
+	"github.com/amuhak/lockin/internal/db"
+	"github.com/amuhak/lockin/internal/question"
 )
 
 const (
@@ -353,7 +353,7 @@ func executeFuzzStep(t *testing.T, h *Hub, st *fuzzExecState, step int, b byte) 
 			}
 		}
 	case fuzzOpPostAgentReply:
-		_, err := h.PostAgentReply(0, "GRIND AI", fmt.Sprintf("Agent reply at step %d", step))
+		_, err := h.PostAgentReply(0, "LOCKIN AI", fmt.Sprintf("Agent reply at step %d", step))
 		if err != nil && !errors.Is(err, ErrInvalidState) {
 			t.Fatalf("step %d: PostAgentReply unexpected error: %v", step, err)
 		}

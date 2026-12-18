@@ -4,7 +4,7 @@ import (
 	"net/http"
 	"testing"
 
-	"github.com/amuhak/grind/internal/room"
+	"github.com/amuhak/lockin/internal/room"
 )
 
 // Issue #46: POST /lockin with no answer and no saved draft is a 400, not a graded-0 lock.

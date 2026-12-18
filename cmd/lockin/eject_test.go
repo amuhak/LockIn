@@ -8,7 +8,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/amuhak/grind/ui"
+	"github.com/amuhak/lockin/ui"
 )
 
 func TestEjectUIWritesCompleteTree(t *testing.T) {

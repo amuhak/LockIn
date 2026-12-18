@@ -1,46 +1,46 @@
 services:
-  grind:
+  lockin:
     build:
       context: .
       dockerfile: Dockerfile
-    container_name: lockin-grind
+    container_name: lockin
     restart: unless-stopped
     ports:
       # Published on the host's loopback by default: put a tunnel/reverse proxy in front.
-      # Set GRIND_PUBLISH_ADDR=0.0.0.0 to expose it on the LAN (then narrow GRIND_TRUSTED_PROXIES).
-      - "${GRIND_PUBLISH_ADDR:-127.0.0.1}:${GRIND_PORT:-8080}:8080"
+      # Set LOCKIN_PUBLISH_ADDR=0.0.0.0 to expose it on the LAN (then narrow LOCKIN_TRUSTED_PROXIES).
+      - "${LOCKIN_PUBLISH_ADDR:-127.0.0.1}:${LOCKIN_PORT:-8080}:8080"
     volumes:
-      - grind_data:/data
-      # Optional: hot-serve UI edits without rebuilding. Run `grind eject-ui --out ./ui`
-      # (or use the checkout's ./ui), uncomment this mount and set GRIND_UI_DIR=/ui:
+      - lockin_data:/data
+      # Optional: hot-serve UI edits without rebuilding. Run `lockin eject-ui --out ./ui`
+      # (or use the checkout's ./ui), uncomment this mount and set LOCKIN_UI_DIR=/ui:
       # - ./ui:/ui:ro
     extra_hosts:
       - "host.docker.internal:host-gateway"
     environment:
-      GRIND_DATA_DIR: /data
-      GRIND_BIND: 0.0.0.0
-      GRIND_PORT: 8080
-      GRIND_HOSTED: "${GRIND_HOSTED:-true}"
-      GRIND_INVITE_CODE: "${GRIND_INVITE_CODE:-}"
-      GRIND_BRAIN_MODE: "${GRIND_BRAIN_MODE:-agent}"
-      GRIND_TARGET_POLICY: "${GRIND_TARGET_POLICY:-weakest_active}"
-      GRIND_AUTO_APPROVE_UPLOADS: "${GRIND_AUTO_APPROVE_UPLOADS:-false}"
-      GRIND_LLM_URL: "${GRIND_LLM_URL:-}"
-      GRIND_LLM_API_KEY: "${GRIND_LLM_API_KEY:-}"
-      GRIND_LLM_MODEL: "${GRIND_LLM_MODEL:-}"
-      GRIND_VERIFIER_URL: "${GRIND_VERIFIER_URL:-}"
-      GRIND_VERIFIER_API_KEY: "${GRIND_VERIFIER_API_KEY:-}"
-      GRIND_VERIFIER_MODEL: "${GRIND_VERIFIER_MODEL:-}"
-      GRIND_LLM_MAX_CONCURRENCY: "${GRIND_LLM_MAX_CONCURRENCY:-2}"
-      GRIND_VISION_URL: "${GRIND_VISION_URL:-}"
-      GRIND_VISION_API_KEY: "${GRIND_VISION_API_KEY:-}"
-      GRIND_VISION_MODEL: "${GRIND_VISION_MODEL:-}"
-      GRIND_VISION_PAGES_PER_CALL: "${GRIND_VISION_PAGES_PER_CALL:-5}"
-      GRIND_VISION_CONCURRENCY: "${GRIND_VISION_CONCURRENCY:-1}"
+      LOCKIN_DATA_DIR: /data
+      LOCKIN_BIND: 0.0.0.0
+      LOCKIN_PORT: 8080
+      LOCKIN_HOSTED: "${LOCKIN_HOSTED:-true}"
+      LOCKIN_INVITE_CODE: "${LOCKIN_INVITE_CODE:-}"
+      LOCKIN_BRAIN_MODE: "${LOCKIN_BRAIN_MODE:-agent}"
+      LOCKIN_TARGET_POLICY: "${LOCKIN_TARGET_POLICY:-weakest_active}"
+      LOCKIN_AUTO_APPROVE_UPLOADS: "${LOCKIN_AUTO_APPROVE_UPLOADS:-false}"
+      LOCKIN_LLM_URL: "${LOCKIN_LLM_URL:-}"
+      LOCKIN_LLM_API_KEY: "${LOCKIN_LLM_API_KEY:-}"
+      LOCKIN_LLM_MODEL: "${LOCKIN_LLM_MODEL:-}"
+      LOCKIN_VERIFIER_URL: "${LOCKIN_VERIFIER_URL:-}"
+      LOCKIN_VERIFIER_API_KEY: "${LOCKIN_VERIFIER_API_KEY:-}"
+      LOCKIN_VERIFIER_MODEL: "${LOCKIN_VERIFIER_MODEL:-}"
+      LOCKIN_LLM_MAX_CONCURRENCY: "${LOCKIN_LLM_MAX_CONCURRENCY:-2}"
+      LOCKIN_VISION_URL: "${LOCKIN_VISION_URL:-}"
+      LOCKIN_VISION_API_KEY: "${LOCKIN_VISION_API_KEY:-}"
+      LOCKIN_VISION_MODEL: "${LOCKIN_VISION_MODEL:-}"
+      LOCKIN_VISION_PAGES_PER_CALL: "${LOCKIN_VISION_PAGES_PER_CALL:-5}"
+      LOCKIN_VISION_CONCURRENCY: "${LOCKIN_VISION_CONCURRENCY:-1}"
       # Requests reach the container from Docker's gateway, not loopback: trust X-Forwarded-For
       # from private ranges so per-visitor rate limits see real client IPs behind a tunnel.
-      GRIND_TRUSTED_PROXIES: "${GRIND_TRUSTED_PROXIES:-172.16.0.0/12,192.168.0.0/16,10.0.0.0/8}"
-      GRIND_UI_DIR: "${GRIND_UI_DIR:-}"
+      LOCKIN_TRUSTED_PROXIES: "${LOCKIN_TRUSTED_PROXIES:-172.16.0.0/12,192.168.0.0/16,10.0.0.0/8}"
+      LOCKIN_UI_DIR: "${LOCKIN_UI_DIR:-}"
 
 volumes:
-  grind_data:
+  lockin_data:

@@ -5,7 +5,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/amuhak/grind/internal/question"
+	"github.com/amuhak/lockin/internal/question"
 )
 
 func floatPtr(v float64) *float64 { return &v }
@@ -27,7 +27,7 @@ func sampleExportQuestions() []ExportQuestion {
 			UserScore:    floatPtr(0.0),
 			Clarify: []ClarifyEntry{
 				{SenderType: "user", SenderName: "alice", Content: "Why use updated EstimatedRTT_1?"},
-				{SenderType: "ai", SenderName: "Grind AI", Content: "Kurose & Ross updates $EstimatedRTT'$ first."},
+				{SenderType: "ai", SenderName: "LockIn AI", Content: "Kurose & Ross updates $EstimatedRTT'$ first."},
 			},
 		},
 		{
@@ -156,7 +156,7 @@ func TestExportAndParsePackJSON(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ParsePackJSON failed: %v", err)
 	}
-	if pack.Format != "grind-pack" || pack.Version != 1 || pack.RoomTitle != "Networks Room" {
+	if pack.Format != "lockin-pack" || pack.Version != 1 || pack.RoomTitle != "Networks Room" {
 		t.Fatalf("unexpected pack metadata: %+v", pack)
 	}
 	if len(pack.Questions) != len(qs) {
@@ -181,7 +181,7 @@ func TestExportAndParsePackJSON(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ParsePackJSON bare array failed: %v", err)
 	}
-	if barePack.Format != "grind-pack" || barePack.Version != 1 || len(barePack.Questions) != 2 {
+	if barePack.Format != "lockin-pack" || barePack.Version != 1 || len(barePack.Questions) != 2 {
 		t.Fatalf("unexpected barePack: %+v", barePack)
 	}
 
@@ -189,7 +189,7 @@ func TestExportAndParsePackJSON(t *testing.T) {
 	if _, err := ParsePackJSON([]byte(`{"format":"other","version":1,"questions":[]}`)); err == nil {
 		t.Error("expected error for unsupported format")
 	}
-	if _, err := ParsePackJSON([]byte(`{"format":"grind-pack","version":99,"questions":[]}`)); err == nil {
+	if _, err := ParsePackJSON([]byte(`{"format":"lockin-pack","version":99,"questions":[]}`)); err == nil {
 		t.Error("expected error for unsupported version")
 	}
 	if _, err := ParsePackJSON([]byte(`[123]`)); err == nil {

@@ -19,12 +19,12 @@ import (
 	"testing"
 	"time"
 
-	"github.com/amuhak/grind/internal/auth"
-	"github.com/amuhak/grind/internal/db"
-	"github.com/amuhak/grind/internal/export"
-	"github.com/amuhak/grind/internal/library"
-	"github.com/amuhak/grind/internal/llm"
-	"github.com/amuhak/grind/internal/room"
+	"github.com/amuhak/lockin/internal/auth"
+	"github.com/amuhak/lockin/internal/db"
+	"github.com/amuhak/lockin/internal/export"
+	"github.com/amuhak/lockin/internal/library"
+	"github.com/amuhak/lockin/internal/llm"
+	"github.com/amuhak/lockin/internal/room"
 )
 
 type testEnv struct {
@@ -38,7 +38,7 @@ type testEnv struct {
 
 func setupTestServer(t *testing.T, trustNames bool, cfg room.Config) *testEnv {
 	t.Helper()
-	dbPath := filepath.Join(t.TempDir(), "grind_test.db")
+	dbPath := filepath.Join(t.TempDir(), "lockin_test.db")
 	database, err := db.Open(dbPath)
 	if err != nil {
 		t.Fatalf("db.Open: %v", err)
@@ -221,7 +221,7 @@ func TestServerSecurityHeadersAgentBridgeAndAntiCheatSSE(t *testing.T) {
 		t.Fatalf("expected 201 Created, got %d", rPush.StatusCode)
 	}
 
-	// 6. Player joins -> gets HttpOnly grind_sid cookie -> opens live SSE stream
+	// 6. Player joins -> gets HttpOnly lockin_sid cookie -> opens live SSE stream
 	playerClient := newClientWithJar(t)
 	rJoin, _ := doReq(t, playerClient, "POST", roomBase+"/join", map[string]string{"display_name": "Amulya"}, nil)
 	if rJoin.StatusCode != http.StatusOK {

@@ -12,7 +12,7 @@ import (
 	"sync"
 	"testing"
 
-	"github.com/amuhak/grind/internal/db"
+	"github.com/amuhak/lockin/internal/db"
 )
 
 var chunkIDRe = regexp.MustCompile(`chunk_id=(\d+)`)
