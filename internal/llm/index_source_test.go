@@ -75,8 +75,8 @@ func TestIndexSourceBatchesLargeSources(t *testing.T) {
 		t.Fatalf("IndexSource: %v", err)
 	}
 
-	if len(batchSizes) != 3 {
-		t.Fatalf("expected 3 batched calls for %d chunks, got %d (%v)", total, len(batchSizes), batchSizes)
+	if want := (total + indexSourceBatchSize - 1) / indexSourceBatchSize; len(batchSizes) != want {
+		t.Fatalf("expected %d batched calls for %d chunks, got %d (%v)", want, total, len(batchSizes), batchSizes)
 	}
 	sum := 0
 	for _, n := range batchSizes {
