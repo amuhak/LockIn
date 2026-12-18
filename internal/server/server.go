@@ -123,6 +123,9 @@ type sourceDTO struct {
 	UploadedByName string  `json:"uploaded_by_name"`
 	CreatedAt      int64   `json:"created_at"`
 	ChunkCount     int     `json:"chunk_count"`
+	// IndexStatus: processing | ready | failed | unread ("" for sources awaiting approval).
+	IndexStatus string `json:"index_status,omitempty"`
+	IndexError  string `json:"index_error,omitempty"`
 
 	// Upload-only diagnostics (e.g. most PDF pages had no extractable text).
 	EmptyPagesSkipped int      `json:"empty_pages_skipped,omitempty"`
@@ -1887,10 +1890,11 @@ func (s *Server) handleListSources(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	states, _ := s.db.SourceIndexStates(roomID)
 	dtos := make([]sourceDTO, 0, len(sources))
 	for _, src := range sources {
 		chunks, _ := s.db.GetSourceChunks(src.ID)
-		dtos = append(dtos, toSourceDTO(src, len(chunks)))
+		dtos = append(dtos, withIndexState(toSourceDTO(src, len(chunks)), states))
 	}
 
 	writeJSON(w, r, http.StatusOK, map[string]any{
@@ -2469,19 +2473,64 @@ func (s *Server) handleGetSource(w http.ResponseWriter, r *http.Request) {
 // built-in indexing trigger: the engine worker never consumes source_added.
 func (s *Server) notifyAndIndexApprovedSource(hub *room.Hub, roomID, brainMode string, src db.SourceRow) {
 	hub.NotifySourceAdded(src)
-	if s.hasFallbackLLM() && (brainMode == "api" || brainMode == "hybrid") {
-		go func() {
-			ctx, cancel := context.WithTimeout(context.Background(), sourceIndexTimeout)
-			defer cancel()
-			if err := s.opts.LLM.IndexSource(ctx, roomID, src.ID); err != nil {
-				log.Printf("grind: skill indexing for source %s (%s) in room %s failed: %v", src.ID, src.Filename, roomID, err)
-			}
-		}()
-	}
+	s.startSourceIndexing(roomID, brainMode, src.ID, src.Filename, s.sourceIsPlaceholderOnly(src.ID))
 }
 
-// sourceIndexTimeout bounds batched skill indexing of one source (many LLM calls for large documents).
-const sourceIndexTimeout = 10 * time.Minute
+// sourceIsPlaceholderOnly reports whether every stored chunk is an unread-image placeholder.
+func (s *Server) sourceIsPlaceholderOnly(sourceID string) bool {
+	chunks, err := s.db.GetSourceChunks(sourceID)
+	if err != nil || len(chunks) == 0 {
+		return false
+	}
+	for _, c := range chunks {
+		if !library.IsPlaceholderText(c.Content) {
+			return false
+		}
+	}
+	return true
+}
+
+// startSourceIndexing records a source's processing status and, in api/hybrid rooms with a
+// built-in AI, queues skill indexing (the engine runs one source at a time). Sources whose text is
+// only an unread-image placeholder are marked unread instead of being indexed.
+func (s *Server) startSourceIndexing(roomID, brainMode, sourceID, filename string, placeholderOnly bool) {
+	if placeholderOnly {
+		_ = s.db.SetSourceIndexStatus(sourceID, db.SourceIndexUnread, "")
+		return
+	}
+	if !s.hasFallbackLLM() || (brainMode != "api" && brainMode != "hybrid") {
+		// Agent rooms: the text is extracted and searchable; the agent reads it on its own.
+		_ = s.db.SetSourceIndexStatus(sourceID, db.SourceIndexReady, "")
+		return
+	}
+	_ = s.db.SetSourceIndexStatus(sourceID, db.SourceIndexProcessing, "")
+	go func() {
+		if err := s.opts.LLM.IndexSource(context.Background(), roomID, sourceID); err != nil {
+			log.Printf("grind: skill indexing for source %s (%s) in room %s failed: %v", sourceID, filename, roomID, err)
+			_ = s.db.SetSourceIndexStatus(sourceID, db.SourceIndexFailed, err.Error())
+			return
+		}
+		_ = s.db.SetSourceIndexStatus(sourceID, db.SourceIndexReady, "")
+	}()
+}
+
+// ResumeSourceIndexing settles sources left without a final status: indexing interrupted by a
+// restart is re-queued, and sources uploaded before statuses existed get one.
+func (s *Server) ResumeSourceIndexing() {
+	cands, err := s.db.ListSourceIndexCandidates(library.ImagePlaceholderPrefix)
+	if err != nil {
+		log.Printf("grind: resume source indexing: %v", err)
+		return
+	}
+	for _, c := range cands {
+		placeholderOnly := c.Chunks > 0 && c.Placeholders == c.Chunks
+		if c.Status == "" && !placeholderOnly && c.Untagged == 0 {
+			_ = s.db.SetSourceIndexStatus(c.SourceID, db.SourceIndexReady, "")
+			continue
+		}
+		s.startSourceIndexing(c.RoomID, c.BrainMode, c.SourceID, c.SourceID, placeholderOnly)
+	}
+}
 
 func toSourceDTO(src db.SourceRow, chunkCount int) sourceDTO {
 	return sourceDTO{
@@ -2498,6 +2547,14 @@ func toSourceDTO(src db.SourceRow, chunkCount int) sourceDTO {
 		CreatedAt:      src.CreatedAt,
 		ChunkCount:     chunkCount,
 	}
+}
+
+// withIndexState fills a DTO's processing status from the room's status map.
+func withIndexState(dto sourceDTO, states map[string]db.SourceIndexState) sourceDTO {
+	if st, ok := states[dto.ID]; ok {
+		dto.IndexStatus, dto.IndexError = st.Status, st.Error
+	}
+	return dto
 }
 
 func (s *Server) handleExport(w http.ResponseWriter, r *http.Request) {
