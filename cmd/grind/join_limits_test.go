@@ -1,0 +1,24 @@
+package main
+
+import "testing"
+
+func TestParseServeConfigJoinLimits(t *testing.T) {
+	cfg, err := parseServeConfig(nil, mapGetenv(nil))
+	if err != nil || cfg.MaxPlayers != 100 || cfg.JoinRateLimit != 60 {
+		t.Fatalf("defaults: %+v, %v", cfg, err)
+	}
+	cfg, err = parseServeConfig(nil, mapGetenv(map[string]string{"GRIND_MAX_PLAYERS": "7", "GRIND_JOIN_RATE_LIMIT": "9"}))
+	if err != nil || cfg.MaxPlayers != 7 || cfg.JoinRateLimit != 9 {
+		t.Fatalf("env: %+v, %v", cfg, err)
+	}
+	cfg, err = parseServeConfig([]string{"--max-players", "2000", "--join-rate-limit", "0"}, mapGetenv(map[string]string{"GRIND_MAX_PLAYERS": "7"}))
+	if err != nil || cfg.MaxPlayers != 2000 || cfg.JoinRateLimit != 0 {
+		t.Fatalf("flag override: %+v, %v", cfg, err)
+	}
+	if unlimitedIfZero(0) != -1 || unlimitedIfZero(5) != 5 {
+		t.Fatal("unlimitedIfZero")
+	}
+	if _, err := parseServeConfig([]string{"--max-players", "-1"}, mapGetenv(nil)); err == nil {
+		t.Fatal("negative --max-players should be rejected")
+	}
+}

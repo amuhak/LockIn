@@ -135,6 +135,8 @@ type serveConfig struct {
 	VerifierAPIKey     string
 	VerifierModel      string
 	LLMMaxConcurrency  int
+	MaxPlayers         int // per-room member cap; 0 = unlimited
+	JoinRateLimit      int // new-member joins per minute per client IP; 0 = unlimited
 }
 
 func parseServeConfig(args []string, getenv func(string) string) (*serveConfig, error) {
@@ -159,6 +161,15 @@ func parseServeConfig(args []string, getenv func(string) string) (*serveConfig, 
 		return nil, err
 	}
 	defLLMConcurrency, err := envInt(getenv, "GRIND_LLM_MAX_CONCURRENCY", 2)
+	if err != nil {
+		return nil, err
+	}
+
+	defMaxPlayers, err := envInt(getenv, "GRIND_MAX_PLAYERS", 100)
+	if err != nil {
+		return nil, err
+	}
+	defJoinRate, err := envInt(getenv, "GRIND_JOIN_RATE_LIMIT", 60)
 	if err != nil {
 		return nil, err
 	}
@@ -192,6 +203,8 @@ func parseServeConfig(args []string, getenv func(string) string) (*serveConfig, 
 	fsFlags.StringVar(&cfg.VerifierAPIKey, "verifier-api-key", envStr(getenv, "GRIND_VERIFIER_API_KEY", ""), "Secondary verifier LLM API key (env: GRIND_VERIFIER_API_KEY)")
 	fsFlags.StringVar(&cfg.VerifierModel, "verifier-model", envStr(getenv, "GRIND_VERIFIER_MODEL", ""), "Secondary verifier LLM model name (env: GRIND_VERIFIER_MODEL)")
 	fsFlags.IntVar(&cfg.LLMMaxConcurrency, "llm-max-concurrency", defLLMConcurrency, "Max concurrent outbound LLM requests across rooms (env: GRIND_LLM_MAX_CONCURRENCY)")
+	fsFlags.IntVar(&cfg.MaxPlayers, "max-players", defMaxPlayers, "Max players per room, 0 = unlimited (env: GRIND_MAX_PLAYERS)")
+	fsFlags.IntVar(&cfg.JoinRateLimit, "join-rate-limit", defJoinRate, "Max new joins per minute per client IP, 0 = unlimited (env: GRIND_JOIN_RATE_LIMIT)")
 
 	if err := fsFlags.Parse(args); err != nil {
 		return nil, err
@@ -265,7 +278,22 @@ func parseServeConfig(args []string, getenv func(string) string) (*serveConfig, 
 		return nil, fmt.Errorf("--llm-max-concurrency must be >= 1, got %d", cfg.LLMMaxConcurrency)
 	}
 
+	if cfg.MaxPlayers < 0 {
+		return nil, fmt.Errorf("--max-players must be >= 0, got %d", cfg.MaxPlayers)
+	}
+	if cfg.JoinRateLimit < 0 {
+		return nil, fmt.Errorf("--join-rate-limit must be >= 0, got %d", cfg.JoinRateLimit)
+	}
+
 	return cfg, nil
+}
+
+// unlimitedIfZero maps the CLI convention (0 = unlimited) onto the library one (<0 = unlimited).
+func unlimitedIfZero(n int) int {
+	if n == 0 {
+		return -1
+	}
+	return n
 }
 
 func envStr(getenv func(string) string, key, fallback string) string {
@@ -352,6 +380,7 @@ func runServe(args []string) error {
 
 	mgr := room.NewManager(database, room.ManagerConfig{
 		TrustNames: cfg.TrustNames,
+		MaxPlayers: unlimitedIfZero(cfg.MaxPlayers),
 		OnHubOpen:  llmEng.StartRoom,
 		OnHubClose: llmEng.StopRoom,
 	})
@@ -390,6 +419,7 @@ func runServe(args []string) error {
 		ExtractorCmd:       cfg.Extractor,
 		AutoApproveUploads: cfg.AutoApproveUploads,
 		Version:            version,
+		JoinRateLimit:      unlimitedIfZero(cfg.JoinRateLimit),
 	})
 	if err != nil {
 		return fmt.Errorf("init http server: %w", err)

@@ -17,6 +17,8 @@ type ManagerConfig struct {
 	BrainOfflineAfter   time.Duration
 	GradingTimeout      time.Duration
 	TickInterval        time.Duration
+	MaxPlayers          int // per-room member cap (0 = default 100, <0 unlimited)
+	BroadcastInterval   time.Duration
 	OnHubOpen           func(*Hub)
 	OnHubClose          func(string)
 }
@@ -49,6 +51,8 @@ func (m *Manager) hubConfig(roomID string) Config {
 		BrainOfflineAfter:   m.cfg.BrainOfflineAfter,
 		GradingTimeout:      m.cfg.GradingTimeout,
 		TickInterval:        m.cfg.TickInterval,
+		MaxPlayers:          m.cfg.MaxPlayers,
+		BroadcastInterval:   m.cfg.BroadcastInterval,
 	}
 }
 
