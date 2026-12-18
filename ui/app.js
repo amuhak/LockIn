@@ -1041,7 +1041,7 @@
   }
 
   function getConstraintLabel(q, roomPhase) {
-    if (!q) return roomPhase || 'STANDBY';
+    if (!q) return roomPhase ? enumLabel(roomPhase) : 'STANDBY';
     const qType = String(q.type || q.q_type || 'single').toLowerCase();
     if (qType === 'single') return 'SELECT 01';
     if (qType === 'multiple') {
@@ -2413,7 +2413,7 @@
       const chunkCount = src.chunk_count !== undefined ? src.chunk_count : src.chunks;
       if (chunkCount !== undefined) {
         const chSpan = document.createElement('span');
-        chSpan.textContent = chunkCount + ' CHUNKS';
+        chSpan.textContent = chunkCount + (Number(chunkCount) === 1 ? ' CHUNK' : ' CHUNKS');
         sub.appendChild(chSpan);
       }
 
