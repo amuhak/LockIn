@@ -1136,17 +1136,20 @@ code, pre {
   z-index: 80;
   background: rgba(0, 0, 0, 0.72);
   display: flex;
-  align-items: flex-start;
-  justify-content: center;
-  padding: 40px 16px;
+  align-items: stretch;
+  justify-content: flex-end;
+  padding: 0;
   overflow-y: auto;
 }
 
+/* Full-height, edge-to-edge drawer anchored to the right (no floating card) */
 .rams-panel {
   width: 100%;
   max-width: 680px;
+  min-height: 100%;
   background: var(--bg);
-  border: 1px solid var(--rule-heavy);
+  border: none;
+  border-left: 1px solid var(--rule-heavy);
 }
 
 .rams-panel-head {
@@ -1364,9 +1367,26 @@ code, pre {
 }
 
 .rams-check input[type="checkbox"] {
-  width: 14px;
-  height: 14px;
-  accent-color: var(--accent);
+  appearance: none;
+  -webkit-appearance: none;
+  flex: 0 0 auto;
+  width: 16px;
+  height: 16px;
+  margin: 0;
+  border: 1px solid var(--rule-heavy);
+  border-radius: 0;
+  background: var(--bg-recess);
+  cursor: pointer;
+}
+
+.rams-check input[type="checkbox"]:checked {
+  background: var(--accent);
+  box-shadow: inset 0 0 0 3px var(--bg-recess); /* inset square mark, no radius */
+}
+
+.rams-check input[type="checkbox"]:focus-visible {
+  outline: 1px solid var(--accent);
+  outline-offset: 2px;
 }
 
 .rams-form-actions {
@@ -1995,5 +2015,15 @@ code, pre {
   .rams-log-btn,
   .rams-hist-item {
     min-height: 44px;
+  }
+}
+
+/* ============================================================================
+   TOUCH DEVICES: no keyboard affordances
+   ============================================================================ */
+@media (pointer: coarse) {
+  .kbd-hint,
+  .rams-act-meta {
+    display: none;
   }
 }

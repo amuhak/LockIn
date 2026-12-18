@@ -586,6 +586,7 @@
       htmlLabels: false,
       flowchart: { htmlLabels: false },
       themeVariables: {
+        radius: 0, // forbidden list: no rounded corners (state diagrams ignore it; see renderMermaidAsync)
         darkMode: pol !== 'light',
         background: 'transparent',
         primaryColor: bgRecess,
@@ -634,6 +635,8 @@
       if (!svgStr || /<script[\s>]/i.test(svgStr) || /\son[a-z]+\s*=/i.test(svgStr)) {
         throw new Error('Unsafe Mermaid SVG output');
       }
+      // Square corners: some diagram types hard-code rect rx/ry regardless of theme.
+      svgStr = svgStr.replace(/<rect\b[^>]*>/g, (tag) => tag.replace(/\s(rx|ry)="[^"]*"/g, ' $1="0"'));
       if (!/\sxmlns=/.test(svgStr)) {
         svgStr = svgStr.replace(/^<svg\b/i, '<svg xmlns="http://www.w3.org/2000/svg"');
       }
@@ -1963,7 +1966,7 @@
       const voted = activePlayers.filter((p) => Boolean(p.voted_next));
       const myPlayer = me ? players.find((p) => String(p.id || p.user_id) === String(me.id)) : null;
       const iVoted = Boolean(myPlayer && myPlayer.voted_next);
-      dom.voteNextLabel.textContent = (iVoted ? 'VOTED NEXT ' : 'VOTE NEXT [N] ') +
+      dom.voteNextLabel.textContent = (iVoted ? 'VOTED NEXT ' : 'VOTE NEXT ') +
         '(' + voted.length + '/' + Math.max(1, activePlayers.length) + ')';
       const buf = Number((state && (state.buffer_count ?? state.buffered_count)) || 0);
       dom.actBufferMeta.textContent = 'BUFFER: ' + pad2(buf) + ' READY';
@@ -2636,6 +2639,7 @@
       renderDirectives(list);
     } else if (eventName === 'sources') {
       if (!dom.panelSources.hidden) refreshSourcesList();
+      else refreshRailSourcesCount();
     } else if (eventName === 'toast' && payload) {
       showToast(payload.message || payload.text || String(rawData), payload.kind || payload.level || '');
     }
@@ -3428,7 +3432,20 @@
     return app.globalMeta;
   }
 
+  // Rail "N SOURCES" label: the room snapshot does not carry a count, so load it
+  // on boot / after every join (failures are silent; the panel shows its own errors).
+  async function refreshRailSourcesCount() {
+    try {
+      const res = await apiRequest('/sources');
+      const items = Array.isArray(res) ? res : ((res && (res.sources || res.items)) || []);
+      dom.railSourcesCount.textContent = items.length + ' SOURCES';
+    } catch (_) {
+      // Not joined yet or unreachable; keep the previous label
+    }
+  }
+
   async function bootstrapRoomState() {
+    refreshRailSourcesCount();
     try {
       const meta = await apiRequest('/meta');
       app.meta = meta;

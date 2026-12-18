@@ -4,7 +4,7 @@
    ============================================================================ */
 
 :root,
-[data-polarity="anodized"] {
+:root[data-polarity="anodized"] {
   --bg: #141413;
   --bg-recess: #10100f;
   --bg-hover: #1b1b19;
@@ -24,7 +24,7 @@
   --led-off: #353430;
 }
 
-[data-polarity="dark"] {
+:root[data-polarity="dark"] {
   --bg: #000000;
   --bg-recess: #090909;
   --bg-hover: #111110;
@@ -44,7 +44,7 @@
   --led-off: #30302d;
 }
 
-[data-polarity="light"] {
+:root[data-polarity="light"] {
   --bg: #eae8e1;
   --bg-recess: #dfddd5;
   --bg-hover: #e2e0d8;

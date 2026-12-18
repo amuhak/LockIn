@@ -287,7 +287,8 @@
         <form id="numeric-form" class="rams-numeric-row">
           <input type="text" inputmode="decimal" class="rams-numeric-input" id="numeric-input" placeholder="Enter numeric value..." autocomplete="off" />
           <span class="rams-numeric-unit" id="numeric-unit" hidden></span>
-          <button type="submit" class="rams-numeric-btn" id="numeric-lock-btn">LOCK IN</button>
+          <!-- Enter submits the form; the actuator bar carries the only visible LOCK IN -->
+          <button type="submit" class="rams-numeric-btn" id="numeric-lock-btn" hidden tabindex="-1">LOCK IN</button>
         </form>
         <div class="rams-numeric-hints">
           <span class="micro" id="numeric-fraction-hint" hidden>FRACTIONS ACCEPTED (E.G. 3/8)</span>
@@ -306,7 +307,7 @@
       <!-- Ordering Input Scope -->
       <section class="rams-ordering-scope" id="ordering-scope" hidden>
         <div class="rams-ordering-head">
-          <span class="micro">ORDERING // DRAG ROWS OR USE ARROWS (01 = FIRST)</span>
+          <span class="micro">ORDERING // <span class="kbd-hint">DRAG ROWS OR </span>USE ARROWS (01 = FIRST)</span>
         </div>
         <div class="rams-options" id="ordering-list"></div>
       </section>
@@ -366,7 +367,7 @@
       <!-- Bottom Physical Actuator Bar -->
       <div class="rams-actions" id="actions-active" hidden>
         <button type="button" class="rams-act primary" id="btn-lockin">
-          <span class="led on"></span> LOCK IN [ENTER]
+          <span class="led on"></span> LOCK IN <span class="kbd-hint">[ENTER]</span>
         </button>
         <button type="button" class="rams-act" id="btn-reveal">SUBMIT &amp; REVEAL</button>
         <button type="button" class="rams-act dim-act" id="btn-skip">SKIP</button>
@@ -375,7 +376,7 @@
 
       <div class="rams-actions" id="actions-revealed" hidden>
         <button type="button" class="rams-act ok-act" id="btn-vote-next">
-          <span class="led ok"></span> <span id="vote-next-label">VOTE NEXT [N]</span>
+          <span class="led ok"></span> <span id="vote-next-label">VOTE NEXT</span> <span class="kbd-hint">[N]</span>
         </button>
         <button type="button" class="rams-act" id="btn-force-next">FORCE NEXT</button>
         <span class="rams-act-meta tabnum" id="act-buffer-meta">BUFFER: 00 READY</span>
@@ -417,7 +418,8 @@
         <div class="rams-chips">
           <button type="button" class="rams-chip" data-directive-chip="Shorter prompts">Shorter</button>
           <button type="button" class="rams-chip" data-directive-chip="Harder questions">Harder</button>
-          <button type="button" class="rams-chip" data-directive-chip="Numeric only">Numeric</button>
+          <button type="button" class="rams-chip" data-directive-chip="Numeric only">Numeric only</button>
+          <button type="button" class="rams-chip" data-directive-chip="Drill my most recent missed topic">Drill last miss</button>
         </div>
         <form id="directive-form" class="rams-input-line">
           <input type="text" id="directive-input" placeholder="e.g. next 5 numeric..." autocomplete="off" />
