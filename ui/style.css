@@ -904,6 +904,17 @@ code, pre {
   .rams-act-meta {
     display: none;
   }
+
+  /* Locked state (~562px of buttons) overflows a ~509px column at 820: tighten
+     padding and let labels shrink/wrap instead of scrolling the bar. */
+  .rams-actions .rams-act {
+    flex: 0 1 auto;
+    min-width: 0;
+    padding-left: 12px;
+    padding-right: 12px;
+    white-space: normal;
+    text-align: center;
+  }
 }
 
 /* ============================================================================
