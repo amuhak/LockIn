@@ -445,6 +445,67 @@
     return n + (Number(n) === 1 ? ' SOURCE' : ' SOURCES');
   }
 
+  // --------------------------------------------------------------------------
+  // New-build detection: a server restart with a different UI build keeps old
+  // tabs on the old script (SSE reconnects, the page does not reload). Compare
+  // this script's ETag at load with the server's now and offer a reload.
+  // --------------------------------------------------------------------------
+  const UI_SCRIPT_URL = (document.currentScript && document.currentScript.src) || '';
+  let uiBuildTag = null;
+  let uiBuildChecking = false;
+
+  async function fetchUiBuildTag() {
+    if (!UI_SCRIPT_URL) return null;
+    const res = await fetch(UI_SCRIPT_URL, { method: 'HEAD', cache: 'no-store', credentials: 'same-origin' });
+    if (!res.ok) return null;
+    return res.headers.get('ETag');
+  }
+
+  async function checkUiBuild() {
+    if (uiBuildChecking || document.getElementById('update-bar')) return;
+    uiBuildChecking = true;
+    try {
+      const tag = await fetchUiBuildTag();
+      if (!tag) return;
+      if (uiBuildTag === null) {
+        uiBuildTag = tag;
+      } else if (tag !== uiBuildTag) {
+        showUpdateBar();
+      }
+    } catch (_) {
+      // Offline or server restarting: the next check retries.
+    } finally {
+      uiBuildChecking = false;
+    }
+  }
+
+  function showUpdateBar() {
+    if (document.getElementById('update-bar')) return;
+    const bar = document.createElement('div');
+    bar.id = 'update-bar';
+    bar.className = 'rams-update-bar';
+    bar.setAttribute('role', 'status');
+    const msg = document.createElement('span');
+    msg.textContent = 'A NEW VERSION OF GRIND IS AVAILABLE';
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'rams-mini-btn';
+    btn.textContent = 'RELOAD';
+    btn.addEventListener('click', () => window.location.reload());
+    bar.appendChild(msg);
+    bar.appendChild(btn);
+    document.body.appendChild(bar);
+    announce('A new version of Grind is available. Reload to update.');
+  }
+
+  function initUiBuildWatch() {
+    checkUiBuild();
+    setInterval(checkUiBuild, 120000);
+    document.addEventListener('visibilitychange', () => {
+      if (document.visibilityState === 'visible') checkUiBuild();
+    });
+  }
+
   function showToast(msg, kind) {
     if (!msg) return;
     announce(msg);
@@ -3144,6 +3205,7 @@
       es = new EventSource(url);
       es.onopen = () => {
         app.sseConnected = true;
+        checkUiBuild();
       };
       ['state', 'clarify', 'directives', 'sources', 'toast'].forEach((evName) => {
         es.addEventListener(evName, (ev) => {
@@ -4006,6 +4068,7 @@
 
     await bootstrapRoomState();
     initSseTransport();
+    initUiBuildWatch();
   }
 
   if (document.readyState === 'loading') {

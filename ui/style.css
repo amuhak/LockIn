@@ -304,6 +304,27 @@ code, pre {
   border-top-color: var(--warn);
 }
 
+.rams-update-bar {
+  position: fixed;
+  top: 0;
+  left: 0;
+  right: 0;
+  z-index: 90;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 14px;
+  padding: 6px 18px;
+  padding-top: calc(6px + env(safe-area-inset-top, 0px));
+  background: var(--bg-recess);
+  border-bottom: 1px solid var(--accent);
+  box-shadow: inset 3px 0 0 0 var(--accent);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  letter-spacing: 0.04em;
+  color: var(--fg);
+}
+
 .rams-toast-close {
   font-family: var(--font-mono);
   font-size: 11px;
