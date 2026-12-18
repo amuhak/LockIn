@@ -496,6 +496,13 @@ func runServe(args []string) error {
 		return err
 	}
 
+	visionCfg := vision.Config{
+		BaseURL:      cfg.VisionURL,
+		APIKey:       cfg.VisionAPIKey,
+		Model:        cfg.VisionModel,
+		PagesPerCall: cfg.VisionPagesPerCall,
+		Concurrency:  cfg.VisionConcurrency,
+	}
 	srv, err := server.NewMulti(database, authMgr, mgr, server.Options{
 		RoomID:             cfg.RoomID,
 		DefaultRoomID:      cfg.RoomID,
@@ -508,13 +515,7 @@ func runServe(args []string) error {
 		LLM:                llmEng,
 		Library:            libStore,
 		ExtractorCmd:       cfg.Extractor,
-		Vision: vision.Config{
-			BaseURL:      cfg.VisionURL,
-			APIKey:       cfg.VisionAPIKey,
-			Model:        cfg.VisionModel,
-			PagesPerCall: cfg.VisionPagesPerCall,
-			Concurrency:  cfg.VisionConcurrency,
-		},
+		Vision:             visionCfg,
 		AutoApproveUploads: cfg.AutoApproveUploads,
 		Version:            version,
 		JoinRateLimit:      unlimitedIfZero(cfg.JoinRateLimit),

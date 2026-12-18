@@ -1162,7 +1162,9 @@ func TestSecurity_GuestUploadBlockedAndNonHostRequiresApproval(t *testing.T) {
 		t.Fatalf("following download_text_url %q failed: %d %s", waitRes.SourceAdded.DownloadTextURL, rFollowText.StatusCode, string(rawFollowText))
 	}
 	rFollowRaw, rawFollowRaw := doReq(t, &http.Client{}, "GET", ts.URL+waitRes.SourceAdded.DownloadRawURL, nil, agentHdr)
-	if rFollowRaw.StatusCode != http.StatusOK || string(rawFollowRaw) != "# Lecture 4\nCongestion avoidance uses AIMD." {
+	// Originals are not kept once converted: the "raw" URL serves the Markdown too (still framed
+	// as untrusted for an agent).
+	if rFollowRaw.StatusCode != http.StatusOK || !strings.Contains(string(rawFollowRaw), "# Lecture 4\nCongestion avoidance uses AIMD.") || !strings.HasPrefix(string(rawFollowRaw), "<untrusted_room_data") {
 		t.Fatalf("following download_raw_url %q failed: %d %s", waitRes.SourceAdded.DownloadRawURL, rFollowRaw.StatusCode, string(rawFollowRaw))
 	}
 }

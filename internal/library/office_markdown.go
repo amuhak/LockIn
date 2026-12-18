@@ -239,17 +239,20 @@ func docxXMLToMarkdown(rawXML []byte, numbering *docxNumbering) (string, error) 
 	}
 
 	var (
-		inPara, inText   bool
-		segs             []docxSeg
-		headingLevel     int
-		numID, ilvl      string
-		inRun            bool
-		tblDepth         int
-		tblRows          [][]string
-		rowCells         []string
-		cellParas        []string
-		attrVal          = func(el xml.StartElement) string { return attrValue(el, "val") }
-		isOn             = func(el xml.StartElement) bool { v := strings.ToLower(attrVal(el)); return v != "0" && v != "false" && v != "off" }
+		inPara, inText bool
+		segs           []docxSeg
+		headingLevel   int
+		numID, ilvl    string
+		inRun          bool
+		tblDepth       int
+		tblRows        [][]string
+		rowCells       []string
+		cellParas      []string
+		attrVal        = func(el xml.StartElement) string { return attrValue(el, "val") }
+		isOn           = func(el xml.StartElement) bool {
+			v := strings.ToLower(attrVal(el))
+			return v != "0" && v != "false" && v != "off"
+		}
 		inRPr            bool
 		runBold, runIt   bool
 		paraStyleHeading = func(val string) int {

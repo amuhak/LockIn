@@ -93,14 +93,14 @@ type ConvertCandidate struct {
 }
 
 // ListConvertCandidates returns sources whose original file still exists and that are mid
-// conversion (interrupted by a restart) or were left unread/failed. The caller decides by file
+// conversion (interrupted by a restart), were left unread/failed, or await approval. The caller decides by file
 // type which can be converted.
 func (d *DB) ListConvertCandidates() ([]ConvertCandidate, error) {
 	rows, err := d.sql.Query(`
 		SELECT s.room_id, s.id, s.filename, s.storage_path, s.sha256, s.index_status, s.approved,
 		       r.brain_mode, s.progress_total, s.markdown <> ''
 		FROM sources s JOIN rooms r ON r.id = s.room_id
-		WHERE s.storage_path <> '' AND s.index_status IN (?, ?, ?)
+		WHERE s.storage_path <> '' AND (s.index_status IN (?, ?, ?) OR (s.index_status = '' AND s.approved = 0))
 		ORDER BY s.created_at`, SourceIndexConverting, SourceIndexUnread, SourceIndexFailed)
 	if err != nil {
 		return nil, fmt.Errorf("db.ListConvertCandidates: %w", err)
@@ -141,4 +141,15 @@ func (d *DB) PutVisionPage(sha256, scope string, page int, markdown string) erro
 		return fmt.Errorf("db.PutVisionPage: %w", err)
 	}
 	return nil
+}
+
+// GetSourceIndexState returns one source's processing status.
+func (d *DB) GetSourceIndexState(sourceID string) (SourceIndexState, error) {
+	var st SourceIndexState
+	err := d.sql.QueryRow(`SELECT index_status, index_error, progress_done, progress_total FROM sources WHERE id = ?`, sourceID).
+		Scan(&st.Status, &st.Error, &st.ProgressDone, &st.ProgressTotal)
+	if err != nil {
+		return st, fmt.Errorf("db.GetSourceIndexState: %w", err)
+	}
+	return st, nil
 }
