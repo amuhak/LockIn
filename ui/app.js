@@ -200,6 +200,9 @@
     createRoomTitle: $('create-room-title'),
     createRoomBrain: $('create-room-brain'),
     createRoomPolicy: $('create-room-policy'),
+    landingPanel: $('landing-panel'),
+    landingSignupBtn: $('landing-signup-btn'),
+    landingLoginBtn: $('landing-login-btn'),
     createRoomBrainHint: $('create-room-brain-hint'),
     createRoomPolicyHint: $('create-room-policy-hint'),
     createRoomAllowGuests: $('create-room-allow-guests'),
@@ -522,7 +525,7 @@
     bar.className = 'rams-update-bar';
     bar.setAttribute('role', 'status');
     const msg = document.createElement('span');
-    msg.textContent = 'A NEW VERSION OF GRIND IS AVAILABLE';
+    msg.textContent = 'A NEW VERSION OF LOCKIN IS AVAILABLE';
     const btn = document.createElement('button');
     btn.type = 'button';
     btn.className = 'rams-mini-btn';
@@ -531,7 +534,7 @@
     bar.appendChild(msg);
     bar.appendChild(btn);
     document.body.appendChild(bar);
-    announce('A new version of Grind is available. Reload to update.');
+    announce('A new version of LockIn is available. Reload to update.');
   }
 
   function initUiBuildWatch() {
@@ -1520,16 +1523,26 @@
     dom.actionsRevealed.hidden = true;
 
     const user = app.globalMeta && app.globalMeta.user;
-    dom.stripSession.textContent = 'GRIND HOSTED // CONTROL SURFACE';
+    dom.stripSession.textContent = 'LOCKIN HOSTED // CONTROL SURFACE';
     dom.stripConstraint.textContent = 'HOSTED MODE';
 
     if (!user) {
-      dom.stripTopic.textContent = 'ACCOUNT AUTHENTICATION';
-      dom.authPanel.hidden = false;
+      // Signed out: a product landing page; the auth form appears once asked for, or straight
+      // away when a room sent the visitor here to sign in (?next=).
+      const inviteRequired = Boolean(app.globalMeta && app.globalMeta.invite_required);
+      const authOpen = Boolean(app.authOpen) || new URLSearchParams(window.location.search).has('next');
+      dom.stripSession.textContent = 'LOCKIN // MULTIPLAYER STUDY ROOMS';
+      dom.stripTopic.textContent = authOpen ? 'SIGN UP OR LOG IN' : 'WELCOME';
+      dom.stripConstraint.textContent = inviteRequired ? 'INVITE ONLY' : 'OPEN SIGN-UP';
+      dom.landingPanel.hidden = authOpen;
+      dom.landingSignupBtn.textContent = inviteRequired ? 'GOT A REFERRAL CODE? SIGN UP' : 'SIGN UP';
+      dom.authPanel.hidden = !authOpen;
       dom.dashboardPanel.hidden = true;
-      dom.regInviteWrap.hidden = !Boolean(app.globalMeta && app.globalMeta.invite_required);
+      dom.regInviteWrap.hidden = !inviteRequired;
+      dom.regInviteCode.required = inviteRequired;
       setAuthTab(app.authTab);
     } else {
+      dom.landingPanel.hidden = true;
       dom.stripTopic.textContent = 'ROOMS & MASTERY DASHBOARD';
       dom.authPanel.hidden = true;
       dom.dashboardPanel.hidden = false;
@@ -1843,7 +1856,7 @@
       who.className = 'rams-qa-who' +
         (senderType === 'ai' || senderType === 'agent' ? ' is-ai' : '') +
         (msg.is_dispute ? ' is-dispute' : '');
-      const senderName = String(msg.sender_name || (senderType === 'ai' ? 'GRIND AI' : 'PLAYER')).toUpperCase();
+      const senderName = String(msg.sender_name || (senderType === 'ai' ? 'LOCKIN AI' : 'PLAYER')).toUpperCase();
       who.textContent = msg.is_dispute ? ('[DISPUTE] ' + senderName) : senderName;
 
       const body = document.createElement('span');
@@ -3163,6 +3176,7 @@
     const raw = String((err && err.message) || err || '');
     const detail = raw.replace(/^auth:\s*/i, '').replace(/^username or password validation failed:?\s*/i, '').trim();
     if (err && err.status === 429) return 'TOO MANY ATTEMPTS, TRY AGAIN SHORTLY';
+    if (/invalid invite code/i.test(detail)) return 'That referral code isn\'t right. Check it with the person who invited you.';
     if (!detail) return 'USERNAME: 3-32 CHARS (A-Z 0-9 _ . -); PASSWORD: AT LEAST 8 CHARS';
     return detail.charAt(0).toUpperCase() + detail.slice(1);
   }
@@ -3499,6 +3513,26 @@
     });
 
     dom.authTabLogin.addEventListener('click', () => setAuthTab('login'));
+    const openAuth = (tab) => {
+      app.authOpen = true;
+      app.authTab = tab;
+      renderHostedView();
+      window.scrollTo(0, 0);
+      const first = tab === 'register'
+        ? (dom.regInviteWrap.hidden ? $('reg-username') : dom.regInviteCode)
+        : $('login-username');
+      if (first) first.focus({ preventScroll: true });
+    };
+    dom.landingSignupBtn.addEventListener('click', () => openAuth('register'));
+    dom.landingLoginBtn.addEventListener('click', () => openAuth('login'));
+    $('auth-back-btn').addEventListener('click', () => {
+      app.authOpen = false;
+      if (new URLSearchParams(window.location.search).has('next')) {
+        window.history.replaceState(null, '', window.location.pathname);
+      }
+      renderHostedView();
+      window.scrollTo(0, 0);
+    });
     dom.authTabRegister.addEventListener('click', () => setAuthTab('register'));
 
     dom.loginForm.addEventListener('submit', async (e) => {
@@ -3702,9 +3736,9 @@
     });
 
     // History exports & pack import
-    dom.btnExportMd.addEventListener('click', () => downloadExport('misses-md', 'grind-misses.md'));
-    dom.btnExportTex.addEventListener('click', () => downloadExport('misses-tex', 'grind-cheatsheet.tex'));
-    dom.btnExportPack.addEventListener('click', () => downloadExport('pack-json', 'grind-pack.json'));
+    dom.btnExportMd.addEventListener('click', () => downloadExport('misses-md', 'lockin-misses.md'));
+    dom.btnExportTex.addEventListener('click', () => downloadExport('misses-tex', 'lockin-cheatsheet.tex'));
+    dom.btnExportPack.addEventListener('click', () => downloadExport('pack-json', 'lockin-pack.json'));
     dom.btnImportPack.addEventListener('click', () => dom.importPackInput.click());
     dom.importPackInput.addEventListener('change', () => {
       const f = dom.importPackInput.files && dom.importPackInput.files[0];

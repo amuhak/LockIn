@@ -1359,6 +1359,123 @@ code, pre {
   flex-direction: column;
 }
 
+.rams-landing {
+  padding: 56px 30px 40px;
+  border-bottom: 1px solid var(--rule);
+  max-width: 880px;
+}
+
+.rams-landing-kicker {
+  color: var(--accent);
+  margin-bottom: 14px;
+}
+
+.rams-landing-title {
+  margin: 0 0 14px;
+  font-size: 34px;
+  font-weight: 600;
+  letter-spacing: -0.025em;
+  line-height: 1.15;
+}
+
+.rams-landing-sub {
+  margin: 0 0 28px;
+  max-width: 640px;
+  font-size: 16px;
+  line-height: 1.55;
+  color: var(--fg-dim);
+}
+
+.rams-landing-cta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 14px 22px;
+  margin-bottom: 40px;
+}
+
+.rams-landing-btn {
+  min-height: 52px;
+  padding: 0 26px;
+  background: var(--accent);
+  color: #141413;
+  border: 1px solid var(--accent);
+  font-family: var(--font-mono);
+  font-size: 13px;
+  font-weight: 700;
+  letter-spacing: 0.06em;
+  cursor: pointer;
+}
+
+.rams-landing-btn:hover {
+  filter: brightness(1.08);
+}
+
+.rams-landing-link {
+  min-height: 44px;
+  padding: 0 2px;
+  background: none;
+  border: none;
+  color: var(--fg);
+  font-size: 14px;
+  text-decoration: underline;
+  text-underline-offset: 3px;
+  cursor: pointer;
+}
+
+.rams-auth-back {
+  min-height: 32px;
+  margin-bottom: 6px;
+  font-size: 13px;
+  color: var(--fg-dim);
+}
+
+.rams-landing-steps {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  margin: 0 0 28px;
+  padding: 0;
+  list-style: none;
+  border-top: 1px solid var(--rule);
+  border-left: 1px solid var(--rule);
+}
+
+.rams-landing-steps li {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 16px 18px;
+  border-right: 1px solid var(--rule);
+  border-bottom: 1px solid var(--rule);
+  font-size: 14px;
+  line-height: 1.5;
+  color: var(--fg-dim);
+}
+
+.rams-landing-foot {
+  margin: 0;
+  font-size: 13px;
+  color: var(--fg-mute);
+}
+
+@media (max-width: 819px) {
+  .rams-landing {
+    padding: 32px 18px 28px;
+  }
+
+  .rams-landing-title {
+    font-size: 26px;
+  }
+
+  .rams-landing-btn {
+    width: 100%;
+  }
+
+  .rams-landing-steps {
+    grid-template-columns: 1fr;
+  }
+}
+
 .rams-hosted-section {
   padding: 24px 30px;
   border-bottom: 1px solid var(--rule);

@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"net/netip"
 	"path/filepath"
 	"testing"
 	"time"
@@ -150,6 +151,32 @@ func TestLoopbackWithForwardingHeadersIsNeverTrustedHost(t *testing.T) {
 		}
 		if isHost, _ := meta["is_host"].(bool); isHost {
 			t.Fatalf("noTrust=%v: /meta via loopback+XFF reported is_host", noTrust)
+		}
+	}
+}
+
+// A published Docker port arrives from the network gateway, not loopback: XFF is trusted only
+// when that peer is in TrustedProxies, and never when proxy trust is off.
+func TestClientIPTrustedProxyRanges(t *testing.T) {
+	srv := newProxyServer(t, false, -1)
+	srv.opts.TrustedProxies = []netip.Prefix{netip.MustParsePrefix("172.16.0.0/12")}
+	off := newProxyServer(t, true, -1)
+	off.opts.TrustedProxies = srv.opts.TrustedProxies
+	cases := []struct {
+		name, peer string
+		srv        *Server
+		want       string
+	}{
+		{"docker gateway in range uses XFF", "172.18.0.1:40000", srv, "198.51.100.4"},
+		{"peer outside range ignores XFF", "192.168.1.9:40000", srv, "192.168.1.9"},
+		{"trust off ignores XFF even in range", "172.18.0.1:40000", off, "172.18.0.1"},
+	}
+	for _, c := range cases {
+		req := httptest.NewRequest("GET", "/", nil)
+		req.RemoteAddr = c.peer
+		req.Header.Set("X-Forwarded-For", "6.6.6.6, 198.51.100.4")
+		if got := c.srv.clientIP(req); got != c.want {
+			t.Errorf("%s: clientIP = %q, want %q", c.name, got, c.want)
 		}
 	}
 }

@@ -12,6 +12,7 @@ import (
 	"io"
 	"io/fs"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"os"
 	"os/signal"
@@ -90,7 +91,7 @@ func main() {
 }
 
 func printUsage() {
-	fmt.Fprintf(os.Stderr, `Grind v%s — Single-Binary Adaptive Multiplayer Study Server
+	fmt.Fprintf(os.Stderr, `LockIn v%s — Single-Binary Adaptive Multiplayer Study Server
 
 Usage:
   grind serve      Start local or hosted multiplayer study server & LLM/agent bridge
@@ -101,8 +102,8 @@ Usage:
   grind reply      Post an Ask Why / Dispute reply to /reply
   grind grade      Submit rubric grades for a GRADING short_answer question to /grade
   grind regrade    Submit an audited question revision patch to /regrade
-  grind mcp        Run stdio JSON-RPC 2.0 MCP server for a Grind room
-  grind bench      Benchmark an OpenAI-compatible LLM against Grind validation + verifier
+  grind mcp        Run stdio JSON-RPC 2.0 MCP server for a LockIn room
+  grind bench      Benchmark an OpenAI-compatible LLM against LockIn validation + verifier
   grind export     Export misses or replay pack (from --url or offline --db)
   grind import     Import a .grind.json replay pack into a room via /import
   grind version    Print binary version
@@ -137,6 +138,7 @@ type serveConfig struct {
 	LLMMaxConcurrency  int
 	MaxPlayers         int           // per-room member cap; 0 = unlimited
 	NoTrustProxy       bool          // ignore X-Forwarded-For from loopback peers (rate-limit IPs)
+	TrustedProxies     string        // comma-separated CIDRs/IPs whose X-Forwarded-For is also trusted
 	JoinRateLimit      int           // new-member joins per minute per client IP; 0 = unlimited
 	ClarifyTimeout     time.Duration // unanswered Ask Why hold; 0 = room default (60s)
 	DisconnectGrace    time.Duration // dropped stream counts as idle after this; 0 = default (15s); <0 disables
@@ -206,7 +208,7 @@ func parseServeConfig(args []string, getenv func(string) string) (*serveConfig, 
 	fsFlags.StringVar(&cfg.DBPath, "db", envDB, "SQLite database file path (env: GRIND_DB)")
 	fsFlags.StringVar(&cfg.UploadsDir, "uploads-dir", envUploads, "Room library uploads directory (env: GRIND_UPLOADS_DIR)")
 	fsFlags.StringVar(&cfg.RoomID, "room", envStr(getenv, "GRIND_ROOM", "default"), "Default room ID in local mode (env: GRIND_ROOM)")
-	fsFlags.StringVar(&cfg.Title, "title", envStr(getenv, "GRIND_TITLE", "Grind Study Room"), "Default room display title (env: GRIND_TITLE)")
+	fsFlags.StringVar(&cfg.Title, "title", envStr(getenv, "GRIND_TITLE", "LockIn Study Room"), "Default room display title (env: GRIND_TITLE)")
 	fsFlags.StringVar(&cfg.RoomToken, "room-token", envStr(getenv, "GRIND_ROOM_TOKEN", ""), "Override room agent bearer token (env: GRIND_ROOM_TOKEN)")
 	fsFlags.BoolVar(&cfg.Hosted, "hosted", defHosted, "Enable hosted multi-room account mode (env: GRIND_HOSTED)")
 	fsFlags.StringVar(&cfg.InviteCode, "invite-code", envStr(getenv, "GRIND_INVITE_CODE", ""), "Optional invite code required for registration in hosted mode (env: GRIND_INVITE_CODE)")
@@ -226,6 +228,7 @@ func parseServeConfig(args []string, getenv func(string) string) (*serveConfig, 
 	fsFlags.IntVar(&cfg.MaxPlayers, "max-players", defMaxPlayers, "Max players per room, 0 = unlimited (env: GRIND_MAX_PLAYERS)")
 	fsFlags.IntVar(&cfg.JoinRateLimit, "join-rate-limit", defJoinRate, "Max new joins per minute per client IP, 0 = unlimited (env: GRIND_JOIN_RATE_LIMIT)")
 	fsFlags.BoolVar(&cfg.NoTrustProxy, "no-trust-proxy", defNoTrustProxy, "Do not trust X-Forwarded-For from loopback proxies when rate-limiting by IP (env: GRIND_NO_TRUST_PROXY)")
+	fsFlags.StringVar(&cfg.TrustedProxies, "trusted-proxies", envStr(getenv, "GRIND_TRUSTED_PROXIES", ""), "Comma-separated CIDRs/IPs (besides loopback) whose X-Forwarded-For is trusted for rate limits, e.g. a Docker network (env: GRIND_TRUSTED_PROXIES)")
 	fsFlags.DurationVar(&cfg.ClarifyTimeout, "clarify-timeout", defClarify, "How long an unanswered Ask Why blocks vote-to-next, Go duration, 0 = default 60s (env: GRIND_CLARIFY_TIMEOUT)")
 	fsFlags.DurationVar(&cfg.DisconnectGrace, "disconnect-grace", defDisconnect, "Dropped stream counts as idle only after this, Go duration, 0 = default 15s, <0 disables (env: GRIND_DISCONNECT_GRACE)")
 	fsFlags.DurationVar(&cfg.LongQuestionGrace, "long-question-grace", defLongQuestion, "Extra blur grace on numeric/short_answer while active, Go duration, 0 = default 60s, <0 disables (env: GRIND_LONG_QUESTION_GRACE)")
@@ -249,10 +252,13 @@ func parseServeConfig(args []string, getenv func(string) string) (*serveConfig, 
 	}
 	cfg.Title = strings.TrimSpace(cfg.Title)
 	if cfg.Title == "" {
-		cfg.Title = "Grind Study Room"
+		cfg.Title = "LockIn Study Room"
 	}
 	cfg.RoomToken = strings.TrimSpace(cfg.RoomToken)
 	cfg.InviteCode = strings.TrimSpace(cfg.InviteCode)
+	if _, err := parseTrustedProxies(cfg.TrustedProxies); err != nil {
+		return nil, err
+	}
 	cfg.BrainMode = strings.ToLower(strings.TrimSpace(cfg.BrainMode))
 	cfg.TargetPolicy = strings.ToLower(strings.TrimSpace(cfg.TargetPolicy))
 	cfg.UIDir = strings.TrimSpace(cfg.UIDir)
@@ -465,6 +471,7 @@ func runServe(args []string) error {
 		Version:            version,
 		JoinRateLimit:      unlimitedIfZero(cfg.JoinRateLimit),
 		NoTrustProxy:       cfg.NoTrustProxy,
+		TrustedProxies:     mustParseTrustedProxies(cfg.TrustedProxies),
 	})
 	if err != nil {
 		return fmt.Errorf("init http server: %w", err)
@@ -572,7 +579,7 @@ func printServeBanner(cfg *serveConfig, rawToken string, hasLLM bool) {
 		verifierStatus = "using primary LLM"
 	}
 
-	fmt.Printf("GRIND v%s READY [%s]\n", version, modeLabel)
+	fmt.Printf("LOCKIN v%s READY [%s]\n", version, modeLabel)
 	fmt.Printf("  Web UI      : %s\n", baseURL)
 	fmt.Printf("  Healthz     : %s/healthz\n", baseURL)
 	fmt.Printf("  Agent Spec  : %s/agent.md\n", baseURL)
@@ -805,7 +812,7 @@ func runReply(args []string) error {
 	roomURL := fsFlags.String("url", defaultRoomURL(), "Base room API URL")
 	token := fsFlags.String("token", os.Getenv("GRIND_ROOM_TOKEN"), "Room agent bearer token")
 	qID := fsFlags.Int64("q", 0, "Target question ID (optional; defaults to latest pending)")
-	sender := fsFlags.String("sender", "GRIND AI", "Sender display label")
+	sender := fsFlags.String("sender", "LOCKIN AI", "Sender display label")
 	if err := fsFlags.Parse(args); err != nil {
 		return err
 	}
@@ -1018,7 +1025,7 @@ func runBenchWithWriter(args []string, getenv func(string) string, out io.Writer
 	if report.Turns > 0 {
 		passRate = float64(report.Accepted) * 100.0 / float64(report.Turns)
 	}
-	fmt.Fprintf(out, "GRIND BENCHMARK REPORT\n")
+	fmt.Fprintf(out, "LOCKIN BENCHMARK REPORT\n")
 	fmt.Fprintf(out, "  Model               : %s\n", report.Model)
 	fmt.Fprintf(out, "  Turns               : %d\n", report.Turns)
 	fmt.Fprintf(out, "  Accepted / Rejected : %d / %d (%.1f%%)\n", report.Accepted, report.Rejected, passRate)
@@ -1264,4 +1271,31 @@ func doAgentRequest(method, urlStr, token string, body []byte, timeout time.Dura
 		return resp.StatusCode, nil, err
 	}
 	return resp.StatusCode, respBody, nil
+}
+
+// parseTrustedProxies parses a comma-separated list of CIDRs or bare IPs.
+func parseTrustedProxies(raw string) ([]netip.Prefix, error) {
+	var out []netip.Prefix
+	for _, part := range strings.Split(raw, ",") {
+		part = strings.TrimSpace(part)
+		if part == "" {
+			continue
+		}
+		if p, err := netip.ParsePrefix(part); err == nil {
+			out = append(out, p.Masked())
+			continue
+		}
+		addr, err := netip.ParseAddr(part)
+		if err != nil {
+			return nil, fmt.Errorf("invalid --trusted-proxies entry %q: want a CIDR or IP", part)
+		}
+		out = append(out, netip.PrefixFrom(addr.Unmap(), addr.Unmap().BitLen()))
+	}
+	return out, nil
+}
+
+// mustParseTrustedProxies is for values already validated by parseServeConfig.
+func mustParseTrustedProxies(raw string) []netip.Prefix {
+	out, _ := parseTrustedProxies(raw)
+	return out
 }

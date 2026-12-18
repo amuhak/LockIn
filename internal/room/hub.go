@@ -2320,7 +2320,7 @@ func (h *Hub) PostAgentReply(qID int64, senderName, content string) (*db.Clarify
 		return nil, fmt.Errorf("%w: reply content cannot be empty", ErrBadInput)
 	}
 	if strings.TrimSpace(senderName) == "" {
-		senderName = "GRIND AI"
+		senderName = "LOCKIN AI"
 	}
 
 	h.mu.Lock()

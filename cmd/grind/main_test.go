@@ -45,8 +45,8 @@ func TestParseServeConfigDefaults(t *testing.T) {
 	if cfg.RoomID != "default" {
 		t.Errorf("RoomID = %q, want default", cfg.RoomID)
 	}
-	if cfg.Title != "Grind Study Room" {
-		t.Errorf("Title = %q, want Grind Study Room", cfg.Title)
+	if cfg.Title != "LockIn Study Room" {
+		t.Errorf("Title = %q, want LockIn Study Room", cfg.Title)
 	}
 	if cfg.Hosted {
 		t.Errorf("Hosted = true, want false")
@@ -354,7 +354,7 @@ func TestRunBench(t *testing.T) {
 		t.Fatalf("runBenchWithWriter(table): %v", err)
 	}
 	outStr := textBuf.String()
-	if !strings.Contains(outStr, "GRIND BENCHMARK REPORT") || !strings.Contains(outStr, "test-model") {
+	if !strings.Contains(outStr, "LOCKIN BENCHMARK REPORT") || !strings.Contains(outStr, "test-model") {
 		t.Fatalf("unexpected benchmark summary output:\n%s", outStr)
 	}
 }
@@ -494,5 +494,24 @@ func TestRunExportOfflineDB(t *testing.T) {
 	}
 	if err := runExportWithWriter([]string{"--db", dbPath, "--room", "r1", "--format", "csv"}, mapGetenv(nil), &bytes.Buffer{}); err == nil {
 		t.Fatal("expected error for invalid format")
+	}
+}
+
+func TestParseTrustedProxies(t *testing.T) {
+	got, err := parseTrustedProxies(" 172.16.0.0/12, 10.1.2.3 ,,fd00::/8")
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []string{"172.16.0.0/12", "10.1.2.3/32", "fd00::/8"}
+	if len(got) != len(want) {
+		t.Fatalf("got %v, want %v", got, want)
+	}
+	for i := range want {
+		if got[i].String() != want[i] {
+			t.Errorf("entry %d = %s, want %s", i, got[i], want[i])
+		}
+	}
+	if _, err := parseTrustedProxies("172.16.0.0/12,not-an-ip"); err == nil {
+		t.Fatal("expected an error for an invalid entry")
 	}
 }
