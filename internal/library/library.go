@@ -787,6 +787,11 @@ func ExtractAutoResult(ctx context.Context, filename, tag string, raw []byte, cl
 // ImagePlaceholderPrefix starts the stand-in text stored for an image no vision model has read.
 const ImagePlaceholderPrefix = "[IMAGE SOURCE:"
 
+// ImagePlaceholder is the stand-in chunk text stored for an image no vision model has read.
+func ImagePlaceholder(safeName string) string {
+	return fmt.Sprintf("%s %s — visual/OCR pending]", ImagePlaceholderPrefix, safeName)
+}
+
 // IsPlaceholderText reports whether chunk text is only an unread-image placeholder.
 func IsPlaceholderText(s string) bool {
 	return strings.HasPrefix(strings.TrimSpace(s), ImagePlaceholderPrefix)
@@ -814,7 +819,7 @@ func extractImage(ctx context.Context, filename, mime string, raw []byte, cfg Ex
 		}
 	}
 	if text == "" {
-		text = fmt.Sprintf("%s %s — visual/OCR pending]", ImagePlaceholderPrefix, safeName)
+		text = ImagePlaceholder(safeName)
 	}
 
 	res.Pages = []ExtractedPage{{
@@ -1353,10 +1358,13 @@ func (s *Store) SaveFile(roomID, sourceID, filename string, data []byte) (string
 		return "", err
 	}
 
-	if err := os.MkdirAll(filepath.Dir(absTarget), 0o755); err != nil {
-		return "", fmt.Errorf("create storage dir: %w", err)
-	}
-	if err := os.WriteFile(absTarget, data, 0o644); err != nil {
+	// PruneRoomDir may remove the (empty) room dir between the mkdir and the write: retry once.
+	if err := retryENOENT(func() error {
+		if err := os.MkdirAll(filepath.Dir(absTarget), 0o755); err != nil {
+			return err
+		}
+		return os.WriteFile(absTarget, data, 0o644)
+	}); err != nil {
 		return "", fmt.Errorf("write stored file: %w", err)
 	}
 	return filepath.ToSlash(relPath), nil

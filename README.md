@@ -100,8 +100,9 @@ grind regrade --url http://127.0.0.1:8080/api/r/default --q 12 --reason "Accept 
 
 Participants (or room hosts/owners) can upload study materials into a room's library drawer (`--uploads-dir`, `--auto-approve-uploads`):
 
-- **PDFs:** Extracted client-side in the browser via bundled offline `pdf.js` (`ui/dist/vendor/pdfjs/`) with zero server-side PDF dependencies, or optionally server-side via `--extractor "pdftotext"` (`GRIND_EXTRACTOR`).
-- **Office & Text/Code:** Pure-Go extraction for `.pptx` slides, `.docx` documents (with zip-bomb entry and decompressed-byte caps), `.md`, `.txt`, `.tex`, `.json`, `.csv`, and source code.
+- **One Markdown document per upload:** every source is stored as canonical Markdown (headings, lists, pipe tables, `$…$` / `$$…$$` math). Originals are deleted once converted, so the 100 MiB hosted quota counts Markdown bytes only, and agents download the Markdown.
+- **Images and PDFs:** with a vision model (`--vision-url`, `--vision-model`, `--vision-api-key`; default to `--llm-*`), images are transcribed in the background and PDFs are rasterized page by page in the browser (bundled offline `pdf.js`) and transcribed `--vision-pages-per-call` (default 5) pages per request, `--vision-concurrency` at a time. The status shows `converting 35/100`; results are cached by file hash. Without a vision model images stay unread and PDFs use their text layer (browser `pdf.js`, or `--extractor "pdftotext"`).
+- **Office & Text/Code:** Pure-Go conversion of `.pptx` (one section per slide), `.docx` (headings, lists, tables, emphasis; zip-bomb entry and decompressed-byte caps), `.md`, `.txt`, `.tex`, `.json`, `.csv`, and source code (fenced).
 - **Indexing & Retrieval:** Approved chunks are indexed in SQLite FTS5 (`sources_fts`) for grounded question generation and Ask Why citations, and wrapped in `<untrusted_room_data>` tags for prompt-injection defense.
 
 ---

@@ -41,6 +41,7 @@ import (
 	"github.com/amuhak/grind/internal/llm"
 	"github.com/amuhak/grind/internal/question"
 	"github.com/amuhak/grind/internal/room"
+	"github.com/amuhak/grind/internal/vision"
 	"github.com/amuhak/grind/ui"
 )
 
@@ -72,6 +73,7 @@ type Options struct {
 	LLM                *llm.Engine
 	Library            *library.Store
 	ExtractorCmd       string
+	Vision             vision.Config // zero value (no URL/model) leaves images and PDFs text-only
 	AutoApproveUploads bool
 	Version            string
 	JoinRateLimit      int  // new-member joins per minute per client IP (0 = default 60, <0 unlimited)
@@ -128,9 +130,12 @@ type sourceDTO struct {
 	UploadedByName string  `json:"uploaded_by_name"`
 	CreatedAt      int64   `json:"created_at"`
 	ChunkCount     int     `json:"chunk_count"`
-	// IndexStatus: processing | ready | failed | unread ("" for sources awaiting approval).
+	// IndexStatus: converting | processing | ready | failed | unread ("" for sources awaiting approval).
 	IndexStatus string `json:"index_status,omitempty"`
 	IndexError  string `json:"index_error,omitempty"`
+	// ProgressDone/ProgressTotal count converted pages while index_status is "converting".
+	ProgressDone  int `json:"progress_done,omitempty"`
+	ProgressTotal int `json:"progress_total,omitempty"`
 
 	// Upload-only diagnostics (e.g. most PDF pages had no extractable text).
 	EmptyPagesSkipped int      `json:"empty_pages_skipped,omitempty"`
@@ -145,6 +150,11 @@ type Server struct {
 	mgr          *room.Manager
 	hub          *room.Hub
 	libStore     *library.Store
+	visionConv   *vision.Converter // nil when no vision model is configured
+	convQ        *convertQueue
+	conv         convState
+	baseCtx      context.Context // parent of every conversion job; cancelled by Close
+	baseCancel   context.CancelFunc
 	opts         Options
 	mux          *http.ServeMux
 	assets       map[string]cachedAsset
@@ -226,6 +236,16 @@ func newServer(database *db.DB, authMgr *auth.Manager, mgr *room.Manager, defaul
 		assets:       make(map[string]cachedAsset),
 		sseKeepalive: opts.SSEKeepalive,
 		version:      ver,
+	}
+
+	s.baseCtx, s.baseCancel = context.WithCancel(context.Background())
+	if opts.Vision.Enabled() {
+		vcfg := opts.Vision
+		if vcfg.Logf == nil {
+			vcfg.Logf = log.Printf
+		}
+		s.visionConv = vision.NewConverter(vcfg, visionDBCache{db: database})
+		s.convQ = newConvertQueue(s.visionConv.Config().Concurrency, s.runConvertJob)
 	}
 
 	// Embedded assets are always loaded: --ui-dir layers over them per file.
@@ -366,6 +386,7 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("POST /api/r/{id}/sources", s.handleUploadSource)
 	s.mux.HandleFunc("PATCH /api/r/{id}/sources/{source_id}", s.handlePatchSource)
 	s.mux.HandleFunc("POST /api/r/{id}/sources/{source_id}/approve", s.handleApproveSource)
+	s.mux.HandleFunc("POST /api/r/{id}/sources/{source_id}/pages", s.handleUploadSourcePages)
 	s.mux.HandleFunc("DELETE /api/r/{id}/sources/{source_id}", s.handleDeleteSource)
 	s.mux.HandleFunc("GET /api/r/{id}/sources/{source_id}", s.handleGetSource)
 	s.mux.HandleFunc("GET /api/r/{id}/export", s.handleExport)
@@ -1118,9 +1139,10 @@ func (s *Server) handleDeleteRoom(w http.ResponseWriter, r *http.Request) {
 		writeRoomErrJSON(w, r, err)
 		return
 	}
-	for _, src := range sources {
-		_ = s.libStore.DeleteFile(src.StoragePath)
+	for i := range sources {
+		s.forgetSource(&sources[i])
 	}
+	s.db.DeleteVisionCacheForRoom(roomID)
 	writeJSON(w, r, http.StatusOK, map[string]any{"ok": true})
 }
 
@@ -2002,6 +2024,10 @@ func (s *Server) handleListSources(w http.ResponseWriter, r *http.Request) {
 	}
 
 	states, _ := s.db.SourceIndexStates(roomID)
+	s.settleStalledUploads(roomID, states)
+	if s.visionConv != nil {
+		states, _ = s.db.SourceIndexStates(roomID) // settling may have changed statuses
+	}
 	dtos := make([]sourceDTO, 0, len(sources))
 	for _, src := range sources {
 		chunks, _ := s.db.GetSourceChunks(src.ID)
@@ -2012,6 +2038,8 @@ func (s *Server) handleListSources(w http.ResponseWriter, r *http.Request) {
 		"sources":     dtos,
 		"used_bytes":  usedBytes,
 		"quota_bytes": library.MaxRoomQuotaBytes,
+		// vision_enabled tells the browser it may rasterize PDF pages for conversion.
+		"vision_enabled": s.visionConv != nil,
 	})
 }
 
@@ -2103,6 +2131,9 @@ func (s *Server) handleUploadSource(w http.ResponseWriter, r *http.Request) {
 	up.name = cleanName
 	up.data = data
 	up.clientPages = []byte(strings.TrimSpace(r.FormValue("extracted_pages")))
+	if n, err := strconv.Atoi(strings.TrimSpace(r.FormValue("page_count"))); err == nil && n > 0 {
+		up.pageCount = n
+	}
 	res, ierr := s.ingestSource(r.Context(), up)
 	if ierr != nil {
 		writeErrorJSON(w, r, ierr.status, ierr.msg)
@@ -2110,6 +2141,9 @@ func (s *Server) handleUploadSource(w http.ResponseWriter, r *http.Request) {
 	}
 	if res.src.Approved {
 		s.notifyAndIndexApprovedSource(hub, roomID, roomMeta.BrainMode, res.src)
+	}
+	if res.convert != "" {
+		s.queueConversion(res.convert, roomID, res.src.ID)
 	}
 	writeJSON(w, r, http.StatusCreated, res.dto)
 }
@@ -2125,6 +2159,7 @@ type sourceIngest struct {
 	data        []byte
 	clientPages []byte // browser pdf.js extraction JSON, optional
 	zipName     string // archive filename (zip uploads only)
+	pageCount   int    // PDF only: page images will follow via POST /sources/{id}/pages
 }
 
 type ingestError struct {
@@ -2134,13 +2169,17 @@ type ingestError struct {
 }
 
 type ingestResult struct {
-	src db.SourceRow
-	dto sourceDTO
+	src     db.SourceRow
+	dto     sourceDTO
+	convert string // job kind to queue once the upload as a whole has succeeded ("" = none)
 }
 
-// ingestSource runs the duplicate check, hosted quota check, extraction, storage and DB insert for
-// one file. It is shared by single-file uploads and each entry of a .zip upload, so both obey
-// identical rules. Quota accounting reads live DB state, so entries ingested earlier count.
+// ingestSource runs the duplicate check, hosted quota check, Markdown conversion, storage and DB
+// insert for one file. It is shared by single-file uploads and each entry of a .zip upload, so
+// both obey identical rules. Quota accounting reads live DB state, so entries ingested earlier
+// count. Every source stores one canonical Markdown document; originals are not kept once that
+// exists. Images (and PDFs announcing page images) are converted later by the vision queue, so
+// they start out "converting" and keep their original until that finishes.
 // It does NOT notify/index the source: callers do that once the whole upload has succeeded.
 func (s *Server) ingestSource(ctx context.Context, in sourceIngest) (*ingestResult, *ingestError) {
 	data := in.data
@@ -2153,50 +2192,85 @@ func (s *Server) ingestSource(ctx context.Context, in sourceIngest) (*ingestResu
 		return nil, &ingestError{http.StatusConflict, library.SkipDuplicate, "duplicate file already uploaded to this room"}
 	}
 
+	conv, err := library.Convert(ctx, in.name, data, in.clientPages, library.ExtractionConfig{ExtractorCmd: s.opts.ExtractorCmd})
+	// A PDF whose pages arrive as images needs no text layer: scanned PDFs are the point.
+	pagesMode := in.pageCount > 0 && s.visionConv != nil && library.IsPDFName(in.name)
+	if pagesMode {
+		if in.pageCount > maxPDFPages {
+			return nil, &ingestError{http.StatusBadRequest, library.SkipExtractFailed, fmt.Sprintf("page_count %d exceeds the %d page limit", in.pageCount, maxPDFPages)}
+		}
+		if !bytes.HasPrefix(data, []byte("%PDF-")) {
+			return nil, &ingestError{http.StatusBadRequest, library.SkipExtractFailed, "file is not a PDF (missing %PDF- header)"}
+		}
+	}
+	if err != nil {
+		if !pagesMode {
+			code := library.SkipExtractFailed
+			if strings.HasPrefix(err.Error(), "unsupported file type") {
+				code = library.SkipUnsupportedType
+			}
+			return nil, &ingestError{http.StatusBadRequest, code, err.Error()}
+		}
+		conv = &library.Conversion{Kind: library.KindPDF}
+	}
+
+	// What is stored: Markdown for text kinds, otherwise the original. An original on disk
+	// counts by its raw size (a failed or pending vision conversion is never free); once a
+	// conversion succeeds ReplaceSourceContent shrinks byte_size to the Markdown.
+	async := (conv.Kind == library.KindImage && s.visionConv != nil) || pagesMode
+	keepOriginal := conv.Kind != library.KindText
+	byteSize := int64(len(conv.Markdown))
+	if keepOriginal {
+		byteSize = int64(len(data))
+	}
+	if async {
+		n, err := s.db.CountConvertingSources(in.roomID)
+		if err != nil {
+			return nil, &ingestError{http.StatusInternalServerError, "", err.Error()}
+		}
+		if n >= maxConvertingPerRoom {
+			return nil, &ingestError{http.StatusTooManyRequests, library.SkipOverQuota, fmt.Sprintf("too many files are converting in this room (max %d); wait for some to finish", maxConvertingPerRoom)}
+		}
+	}
+
 	if s.opts.Hosted {
 		usedBytes, err := s.db.RoomStorageBytes(in.roomID)
 		if err != nil {
 			return nil, &ingestError{http.StatusInternalServerError, "", err.Error()}
 		}
-		if usedBytes+int64(len(data)) > library.MaxRoomQuotaBytes {
+		if usedBytes+byteSize > library.MaxRoomQuotaBytes {
 			return nil, &ingestError{http.StatusRequestEntityTooLarge, library.SkipOverQuota, "room storage quota (100 MiB) exceeded"}
 		}
 	}
 
-	extracted, err := library.ExtractAutoResult(
-		ctx,
-		in.name,
-		in.tag,
-		data,
-		in.clientPages,
-		library.ExtractionConfig{ExtractorCmd: s.opts.ExtractorCmd},
-	)
-	if err != nil {
-		code := library.SkipExtractFailed
-		if strings.HasPrefix(err.Error(), "unsupported file type") {
-			code = library.SkipUnsupportedType
+	extra := db.SourceCreate{Markdown: conv.Markdown}
+	var dbChunks []db.SourceChunkInput
+	switch {
+	case conv.Kind == library.KindImage && s.visionConv != nil:
+		extra.IndexStatus, extra.ProgressTotal = db.SourceIndexConverting, 1
+	case conv.Kind == library.KindImage:
+		safeName := library.SanitizeFilename(in.name)
+		if safeName == "" {
+			safeName = "image"
 		}
-		return nil, &ingestError{http.StatusBadRequest, code, err.Error()}
+		dbChunks = []db.SourceChunkInput{{PageRef: "image", Heading: safeName, Content: library.ImagePlaceholder(safeName)}}
+	default:
+		dbChunks = markdownChunks(conv.Markdown, in.name)
 	}
-
-	chunks := library.ChunkPages(extracted.Pages, library.DefaultChunkTargetChars)
-	dbChunks := make([]db.SourceChunkInput, 0, len(chunks))
-	for _, c := range chunks {
-		dbChunks = append(dbChunks, db.SourceChunkInput{
-			SkillKey: c.SkillKey,
-			PageRef:  c.PageRef,
-			Heading:  c.Heading,
-			Content:  c.Content,
-		})
+	if pagesMode {
+		extra.IndexStatus, extra.ProgressTotal = db.SourceIndexConverting, in.pageCount
 	}
 
 	sourceID, err := generateSourceID()
 	if err != nil {
 		return nil, &ingestError{http.StatusInternalServerError, "", err.Error()}
 	}
-	storagePath, err := s.libStore.SaveFile(in.roomID, sourceID, in.name, data)
-	if err != nil {
-		return nil, &ingestError{http.StatusInternalServerError, "", err.Error()}
+	storagePath := ""
+	if keepOriginal {
+		storagePath, err = s.libStore.SaveFile(in.roomID, sourceID, in.name, data)
+		if err != nil {
+			return nil, &ingestError{http.StatusInternalServerError, "", err.Error()}
+		}
 	}
 
 	approved := true
@@ -2211,15 +2285,17 @@ func (s *Server) ingestSource(ctx context.Context, in sourceIngest) (*ingestResu
 		Filename:       in.name,
 		Tag:            in.tag,
 		SHA256:         shaHex,
-		ByteSize:       int64(len(data)),
+		ByteSize:       byteSize,
 		StoragePath:    storagePath,
 		Enabled:        true,
 		Approved:       approved,
 		UploadedBy:     &uploaderID,
 		UploadedByName: in.user.DisplayName,
 	}
-	if err := s.db.CreateSourceWithChunks(srcRow, dbChunks); err != nil {
-		_ = s.libStore.DeleteFile(storagePath)
+	if err := s.db.CreateSource(srcRow, dbChunks, extra); err != nil {
+		if storagePath != "" {
+			_ = s.libStore.DeleteFile(storagePath)
+		}
 		if errors.Is(err, db.ErrConflict) {
 			return nil, &ingestError{http.StatusConflict, library.SkipDuplicate, "duplicate source conflict"}
 		}
@@ -2231,9 +2307,14 @@ func (s *Server) ingestSource(ctx context.Context, in sourceIngest) (*ingestResu
 		savedSrc = srcRow
 	}
 	dto := toSourceDTO(*savedSrc, len(dbChunks))
-	dto.EmptyPagesSkipped = extracted.EmptyPagesSkipped
-	dto.Warnings = extracted.Warnings
-	return &ingestResult{src: *savedSrc, dto: dto}, nil
+	dto.EmptyPagesSkipped = conv.EmptyPagesSkipped
+	dto.Warnings = conv.Warnings
+	dto.IndexStatus, dto.ProgressTotal = extra.IndexStatus, extra.ProgressTotal
+	res := &ingestResult{src: *savedSrc, dto: dto}
+	if conv.Kind == library.KindImage && s.visionConv != nil {
+		res.convert = jobImage
+	}
+	return res, nil
 }
 
 // zipUploadResponse is the JSON summary of a .zip upload.
@@ -2277,6 +2358,7 @@ func (s *Server) handleZipUpload(w http.ResponseWriter, r *http.Request, hub *ro
 
 	var added []db.SourceRow
 	var dtos []zipAddedDTO
+	var toConvert []ingestResult
 
 	entryCap := func() library.EntryCap {
 		c := library.EntryCap{Max: library.MaxUploadBytes, Code: library.SkipTooLarge}
@@ -2309,6 +2391,9 @@ func (s *Server) handleZipUpload(w http.ResponseWriter, r *http.Request, hub *ro
 			}
 			added = append(added, res.src)
 			dtos = append(dtos, zipAddedDTO{sourceDTO: res.dto, Entry: displayName})
+			if res.convert != "" {
+				toConvert = append(toConvert, *res)
+			}
 			return nil
 		})
 	if err != nil {
@@ -2316,7 +2401,7 @@ func (s *Server) handleZipUpload(w http.ResponseWriter, r *http.Request, hub *ro
 			if derr := s.db.DeleteSource(up.roomID, src.ID); derr != nil {
 				log.Printf("grind: zip rollback: delete source %s in room %s: %v", src.ID, up.roomID, derr)
 			}
-			_ = s.libStore.DeleteFile(src.StoragePath)
+			s.forgetSource(&src)
 		}
 		status := http.StatusInternalServerError
 		var zerr *library.ZipError
@@ -2340,6 +2425,9 @@ func (s *Server) handleZipUpload(w http.ResponseWriter, r *http.Request, hub *ro
 		if src.Approved {
 			s.notifyAndIndexApprovedSource(hub, up.roomID, up.roomMeta.BrainMode, src)
 		}
+	}
+	for _, res := range toConvert {
+		s.queueConversion(res.convert, up.roomID, res.src.ID)
 	}
 	if dtos == nil {
 		dtos = []zipAddedDTO{}
@@ -2499,7 +2587,7 @@ func (s *Server) handleDeleteSource(w http.ResponseWriter, r *http.Request) {
 		writeErrorJSON(w, r, http.StatusInternalServerError, err.Error())
 		return
 	}
-	_ = s.libStore.DeleteFile(src.StoragePath)
+	s.forgetSource(src)
 	writeJSON(w, r, http.StatusOK, map[string]any{"ok": true})
 }
 
@@ -2526,28 +2614,62 @@ func (s *Server) handleGetSource(w http.ResponseWriter, r *http.Request) {
 
 	isUploader := user != nil && src.UploadedBy != nil && *src.UploadedBy == user.ID
 
-	if strings.EqualFold(strings.TrimSpace(r.URL.Query().Get("format")), "text") {
-		if !src.Approved && !isHost {
+	format := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("format")))
+	if format != "raw" {
+		// Every source is served as its canonical Markdown: ?format=text (framed as untrusted
+		// room data) and the bare download alike, since originals are deleted once converted.
+		if format == "text" {
+			if !src.Approved && !isHost {
+				writeErrorJSON(w, r, http.StatusForbidden, "source is pending host approval")
+				return
+			}
+		} else if isAgent && !src.Approved {
+			writeErrorJSON(w, r, http.StatusForbidden, "source is pending host approval")
+			return
+		} else if !isAgent && !src.Approved && !isHost && !isUploader {
 			writeErrorJSON(w, r, http.StatusForbidden, "source is pending host approval")
 			return
 		}
-		chunkRows, err := s.db.GetSourceChunks(sourceID)
+		md, err := s.db.GetSourceMarkdown(roomID, sourceID)
 		if err != nil {
 			writeErrorJSON(w, r, http.StatusInternalServerError, err.Error())
 			return
 		}
-		libChunks := make([]library.Chunk, 0, len(chunkRows))
-		for _, c := range chunkRows {
-			libChunks = append(libChunks, library.Chunk{
-				SkillKey: c.SkillKey,
-				PageRef:  c.PageRef,
-				Heading:  c.Heading,
-				Content:  c.Content,
-			})
+		if md == "" {
+			if st, _ := s.db.GetSourceIndexState(sourceID); st.Status == db.SourceIndexConverting {
+				writeErrorJSON(w, r, http.StatusConflict, "source is still being converted to Markdown; retry shortly")
+				return
+			}
+			// Sources from before canonical Markdown (or an unread image): rebuild from chunks,
+			// or hand over the stored original for the bare download as before.
+			if format != "text" && src.StoragePath != "" {
+				s.serveOriginal(w, r, src)
+				return
+			}
+			chunkRows, err := s.db.GetSourceChunks(sourceID)
+			if err != nil {
+				writeErrorJSON(w, r, http.StatusInternalServerError, err.Error())
+				return
+			}
+			libChunks := make([]library.Chunk, 0, len(chunkRows))
+			for _, c := range chunkRows {
+				libChunks = append(libChunks, library.Chunk{
+					SkillKey: c.SkillKey,
+					PageRef:  c.PageRef,
+					Heading:  c.Heading,
+					Content:  c.Content,
+				})
+			}
+			md = library.FormatExtractedMarkdown(src.Filename, src.Tag, libChunks)
 		}
-		md := agent.WrapUntrusted("source:"+src.ID, library.FormatExtractedMarkdown(src.Filename, src.Tag, libChunks))
 		w.Header().Set("Content-Type", "text/markdown; charset=utf-8")
 		w.Header().Set("Cache-Control", "no-store")
+		if format == "text" || isAgent {
+			md = agent.WrapUntrusted("source:"+src.ID, md)
+		}
+		if format != "text" {
+			w.Header().Set("Content-Disposition", contentDisposition(sourceMarkdownName(src.Filename)))
+		}
 		w.WriteHeader(http.StatusOK)
 		_, _ = io.WriteString(w, md)
 		return
@@ -2561,7 +2683,15 @@ func (s *Server) handleGetSource(w http.ResponseWriter, r *http.Request) {
 		writeErrorJSON(w, r, http.StatusForbidden, "source is pending host approval")
 		return
 	}
+	if src.StoragePath == "" {
+		writeErrorJSON(w, r, http.StatusNotFound, "original deleted after conversion to Markdown; fetch the Markdown instead")
+		return
+	}
+	s.serveOriginal(w, r, src)
+}
 
+// serveOriginal streams a source's stored original file (only sources that still have one).
+func (s *Server) serveOriginal(w http.ResponseWriter, r *http.Request, src *db.SourceRow) {
 	raw, err := s.libStore.ReadFile(src.StoragePath)
 	if err != nil {
 		writeErrorJSON(w, r, http.StatusNotFound, "stored source file unavailable")
@@ -2571,7 +2701,6 @@ func (s *Server) handleGetSource(w http.ResponseWriter, r *http.Request) {
 	if safeName == "" {
 		safeName = "source.bin"
 	}
-
 	w.Header().Set("Content-Type", "application/octet-stream")
 	w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="%s"`, safeName))
 	w.Header().Set("Cache-Control", "no-store")
@@ -2583,6 +2712,9 @@ func (s *Server) handleGetSource(w http.ResponseWriter, r *http.Request) {
 // in api/hybrid mode, runs built-in skill indexing. This goroutine is the only
 // built-in indexing trigger: the engine worker never consumes source_added.
 func (s *Server) notifyAndIndexApprovedSource(hub *room.Hub, roomID, brainMode string, src db.SourceRow) {
+	if st, err := s.db.GetSourceIndexState(src.ID); err == nil && st.Status == db.SourceIndexConverting {
+		return // announced and indexed by afterConversion once the Markdown exists
+	}
 	hub.NotifySourceAdded(src)
 	s.startSourceIndexing(roomID, brainMode, src.ID, src.Filename, s.sourceIsPlaceholderOnly(src.ID))
 }
@@ -2618,7 +2750,7 @@ func (s *Server) startSourceIndexing(roomID, brainMode, sourceID, filename strin
 	go func() {
 		if err := s.opts.LLM.IndexSource(context.Background(), roomID, sourceID); err != nil {
 			log.Printf("grind: skill indexing for source %s (%s) in room %s failed: %v", sourceID, filename, roomID, err)
-			_ = s.db.SetSourceIndexStatus(sourceID, db.SourceIndexFailed, err.Error())
+			_ = s.db.SetSourceIndexStatus(sourceID, db.SourceIndexFailed, "skill indexing failed; see the server log")
 			return
 		}
 		_ = s.db.SetSourceIndexStatus(sourceID, db.SourceIndexReady, "")
@@ -2628,6 +2760,8 @@ func (s *Server) startSourceIndexing(roomID, brainMode, sourceID, filename strin
 // ResumeSourceIndexing settles sources left without a final status: indexing interrupted by a
 // restart is re-queued, and sources uploaded before statuses existed get one.
 func (s *Server) ResumeSourceIndexing() {
+	// Vision work first: interrupted conversions restart and unread images are backfilled.
+	s.resumeConversions()
 	cands, err := s.db.ListSourceIndexCandidates(library.ImagePlaceholderPrefix)
 	if err != nil {
 		log.Printf("grind: resume source indexing: %v", err)
@@ -2664,6 +2798,7 @@ func toSourceDTO(src db.SourceRow, chunkCount int) sourceDTO {
 func withIndexState(dto sourceDTO, states map[string]db.SourceIndexState) sourceDTO {
 	if st, ok := states[dto.ID]; ok {
 		dto.IndexStatus, dto.IndexError = st.Status, st.Error
+		dto.ProgressDone, dto.ProgressTotal = st.ProgressDone, st.ProgressTotal
 	}
 	return dto
 }

@@ -2267,6 +2267,19 @@ func scanSourceChunkRows(rows *sql.Rows, op string) ([]SourceChunkRow, error) {
 
 // CreateSourceWithChunks inserts a source document and all of its chunks atomically.
 func (d *DB) CreateSourceWithChunks(src *SourceRow, chunks []SourceChunkInput) error {
+	return d.CreateSource(src, chunks, SourceCreate{})
+}
+
+// SourceCreate carries the optional extras stored with a new source: its canonical Markdown,
+// its first processing status and the page count when pages are still to be converted.
+type SourceCreate struct {
+	Markdown      string
+	IndexStatus   string
+	ProgressTotal int
+}
+
+// CreateSource inserts a source document, its chunks and SourceCreate extras atomically.
+func (d *DB) CreateSource(src *SourceRow, chunks []SourceChunkInput, extra SourceCreate) error {
 	if src == nil {
 		return errors.New("db.CreateSourceWithChunks: source is nil")
 	}
@@ -2288,11 +2301,11 @@ func (d *DB) CreateSourceWithChunks(src *SourceRow, chunks []SourceChunkInput) e
 		if _, err := tx.Exec(`
 			INSERT INTO sources (
 				id, room_id, filename, tag, sha256, byte_size, storage_path,
-				enabled, approved, uploaded_by, created_at
-			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+				enabled, approved, uploaded_by, created_at, markdown, index_status, progress_total
+			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 			src.ID, src.RoomID, src.Filename, src.Tag, src.SHA256, src.ByteSize,
 			src.StoragePath, boolToInt(src.Enabled), boolToInt(src.Approved),
-			nullStrPtr(src.UploadedBy), src.CreatedAt,
+			nullStrPtr(src.UploadedBy), src.CreatedAt, extra.Markdown, extra.IndexStatus, extra.ProgressTotal,
 		); err != nil {
 			return err
 		}
@@ -2431,7 +2444,7 @@ func (d *DB) DeleteSource(roomID, sourceID string) error {
 // RoomStorageBytes returns the total byte size of all sources stored in roomID.
 func (d *DB) RoomStorageBytes(roomID string) (int64, error) {
 	var total int64
-	if err := d.sql.QueryRow(`SELECT COALESCE(SUM(byte_size), 0) FROM sources WHERE room_id = ?`, roomID).Scan(&total); err != nil {
+	if err := d.sql.QueryRow(`SELECT COALESCE(SUM(byte_size + pages_bytes), 0) FROM sources WHERE room_id = ?`, roomID).Scan(&total); err != nil {
 		return 0, fmt.Errorf("db.RoomStorageBytes: %w", err)
 	}
 	return total, nil
@@ -2655,12 +2668,17 @@ const (
 	SourceIndexReady      = "ready"      // text extracted (and skill-indexed when a built-in AI runs)
 	SourceIndexFailed     = "failed"     // skill indexing failed; see index_error
 	SourceIndexUnread     = "unread"     // only a placeholder was stored (e.g. an image with no vision model)
+	SourceIndexConverting = "converting" // a vision model is turning images/PDF pages into Markdown
 )
 
-// SourceIndexState is a source's processing status.
+// SourceIndexState is a source's processing status. ProgressDone/ProgressTotal count converted
+// pages while the status is converting.
 type SourceIndexState struct {
-	Status string
-	Error  string
+	Status        string
+	Error         string
+	ProgressDone  int
+	ProgressTotal int
+	PagesBytes    int64 // rasterized page images on disk (set by GetSourceIndexState only)
 }
 
 // SetSourceIndexStatus records a source's processing status (errMsg only for failures).
@@ -2676,7 +2694,7 @@ func (d *DB) SetSourceIndexStatus(sourceID, status, errMsg string) error {
 
 // SourceIndexStates returns the processing status of every source in a room, keyed by source ID.
 func (d *DB) SourceIndexStates(roomID string) (map[string]SourceIndexState, error) {
-	rows, err := d.sql.Query(`SELECT id, index_status, index_error FROM sources WHERE room_id = ?`, roomID)
+	rows, err := d.sql.Query(`SELECT id, index_status, index_error, progress_done, progress_total FROM sources WHERE room_id = ?`, roomID)
 	if err != nil {
 		return nil, fmt.Errorf("db.SourceIndexStates: %w", err)
 	}
@@ -2685,7 +2703,7 @@ func (d *DB) SourceIndexStates(roomID string) (map[string]SourceIndexState, erro
 	for rows.Next() {
 		var id string
 		var st SourceIndexState
-		if err := rows.Scan(&id, &st.Status, &st.Error); err != nil {
+		if err := rows.Scan(&id, &st.Status, &st.Error, &st.ProgressDone, &st.ProgressTotal); err != nil {
 			return nil, fmt.Errorf("db.SourceIndexStates: %w", err)
 		}
 		out[id] = st

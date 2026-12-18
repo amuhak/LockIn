@@ -80,6 +80,19 @@ CREATE VIRTUAL TABLE IF NOT EXISTS source_chunks_fts USING fts5(
     content_rowid='id'
 );
 
+-- Vision conversions cached by SHA-256 + page index (scope '': an uploaded image, hashed by the
+-- server). PDF pages are keyed by the SHA-256 of the page image itself (page 0) and scoped to
+-- the room, because those images come from the browser.
+CREATE TABLE IF NOT EXISTS vision_cache (
+    sha256        TEXT NOT NULL,
+    scope         TEXT NOT NULL DEFAULT '',
+    page          INTEGER NOT NULL,
+    markdown      TEXT NOT NULL,
+    created_at    INTEGER NOT NULL,
+    source_id     TEXT NOT NULL DEFAULT '',   -- owning source for room-scoped rows (deleted with it)
+    PRIMARY KEY (sha256, scope, page)
+);
+
 -- Mandatory FTS5 Sync Triggers
 CREATE TRIGGER IF NOT EXISTS source_chunks_ai AFTER INSERT ON source_chunks BEGIN
     INSERT INTO source_chunks_fts(rowid, room_id, heading, content)

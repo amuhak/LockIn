@@ -32,6 +32,11 @@ services:
       GRIND_VERIFIER_API_KEY: "${GRIND_VERIFIER_API_KEY:-}"
       GRIND_VERIFIER_MODEL: "${GRIND_VERIFIER_MODEL:-}"
       GRIND_LLM_MAX_CONCURRENCY: "${GRIND_LLM_MAX_CONCURRENCY:-2}"
+      GRIND_VISION_URL: "${GRIND_VISION_URL:-}"
+      GRIND_VISION_API_KEY: "${GRIND_VISION_API_KEY:-}"
+      GRIND_VISION_MODEL: "${GRIND_VISION_MODEL:-}"
+      GRIND_VISION_PAGES_PER_CALL: "${GRIND_VISION_PAGES_PER_CALL:-5}"
+      GRIND_VISION_CONCURRENCY: "${GRIND_VISION_CONCURRENCY:-1}"
       # Requests reach the container from Docker's gateway, not loopback: trust X-Forwarded-For
       # from private ranges so per-visitor rate limits see real client IPs behind a tunnel.
       GRIND_TRUSTED_PROXIES: "${GRIND_TRUSTED_PROXIES:-172.16.0.0/12,192.168.0.0/16,10.0.0.0/8}"

@@ -324,9 +324,9 @@ func TestServeMCPProtocolAndTools(t *testing.T) {
 		t.Fatalf("unexpected grind_get_source text result: %+v", getTextRes)
 	}
 
-	// 13. grind_get_source (format=raw)
+	// 13. grind_get_source (format=raw must ask the server for ?format=raw, not the Markdown)
 	getRawRes := decodeTool(13)
-	if getRawRes.IsError || getRawRes.Content[0].Text != "raw-file-bytes" || lastSourceRawQuery != "" {
+	if getRawRes.IsError || getRawRes.Content[0].Text != "raw-file-bytes" || lastSourceRawQuery != "format=raw" {
 		t.Fatalf("unexpected grind_get_source raw result=%+v query=%q", getRawRes, lastSourceRawQuery)
 	}
 }

@@ -909,9 +909,13 @@ func TestServerRoomLibraryUploadAndFormats(t *testing.T) {
 		t.Fatalf("GET ?format=text failed: status=%d ct=%q body=%s", rText.StatusCode, rText.Header.Get("Content-Type"), string(rawText))
 	}
 
+	// The bare download serves the canonical Markdown (the original is never stored for text).
 	rRaw, rawBytes := doReq(t, host, "GET", roomBase+"/sources/"+txtSrc.ID, nil, nil)
-	if rRaw.StatusCode != http.StatusOK || !strings.Contains(rRaw.Header.Get("Content-Disposition"), "attachment") || !bytes.Equal(rawBytes, txtContent) {
-		t.Fatalf("GET raw source failed: status=%d disp=%q", rRaw.StatusCode, rRaw.Header.Get("Content-Disposition"))
+	if rRaw.StatusCode != http.StatusOK || !strings.Contains(rRaw.Header.Get("Content-Disposition"), "attachment") || !bytes.Equal(rawBytes, append(bytes.TrimSpace(txtContent), '\n')) {
+		t.Fatalf("GET source download failed: status=%d disp=%q body=%q", rRaw.StatusCode, rRaw.Header.Get("Content-Disposition"), rawBytes)
+	}
+	if rGone, _ := doReq(t, host, "GET", roomBase+"/sources/"+txtSrc.ID+"?format=raw", nil, nil); rGone.StatusCode != http.StatusNotFound {
+		t.Fatalf("?format=raw after conversion should be 404, got %d", rGone.StatusCode)
 	}
 
 	// 6. PATCH toggle enabled & DELETE source

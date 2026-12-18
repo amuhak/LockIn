@@ -923,11 +923,17 @@
     return pdfjsLoaderPromise;
   }
 
-  async function extractPdfPages(file, onProgress) {
+  async function openPdfDocument(file) {
     const pdfjs = await loadPdfJs();
     const buf = await file.arrayBuffer();
-    const loadingTask = pdfjs.getDocument({ data: buf, isEvalSupported: false });
-    const doc = await loadingTask.promise;
+    return pdfjs.getDocument({ data: buf, isEvalSupported: false }).promise;
+  }
+
+  async function extractPdfPages(file, onProgress) {
+    return extractPdfTextLayer(await openPdfDocument(file), onProgress);
+  }
+
+  async function extractPdfTextLayer(doc, onProgress) {
     const pages = [];
     let emptyPages = 0;
     for (let p = 1; p <= doc.numPages; p++) {
@@ -963,6 +969,87 @@
       });
     }
     return { pages: pages, emptyPages: emptyPages, totalPages: doc.numPages };
+  }
+
+  // Page rasters for the server's vision model: 144 DPI (72 x 2), capped so a poster-sized page
+  // stays a sane image; PNG unless that is unusually large.
+  const PDF_MAX_VISION_PAGES = 2000;              // mirrors the server's page_count limit
+  const PDF_RENDER_SCALE = 2;
+  const PDF_RENDER_MAX_PX = 3200;
+  const PDF_PAGE_BATCH_MAX_PAGES = 8;
+  const PDF_PAGE_BATCH_MAX_BYTES = 12 * 1024 * 1024;
+  const PDF_PAGE_PNG_MAX_BYTES = 7 * 1024 * 1024; // server cap is 8 MiB per page
+
+  function canvasToBlob(canvas, type, quality) {
+    return new Promise((resolve, reject) => {
+      canvas.toBlob((b) => (b ? resolve(b) : reject(new Error('PAGE RENDER FAILED'))), type, quality);
+    });
+  }
+
+  async function renderPdfPage(doc, pageNum) {
+    const page = await doc.getPage(pageNum);
+    const base = page.getViewport({ scale: 1 });
+    const scale = Math.min(PDF_RENDER_SCALE, PDF_RENDER_MAX_PX / Math.max(base.width, base.height));
+    const viewport = page.getViewport({ scale: scale });
+    const canvas = document.createElement('canvas');
+    canvas.width = Math.max(1, Math.ceil(viewport.width));
+    canvas.height = Math.max(1, Math.ceil(viewport.height));
+    const ctx = canvas.getContext('2d');
+    ctx.fillStyle = '#ffffff';
+    ctx.fillRect(0, 0, canvas.width, canvas.height);
+    await page.render({ canvasContext: ctx, canvas: canvas, viewport: viewport }).promise;
+    let blob = await canvasToBlob(canvas, 'image/png');
+    if (blob.size > PDF_PAGE_PNG_MAX_BYTES) blob = await canvasToBlob(canvas, 'image/jpeg', 0.9);
+    canvas.width = 0;
+    canvas.height = 0;
+    page.cleanup();
+    return blob;
+  }
+
+  // Renders every page and POSTs the images in small batches, so only one batch is in memory.
+  async function uploadPdfPageImages(doc, sourceId, onProgress) {
+    const total = doc.numPages;
+    const url = '/sources/' + encodeURIComponent(sourceId) + '/pages';
+    let batch = [];
+    let bytes = 0;
+    let start = 1;
+    for (let n = 1; n <= total; n++) {
+      if (onProgress) onProgress('RENDERING PAGE ' + n + ' / ' + total);
+      const blob = await renderPdfPage(doc, n);
+      batch.push(blob);
+      bytes += blob.size;
+      if (batch.length >= PDF_PAGE_BATCH_MAX_PAGES || bytes >= PDF_PAGE_BATCH_MAX_BYTES || n === total) {
+        if (onProgress) onProgress('UPLOADING PAGES ' + start + '-' + n + ' / ' + total);
+        const fd = new FormData();
+        fd.append('start', String(start));
+        batch.forEach((b, i) => fd.append('page', b, 'page-' + (start + i)));
+        await apiRequest(url, { method: 'POST', body: fd });
+        start += batch.length;
+        batch = [];
+        bytes = 0;
+      }
+    }
+  }
+
+  async function abortPdfPageUpload(sourceId) {
+    try {
+      const fd = new FormData();
+      fd.append('abort', '1');
+      await apiRequest('/sources/' + encodeURIComponent(sourceId) + '/pages', { method: 'POST', body: fd });
+    } catch (_) { /* the server settles stalled uploads on its own */ }
+  }
+
+  // Whether the server has a vision model (so PDFs are rasterized and sent as page images).
+  async function visionAvailable() {
+    if (app.visionEnabled === undefined) {
+      try {
+        const res = await apiRequest('/sources');
+        app.visionEnabled = Boolean(res && res.vision_enabled);
+      } catch (_) {
+        return false;
+      }
+    }
+    return app.visionEnabled;
   }
 
   /**
@@ -2729,22 +2816,25 @@
   // --------------------------------------------------------------------------
   // Per-source processing status from the server (index_status).
   const SOURCE_INDEX_LABELS = {
+    converting: { label: 'CONVERTING', cls: 'warn is-busy', hint: 'A vision model is transcribing this file into Markdown. Questions can use it once it is ready.' },
     processing: { label: 'PROCESSING…', cls: 'warn is-busy', hint: 'The AI is reading this file and tagging its topics. Questions can use it once it is ready.' },
     ready: { label: 'READY', cls: 'ok', hint: 'Read and indexed. Questions can use this file.' },
     failed: { label: 'FAILED', cls: 'err', hint: 'The AI could not index this file. Questions can still search its text.' },
-    unread: { label: 'IMAGE NOT READ', cls: 'err', hint: 'Images are not read by the AI yet, so questions cannot use this file. Upload the text or a PDF instead.' }
+    unread: { label: 'IMAGE NOT READ', cls: 'err', hint: 'No vision model is configured, so this image has not been read and questions cannot use it. It is converted automatically once a vision model is available.' }
   };
 
   // Summary line plus auto-refresh while anything is still processing.
   let sourcesPollTimer = null;
   function renderSourcesSummary(items) {
     const count = (st) => items.filter((s) => s.approved !== false && s.index_status === st).length;
-    const processing = count('processing');
+    const converting = items.filter((s) => s.index_status === 'converting').length;
+    const processing = count('processing') + converting;
     const ready = count('ready');
     const failed = count('failed');
     const unread = count('unread');
     const parts = [];
-    if (processing) parts.push(processing + ' STILL PROCESSING');
+    if (converting) parts.push(converting + ' CONVERTING');
+    if (processing - converting) parts.push((processing - converting) + ' STILL PROCESSING');
     if (ready) parts.push(ready + ' READY');
     if (failed) parts.push(failed + ' FAILED');
     if (unread) parts.push(unread + ' IMAGES NOT READ');
@@ -2828,10 +2918,13 @@
       }
 
       const stInfo = SOURCE_INDEX_LABELS[src.index_status];
-      if (stInfo && src.approved !== false) {
+      if (stInfo && (src.approved !== false || src.index_status === 'converting')) {
         const stTag = document.createElement('span');
         stTag.className = 'rams-status-tag ' + stInfo.cls;
         stTag.textContent = stInfo.label;
+        if (src.index_status === 'converting' && Number(src.progress_total) > 1) {
+          stTag.textContent += ' ' + Number(src.progress_done || 0) + '/' + Number(src.progress_total);
+        }
         stTag.title = src.index_status === 'failed' && src.index_error ? stInfo.hint + ' (' + src.index_error + ')' : stInfo.hint;
         sub.appendChild(stTag);
       }
@@ -2906,6 +2999,7 @@
     try {
       const res = await apiRequest('/sources');
       app.sourcesData = res;
+      app.visionEnabled = Boolean(res && res.vision_enabled);
       renderSourcesList(res);
     } catch (err) {
       dom.sourcesList.textContent = '';
@@ -3075,22 +3169,45 @@
     const warnings = [];
     const lower = file.name.toLowerCase();
 
+    let pdfDoc = null;
+    let sendPageImages = false;
     if (lower.endsWith('.pdf')) {
-      const pdf = await extractPdfPages(file, (p, total) => {
+      sendPageImages = await visionAvailable();
+      pdfDoc = await openPdfDocument(file);
+      const pdf = await extractPdfTextLayer(pdfDoc, (p, total) => {
         item.note = 'EXTRACTING PAGE ' + p + ' / ' + total;
         item.onChange();
       });
-      if (pdf.pages.length === 0) {
-        throw new Error('NONE OF THE ' + pdf.totalPages + ' PDF PAGES HAS EXTRACTABLE TEXT (SCANNED?). UPLOAD A TEXT-LAYER PDF.');
+      if (sendPageImages && pdf.totalPages > PDF_MAX_VISION_PAGES) {
+        // Past the server's page limit: keep today's text-layer-only upload.
+        sendPageImages = false;
+        warnings.push('OVER ' + PDF_MAX_VISION_PAGES + ' PAGES: USING THE PDF TEXT LAYER ONLY');
       }
-      if (pdf.emptyPages * 2 > pdf.totalPages) {
-        warnings.push(pdf.emptyPages + ' OF ' + pdf.totalPages + ' PDF PAGES HAD NO EXTRACTABLE TEXT (SCANNED?) AND WERE SKIPPED');
+      if (sendPageImages) {
+        // The vision model reads the page images; the text layer only serves search until then
+        // (and may be empty for a scanned PDF).
+        fd.append('page_count', String(pdf.totalPages));
+      } else {
+        if (pdf.pages.length === 0) {
+          throw new Error('NONE OF THE ' + pdf.totalPages + ' PDF PAGES HAS EXTRACTABLE TEXT (SCANNED?). UPLOAD A TEXT-LAYER PDF.');
+        }
+        if (pdf.emptyPages * 2 > pdf.totalPages) {
+          warnings.push(pdf.emptyPages + ' OF ' + pdf.totalPages + ' PDF PAGES HAD NO EXTRACTABLE TEXT (SCANNED?) AND WERE SKIPPED');
+        }
       }
       fd.append('extracted_pages', JSON.stringify(pdf.pages));
     }
     item.note = lower.endsWith('.zip') ? 'UNPACKING' : 'UPLOADING & INDEXING';
     item.onChange();
     const created = await apiRequest('/sources', { method: 'POST', body: fd });
+    if (pdfDoc && sendPageImages && created && created.id && created.index_status === 'converting') {
+      try {
+        await uploadPdfPageImages(pdfDoc, created.id, (note) => { item.note = note; item.onChange(); });
+      } catch (err) {
+        await abortPdfPageUpload(created.id);
+        warnings.push('PAGE IMAGES FAILED (' + String((err && err.message) || 'ERROR').toUpperCase() + '); USING THE PDF TEXT LAYER');
+      }
+    }
     if (created && Array.isArray(created.warnings)) {
       created.warnings.forEach((w) => warnings.push(String(w).toUpperCase()));
     }

@@ -396,7 +396,7 @@ func (s *mcpServer) callTool(ctx context.Context, name string, rawArgs json.RawM
 		case "text":
 			target += "?format=text"
 		case "raw":
-			// Raw download omits ?format=text.
+			target += "?format=raw"
 		default:
 			return newToolErrorResult(`format must be "text" or "raw"`), nil
 		}
@@ -617,7 +617,7 @@ func mcpToolsList() []mcpTool {
 		},
 		{
 			Name:        "grind_get_source",
-			Description: "Fetch an approved room source in extracted Markdown text (default) or raw format.",
+			Description: "Fetch an approved room source as its canonical Markdown (headings, lists, pipe tables, LaTeX math; PDFs and images are vision-transcribed, with <!-- page N --> markers). Originals are deleted once converted, so 'raw' only works for sources that still have one.",
 			InputSchema: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
@@ -629,7 +629,7 @@ func mcpToolsList() []mcpTool {
 						"type":        "string",
 						"enum":        []string{"text", "raw"},
 						"default":     "text",
-						"description": "Download format: 'text' (default extracted Markdown) or 'raw'.",
+						"description": "Download format: 'text' (default; canonical Markdown) or 'raw' (the original file; 404 once it was converted and deleted).",
 					},
 				},
 				"required":             []string{"source_id"},

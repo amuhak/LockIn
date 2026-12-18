@@ -75,8 +75,8 @@ func TestIndexSourceBatchesLargeSources(t *testing.T) {
 		t.Fatalf("IndexSource: %v", err)
 	}
 
-	if len(batchSizes) != 3 {
-		t.Fatalf("expected 3 batched calls for %d chunks, got %d (%v)", total, len(batchSizes), batchSizes)
+	if want := (total + indexSourceBatchSize - 1) / indexSourceBatchSize; len(batchSizes) != want {
+		t.Fatalf("expected %d batched calls for %d chunks, got %d (%v)", want, total, len(batchSizes), batchSizes)
 	}
 	sum := 0
 	for _, n := range batchSizes {
@@ -103,10 +103,13 @@ func TestIndexSourceBatchesLargeSources(t *testing.T) {
 	}
 }
 
-// A failed batch must be reported, and must not discard the other batches' work.
+// A failed batch is retried as two halves; a half that still fails must be reported,
+// and must not discard the other batches' work.
 func TestIndexSourceReportsBatchFailureAndKeepsOtherBatches(t *testing.T) {
 	database, _, _ := openTestRoomEnv(t, "api")
 	seedIndexSource(t, database, "src_partial", 2*indexSourceBatchSize)
+	seeded, _ := database.GetSourceChunks("src_partial")
+	poison := fmt.Sprintf("chunk_id=%d ", seeded[0].ID)
 
 	var mu sync.Mutex
 	calls := 0
@@ -114,9 +117,8 @@ func TestIndexSourceReportsBatchFailureAndKeepsOtherBatches(t *testing.T) {
 		req := decodeChatRequest(t, r)
 		mu.Lock()
 		calls++
-		call := calls
 		mu.Unlock()
-		if call == 1 {
+		if strings.Contains(req.Messages[len(req.Messages)-1].Content, poison) {
 			_, _ = w.Write(openaiReply("I could not classify these chunks."))
 			return
 		}
@@ -135,7 +137,8 @@ func TestIndexSourceReportsBatchFailureAndKeepsOtherBatches(t *testing.T) {
 	if err == nil {
 		t.Fatalf("expected IndexSource to report the failed batch")
 	}
-	if !strings.Contains(err.Error(), fmt.Sprintf("chunks 1-%d", indexSourceBatchSize)) {
+	half := indexSourceBatchSize / 2
+	if !strings.Contains(err.Error(), fmt.Sprintf("chunks 1-%d ", half)) {
 		t.Fatalf("expected error to name the failed chunk range, got %v", err)
 	}
 
@@ -146,7 +149,10 @@ func TestIndexSourceReportsBatchFailureAndKeepsOtherBatches(t *testing.T) {
 			assigned++
 		}
 	}
-	if assigned != indexSourceBatchSize {
-		t.Fatalf("expected second batch (%d chunks) assigned despite first failing, got %d", indexSourceBatchSize, assigned)
+	if want := 2*indexSourceBatchSize - half; assigned != want {
+		t.Fatalf("expected %d chunks assigned (all but the failing half), got %d", want, assigned)
+	}
+	if calls != 4 { // batch 1, its two halves, batch 2
+		t.Fatalf("expected 4 LLM calls, got %d", calls)
 	}
 }

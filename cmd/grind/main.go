@@ -32,6 +32,7 @@ import (
 	"github.com/amuhak/grind/internal/question"
 	"github.com/amuhak/grind/internal/room"
 	"github.com/amuhak/grind/internal/server"
+	"github.com/amuhak/grind/internal/vision"
 	"github.com/amuhak/grind/ui"
 )
 
@@ -136,6 +137,11 @@ type serveConfig struct {
 	VerifierAPIKey     string
 	VerifierModel      string
 	LLMMaxConcurrency  int
+	VisionURL          string // vision model; defaults to the primary --llm-* values
+	VisionAPIKey       string
+	VisionModel        string
+	VisionPagesPerCall int
+	VisionConcurrency  int
 	MaxPlayers         int           // per-room member cap; 0 = unlimited
 	NoTrustProxy       bool          // ignore X-Forwarded-For from loopback peers (rate-limit IPs)
 	TrustedProxies     string        // comma-separated CIDRs/IPs whose X-Forwarded-For is also trusted
@@ -167,6 +173,15 @@ func parseServeConfig(args []string, getenv func(string) string) (*serveConfig, 
 		return nil, err
 	}
 	defLLMConcurrency, err := envInt(getenv, "GRIND_LLM_MAX_CONCURRENCY", 2)
+	if err != nil {
+		return nil, err
+	}
+
+	defVisionPages, err := envInt(getenv, "GRIND_VISION_PAGES_PER_CALL", vision.DefaultPagesPerCall)
+	if err != nil {
+		return nil, err
+	}
+	defVisionConcurrency, err := envInt(getenv, "GRIND_VISION_CONCURRENCY", vision.DefaultConcurrency)
 	if err != nil {
 		return nil, err
 	}
@@ -225,6 +240,11 @@ func parseServeConfig(args []string, getenv func(string) string) (*serveConfig, 
 	fsFlags.StringVar(&cfg.VerifierAPIKey, "verifier-api-key", envStr(getenv, "GRIND_VERIFIER_API_KEY", ""), "Secondary verifier LLM API key (env: GRIND_VERIFIER_API_KEY)")
 	fsFlags.StringVar(&cfg.VerifierModel, "verifier-model", envStr(getenv, "GRIND_VERIFIER_MODEL", ""), "Secondary verifier LLM model name (env: GRIND_VERIFIER_MODEL)")
 	fsFlags.IntVar(&cfg.LLMMaxConcurrency, "llm-max-concurrency", defLLMConcurrency, "Max concurrent outbound LLM requests across rooms (env: GRIND_LLM_MAX_CONCURRENCY)")
+	fsFlags.StringVar(&cfg.VisionURL, "vision-url", envStr(getenv, "GRIND_VISION_URL", ""), "OpenAI-compatible vision model base URL used to convert images and PDFs to Markdown; defaults to --llm-url (env: GRIND_VISION_URL)")
+	fsFlags.StringVar(&cfg.VisionAPIKey, "vision-api-key", envStr(getenv, "GRIND_VISION_API_KEY", ""), "Vision model API key; defaults to --llm-api-key (env: GRIND_VISION_API_KEY)")
+	fsFlags.StringVar(&cfg.VisionModel, "vision-model", envStr(getenv, "GRIND_VISION_MODEL", ""), "Vision model name; defaults to --llm-model (env: GRIND_VISION_MODEL)")
+	fsFlags.IntVar(&cfg.VisionPagesPerCall, "vision-pages-per-call", defVisionPages, "Pages sent per vision request; 5 measured fastest (env: GRIND_VISION_PAGES_PER_CALL)")
+	fsFlags.IntVar(&cfg.VisionConcurrency, "vision-concurrency", defVisionConcurrency, "Concurrent vision requests; 1 suits a local GPU (env: GRIND_VISION_CONCURRENCY)")
 	fsFlags.IntVar(&cfg.MaxPlayers, "max-players", defMaxPlayers, "Max players per room, 0 = unlimited (env: GRIND_MAX_PLAYERS)")
 	fsFlags.IntVar(&cfg.JoinRateLimit, "join-rate-limit", defJoinRate, "Max new joins per minute per client IP, 0 = unlimited (env: GRIND_JOIN_RATE_LIMIT)")
 	fsFlags.BoolVar(&cfg.NoTrustProxy, "no-trust-proxy", defNoTrustProxy, "Do not trust X-Forwarded-For from loopback proxies when rate-limiting by IP (env: GRIND_NO_TRUST_PROXY)")
@@ -266,6 +286,20 @@ func parseServeConfig(args []string, getenv func(string) string) (*serveConfig, 
 	cfg.LLMURL = strings.TrimSpace(cfg.LLMURL)
 	cfg.LLMAPIKey = strings.TrimSpace(cfg.LLMAPIKey)
 	cfg.LLMModel = strings.TrimSpace(cfg.LLMModel)
+	cfg.VisionURL = strings.TrimSpace(cfg.VisionURL)
+	cfg.VisionAPIKey = strings.TrimSpace(cfg.VisionAPIKey)
+	cfg.VisionModel = strings.TrimSpace(cfg.VisionModel)
+	// Each vision setting falls back to its primary LLM counterpart independently, so a bare
+	// --vision-model reuses the primary endpoint and key.
+	if cfg.VisionURL == "" {
+		cfg.VisionURL = cfg.LLMURL
+	}
+	if cfg.VisionAPIKey == "" {
+		cfg.VisionAPIKey = cfg.LLMAPIKey
+	}
+	if cfg.VisionModel == "" {
+		cfg.VisionModel = cfg.LLMModel
+	}
 	cfg.VerifierURL = strings.TrimSpace(cfg.VerifierURL)
 	cfg.VerifierAPIKey = strings.TrimSpace(cfg.VerifierAPIKey)
 	cfg.VerifierModel = strings.TrimSpace(cfg.VerifierModel)
@@ -306,6 +340,13 @@ func parseServeConfig(args []string, getenv func(string) string) (*serveConfig, 
 	}
 	if cfg.LLMMaxConcurrency < 1 {
 		return nil, fmt.Errorf("--llm-max-concurrency must be >= 1, got %d", cfg.LLMMaxConcurrency)
+	}
+
+	if cfg.VisionPagesPerCall < 1 {
+		return nil, fmt.Errorf("--vision-pages-per-call must be >= 1, got %d", cfg.VisionPagesPerCall)
+	}
+	if cfg.VisionConcurrency < 1 {
+		return nil, fmt.Errorf("--vision-concurrency must be >= 1, got %d", cfg.VisionConcurrency)
 	}
 
 	if cfg.MaxPlayers < 0 {
@@ -455,6 +496,13 @@ func runServe(args []string) error {
 		return err
 	}
 
+	visionCfg := vision.Config{
+		BaseURL:      cfg.VisionURL,
+		APIKey:       cfg.VisionAPIKey,
+		Model:        cfg.VisionModel,
+		PagesPerCall: cfg.VisionPagesPerCall,
+		Concurrency:  cfg.VisionConcurrency,
+	}
 	srv, err := server.NewMulti(database, authMgr, mgr, server.Options{
 		RoomID:             cfg.RoomID,
 		DefaultRoomID:      cfg.RoomID,
@@ -467,6 +515,7 @@ func runServe(args []string) error {
 		LLM:                llmEng,
 		Library:            libStore,
 		ExtractorCmd:       cfg.Extractor,
+		Vision:             visionCfg,
 		AutoApproveUploads: cfg.AutoApproveUploads,
 		Version:            version,
 		JoinRateLimit:      unlimitedIfZero(cfg.JoinRateLimit),
@@ -476,6 +525,7 @@ func runServe(args []string) error {
 	if err != nil {
 		return fmt.Errorf("init http server: %w", err)
 	}
+	defer srv.Close() // stop background vision conversions on shutdown
 
 	addr := fmt.Sprintf("%s:%d", cfg.Bind, cfg.Port)
 	httpSrv := &http.Server{
@@ -571,6 +621,11 @@ func printServeBanner(cfg *serveConfig, rawToken string, hasLLM bool) {
 		llmStatus = fmt.Sprintf("enabled (%s @ %s, concurrency=%d)", modelName, cfg.LLMURL, cfg.LLMMaxConcurrency)
 	}
 
+	visionStatus := "disabled (images and PDFs keep their text-only handling)"
+	if cfg.VisionURL != "" && cfg.VisionModel != "" {
+		visionStatus = fmt.Sprintf("enabled (%s @ %s, %d pages/call, concurrency=%d)", cfg.VisionModel, cfg.VisionURL, cfg.VisionPagesPerCall, cfg.VisionConcurrency)
+	}
+
 	verifierStatus := "disabled"
 	if cfg.VerifierURL != "" {
 		vModel := cfg.VerifierModel
@@ -599,7 +654,8 @@ func printServeBanner(cfg *serveConfig, rawToken string, hasLLM bool) {
 	fmt.Printf("  DB Path     : %s\n", cfg.DBPath)
 	fmt.Printf("  Uploads Dir : %s\n", cfg.UploadsDir)
 	fmt.Printf("  LLM Engine  : %s\n", llmStatus)
-	fmt.Printf("  Verifier    : %s\n\n", verifierStatus)
+	fmt.Printf("  Verifier    : %s\n", verifierStatus)
+	fmt.Printf("  Vision      : %s\n\n", visionStatus)
 
 	if !cfg.Hosted {
 		if rawToken != "" {
