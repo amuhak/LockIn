@@ -890,7 +890,9 @@ func (s *Server) handleCreateRoom(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if _, err := hub.JoinAccount(user, "host"); err != nil {
+	// The owner is a member but not yet present: Q1 must not start its timer until they (or
+	// anyone) actually open the room.
+	if _, err := hub.AddMemberAbsent(user, "host"); err != nil {
 		writeRoomErrJSON(w, r, err)
 		return
 	}
@@ -1017,9 +1019,11 @@ func (s *Server) handleRoomHTML(w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r)
 		return
 	}
+	// An unknown (e.g. deleted) room still gets the UI shell with a 404 status: its API calls
+	// 404 too, so the page shows "This room was deleted" with a way back instead of bare text.
+	status := http.StatusOK
 	if _, err := s.db.GetRoom(roomID); err != nil {
-		http.NotFound(w, r)
-		return
+		status = http.StatusNotFound
 	}
 
 	var raw []byte
@@ -1042,12 +1046,12 @@ func (s *Server) handleRoomHTML(w http.ResponseWriter, r *http.Request) {
 	if acceptsGzip(r) {
 		if gz, ok := gzipCompress(rewritten); ok && len(gz) < len(rewritten) {
 			w.Header().Set("Content-Encoding", "gzip")
-			w.WriteHeader(http.StatusOK)
+			w.WriteHeader(status)
 			_, _ = w.Write(gz)
 			return
 		}
 	}
-	w.WriteHeader(http.StatusOK)
+	w.WriteHeader(status)
 	_, _ = w.Write(rewritten)
 }
 
@@ -1336,16 +1340,31 @@ func (s *Server) handlePairClaim(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Rebind existing cookie session if present, otherwise issue a fresh cookie for targetUID.
-	if _, tokHash, err := s.auth.AuthenticateRequest(r); err == nil && tokHash != "" {
-		if err := s.db.RebindSessionUser(tokHash, targetUID); err != nil {
-			if err := s.auth.IssueDeviceCookie(w, r, targetUID, deviceSessionTTL); err != nil {
+	// Rebind an existing guest/device session if present, otherwise issue a fresh cookie for
+	// targetUID. Never rebind a signed-in account session: that would silently sign the browser
+	// out of its own account and into a room-scoped identity.
+	if cur, tokHash, err := s.auth.AuthenticateRequest(r); err == nil && tokHash != "" {
+		if !cur.IsGuest {
+			if _, scope, serr := s.db.GetUserAndScopeBySessionHash(tokHash, time.Now().Unix()); serr == nil && scope == "" {
+				if cur.ID != targetUID {
+					writeErrorJSON(w, r, http.StatusConflict, "this browser is signed in to another account; pair a different device or log out first")
+					return
+				}
+				// Already this account with a full session: nothing to pair.
+				hub.RefreshMember(targetUser)
+				snap := hub.Snapshot(targetUID)
+				writeJSON(w, r, http.StatusOK, map[string]any{"ok": true, "me": snap.Me, "room_state": snap})
+				return
+			}
+		}
+		if err := s.db.RebindSessionUser(tokHash, targetUID, roomID); err != nil {
+			if err := s.auth.IssueScopedDeviceCookie(w, r, targetUID, roomID, deviceSessionTTL); err != nil {
 				writeErrorJSON(w, r, http.StatusInternalServerError, err.Error())
 				return
 			}
 		}
 	} else {
-		if err := s.auth.IssueDeviceCookie(w, r, targetUID, deviceSessionTTL); err != nil {
+		if err := s.auth.IssueScopedDeviceCookie(w, r, targetUID, roomID, deviceSessionTTL); err != nil {
 			writeErrorJSON(w, r, http.StatusInternalServerError, err.Error())
 			return
 		}

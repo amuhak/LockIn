@@ -85,6 +85,11 @@
       const err = new Error(errMsg);
       err.status = res.status;
       err.data = data;
+      if (base === API_BASE && res.status === 404 && /unknown room/i.test(errMsg)) {
+        showRoomGone();
+      } else if (base === GLOBAL_API && res.status === 401 && !/^\/(auth|meta)(\/|$)/.test(path)) {
+        handleStaleSession();
+      }
       throw err;
     }
     return data;
@@ -123,6 +128,9 @@
     tokenRevealed: false,
     agentToken: '', // raw token from the last rotate; the server keeps only its hash
     rotatingToken: false,
+    rotateArmed: null, // { btn, orig, timer }: first click of COPY AGENT PROMPT, awaiting confirm
+    roomGone: false,
+    authRequired: false,
     timerRemaining: null,
     timerSyncedAt: Date.now(),
     numericDebounceId: null,
@@ -207,6 +215,7 @@
     createRoomPolicyHint: $('create-room-policy-hint'),
     createRoomAllowGuests: $('create-room-allow-guests'),
     createRoomAllowGuestUploads: $('create-room-allow-guest-uploads'),
+    createRoomError: $('create-room-error'),
     btnRefreshRooms: $('btn-refresh-rooms'),
     roomsList: $('rooms-list'),
     masteryRollupWrap: $('mastery-rollup-wrap'),
@@ -309,6 +318,9 @@
     squadList: $('squad-list'),
 
     directiveForm: $('directive-form'),
+    directiveNote: $('directive-note'),
+    roomGone: $('room-gone'),
+    roomGoneLink: $('room-gone-link'),
     directiveInput: $('directive-input'),
     directivePinBtn: $('directive-pin-btn'),
     directiveList: $('directive-list'),
@@ -491,6 +503,7 @@
   // --------------------------------------------------------------------------
   const UI_SCRIPT_URL = (document.currentScript && document.currentScript.src) || '';
   let uiBuildTag = null;
+  let uiUpdateDismissed = false;
   let uiBuildChecking = false;
 
   async function fetchUiBuildTag() {
@@ -519,7 +532,7 @@
   }
 
   function showUpdateBar() {
-    if (document.getElementById('update-bar')) return;
+    if (uiUpdateDismissed || document.getElementById('update-bar')) return;
     const bar = document.createElement('div');
     bar.id = 'update-bar';
     bar.className = 'rams-update-bar';
@@ -531,8 +544,18 @@
     btn.className = 'rams-mini-btn';
     btn.textContent = 'RELOAD';
     btn.addEventListener('click', () => window.location.reload());
+    const dismiss = document.createElement('button');
+    dismiss.type = 'button';
+    dismiss.className = 'rams-mini-btn';
+    dismiss.textContent = '✕';
+    dismiss.setAttribute('aria-label', 'Dismiss update notice');
+    dismiss.addEventListener('click', () => {
+      uiUpdateDismissed = true;
+      bar.remove();
+    });
     bar.appendChild(msg);
     bar.appendChild(btn);
+    bar.appendChild(dismiss);
     document.body.appendChild(bar);
     announce('A new version of LockIn is available. Reload to update.');
   }
@@ -545,8 +568,25 @@
     });
   }
 
+  // Toasts must read as sentences: unwrap `{"error":"..."}` bodies and drop cookie jargon.
+  function plainToastText(msg) {
+    let t = String(msg);
+    const at = t.indexOf('{');
+    if (at !== -1 && t.lastIndexOf('}') > at) {
+      try {
+        const obj = JSON.parse(t.slice(at, t.lastIndexOf('}') + 1));
+        const inner = obj && (obj.error || obj.message);
+        if (typeof inner === 'string' && inner) t = t.slice(0, at) + inner + t.slice(t.lastIndexOf('}') + 1);
+      } catch (_) {
+        // Not JSON; leave as is
+      }
+    }
+    return t.replace(/not joined in room \(missing or invalid device cookie\)/gi, 'you need to join this room first');
+  }
+
   function showToast(msg, kind) {
     if (!msg) return;
+    msg = plainToastText(msg);
     announce(msg);
     dom.toastMsg.textContent = String(msg);
     dom.toastBar.className = 'rams-toast-bar' + (kind ? ' ' + kind : '');
@@ -1066,10 +1106,13 @@
     const host = isRoomHost();
     const upload = canUpload();
     const steer = canSteer();
+    // The agent bridge only exists for rooms an agent drives; API-only rooms have nothing to connect.
+    const brainMode = String((app.roomState && app.roomState.brain_mode) || (app.meta && app.meta.brain_mode) || 'agent').toLowerCase();
+    const agentUi = host && brainMode !== 'api';
     [dom.btnOpenAgent, dom.mobAgentBtn, dom.waitingAgentBtn, dom.btnRailCopyPrompt].forEach((b) => {
-      if (b) b.hidden = !host;
+      if (b) b.hidden = !agentUi;
     });
-    if (!host && dom.panelAgent && !dom.panelAgent.hidden) closeAllPanels();
+    if (!agentUi && dom.panelAgent && !dom.panelAgent.hidden) closeAllPanels();
     dom.sourcesUploadWrap.hidden = !upload;
     dom.sourcesGuestNote.hidden = upload;
     const me = getMe();
@@ -1085,6 +1128,11 @@
     if (setBtn) setBtn.disabled = !steer;
     document.querySelectorAll('[data-directive-chip]').forEach((chip) => { chip.disabled = !steer; });
     dom.directiveInput.title = steer ? '' : 'Steering is limited to the host in this room';
+    const guestRole = Boolean(me) && String(me.role || '').toLowerCase() === 'guest';
+    dom.directiveNote.hidden = steer;
+    dom.directiveNote.textContent = guestRole
+      ? 'GUESTS CANNOT STEER THIS ROOM. ASK THE HOST OR SIGN IN.'
+      : 'ONLY THE HOST CAN STEER THIS ROOM.';
   }
 
   function getQuestion(state) {
@@ -1190,11 +1238,24 @@
     }
   }
 
+  // A number (thousands commas, scientific notation, a trailing unit like "5 m/s") or a simple
+  // fraction such as 3/4. Only a sanity check: the server does the authoritative parse.
+  const NUMBER_PART_RE = /^(?=[^eE]*\d)[+-]?(\d{1,3}(,\d{3})+|\d*)(\.\d*)?([eE][+-]?\d+)?$/;
+  const NUMBER_WITH_UNIT_RE = /^([+-]?[\d.,]+(?:[eE][+-]?\d+)?)\s*[A-Za-z%°µ][A-Za-z%°µ/^\d·*\s-]*$/;
+  function isNumericEntry(raw) {
+    const text = String(raw || '').trim();
+    const unit = text.match(NUMBER_WITH_UNIT_RE);
+    if (unit) return NUMBER_PART_RE.test(unit[1]);
+    const parts = text.split('/').map((p) => p.trim());
+    if (parts.length > 2 || !parts.every((p) => NUMBER_PART_RE.test(p))) return false;
+    return parts.length === 1 || Number(parts[1].replace(/,/g, '')) !== 0;
+  }
+
   // True when the current question has something lockable (the server rejects empty lock-ins).
   function hasLockableDraft(q) {
     if (!q) return false;
     const qType = String(q.type || q.q_type || 'single').toLowerCase();
-    if (qType === 'numeric') return dom.numericInput.value.trim() !== '';
+    if (qType === 'numeric') return isNumericEntry(dom.numericInput.value);
     if (qType === 'short_answer') return dom.shortInput.value.trim() !== '';
     if (qType === 'ordering') return app.orderingIDs.length > 0;
     return app.selectedKeys.length > 0;
@@ -1280,10 +1341,15 @@
     // On the dashboard itself the button only reloads the page (a visible flash), and it is
     // the UTILITY cell's only visible button there, so hide the whole cell.
     const onDashboard = hosted && !IS_ROOM_ROUTE;
-    dom.btnOpenDashboard.hidden = !hosted || onDashboard;
-    dom.mobDashboardBtn.hidden = !hosted || onDashboard;
+    // Before joining (or once the room is gone) only the join gate is shown: no live rail, no panels.
+    const prejoin = !onDashboard && (app.roomGone || !getMe());
+    // Guests have no account, so DASHBOARD would only lead to a login screen.
+    const showDashboard = hosted && !onDashboard && !prejoin && Boolean(user);
+    dom.btnOpenDashboard.hidden = !showDashboard;
+    dom.mobDashboardBtn.hidden = !showDashboard;
     const utilityCell = dom.btnOpenDashboard.closest('.rams-cell');
-    if (utilityCell) utilityCell.hidden = onDashboard;
+    if (utilityCell) utilityCell.hidden = onDashboard || prejoin;
+    dom.appGrid.classList.toggle('is-prejoin', prejoin);
 
     if (hosted && user) {
       dom.stripAccountCell.hidden = false;
@@ -1295,15 +1361,20 @@
 
     const onHostedHome = hosted && !IS_ROOM_ROUTE;
     dom.appGrid.classList.toggle('is-hosted-home', onHostedHome);
-    dom.btnOpenSources.hidden = onHostedHome;
-    dom.btnOpenPair.hidden = onHostedHome;
-    dom.btnOpenAgent.hidden = onHostedHome;
-    dom.btnOpenHistory.hidden = onHostedHome;
-    dom.mobSourcesBtn.hidden = onHostedHome;
-    dom.mobHistoryBtn.hidden = onHostedHome;
-    dom.mobPairBtn.hidden = onHostedHome;
-    dom.mobAgentBtn.hidden = onHostedHome;
-    dom.mobRailToggle.hidden = onHostedHome;
+    const noPanels = onHostedHome || prejoin;
+    dom.btnOpenSources.hidden = noPanels;
+    dom.btnOpenPair.hidden = noPanels;
+    dom.btnOpenAgent.hidden = noPanels;
+    dom.btnOpenHistory.hidden = noPanels;
+    dom.mobSourcesBtn.hidden = noPanels;
+    dom.mobHistoryBtn.hidden = noPanels;
+    dom.mobPairBtn.hidden = noPanels;
+    dom.mobAgentBtn.hidden = noPanels;
+    dom.mobRailToggle.hidden = noPanels;
+    if (prejoin) {
+      dom.ramsRail.classList.remove('mob-open');
+      dom.mobRailToggle.classList.remove('open');
+    }
     dom.stripTimerCell.hidden = onHostedHome;
   }
 
@@ -1368,7 +1439,13 @@
       copyBtn.type = 'button';
       copyBtn.className = 'rams-mini-btn';
       copyBtn.dataset.copyRoomId = String(rm.id);
-      copyBtn.textContent = 'COPY GUEST LINK';
+      if (rm.allow_guests === false) {
+        copyBtn.dataset.authOnly = '1';
+        copyBtn.textContent = 'COPY SIGN-IN LINK';
+        copyBtn.title = 'Guests are blocked in this room: people need an account to open this link.';
+      } else {
+        copyBtn.textContent = 'COPY GUEST LINK';
+      }
 
       actions.appendChild(openBtn);
       actions.appendChild(copyBtn);
@@ -1379,6 +1456,7 @@
         delBtn.type = 'button';
         delBtn.className = 'rams-mini-btn';
         delBtn.dataset.deleteRoomId = String(rm.id);
+        delBtn.dataset.roomTitle = String(rm.title || rm.id);
         delBtn.textContent = 'DELETE';
         actions.appendChild(delBtn);
       }
@@ -1466,6 +1544,13 @@
     });
   }
 
+  // Guest uploads need guests: while ALLOW GUESTS is off, uploads are unticked and disabled.
+  function syncCreateRoomGuests() {
+    const guests = dom.createRoomAllowGuests.checked;
+    dom.createRoomAllowGuestUploads.disabled = !guests;
+    if (!guests) dom.createRoomAllowGuestUploads.checked = false;
+  }
+
   // Explains the create-room choices and makes the default one that works on this server:
   // without a server AI, only the coding-agent mode can produce questions.
   function syncCreateRoomChoices() {
@@ -1546,19 +1631,32 @@
       dom.stripTopic.textContent = 'ROOMS & MASTERY DASHBOARD';
       dom.authPanel.hidden = true;
       dom.dashboardPanel.hidden = false;
+      if (maybeRedirectNextAfterAuth()) return; // arrived via ?next= while already signed in
       dom.dashUserBadge.textContent = 'SIGNED IN AS ' + String(user.display_name || user.username || user.id).toUpperCase();
       loadHostedDashboard();
     }
   }
 
-  function maybeRedirectNextAfterAuth() {
-    const params = new URLSearchParams(window.location.search);
-    const nextUrl = params.get('next');
-    if (nextUrl && nextUrl.startsWith('/') && !nextUrl.startsWith('//')) {
-      window.location.href = nextUrl;
-      return true;
+  // ?next must resolve to a same-origin path; "/\\host" and "//host" otherwise become off-site URLs.
+  function safeNextTarget() {
+    const next = new URLSearchParams(window.location.search).get('next');
+    if (!next || next.charAt(0) !== '/' || next.indexOf('\\') !== -1) return null;
+    try {
+      const u = new URL(next, window.location.origin);
+      // The normalized path can still be protocol-relative ("/.//evil.com" -> "//evil.com").
+      if (u.origin !== window.location.origin || u.pathname.charAt(0) !== '/' || u.pathname.charAt(1) === '/') return null;
+      if (u.pathname === window.location.pathname) return null; // would reload this page forever
+      return u.pathname + u.search + u.hash;
+    } catch (_) {
+      return null;
     }
-    return false;
+  }
+
+  function maybeRedirectNextAfterAuth() {
+    const target = safeNextTarget();
+    if (!target) return false;
+    window.location.replace(window.location.origin + target);
+    return true;
   }
 
   // --------------------------------------------------------------------------
@@ -2021,24 +2119,41 @@
       brainOnline = false;
     }
 
-    dom.brainLed.className = 'led ' + (brainOnline ? 'ok' : 'err');
-    dom.brainStatusText.className = brainOnline ? 'rams-status-ok' : 'rams-status-err';
-    dom.brainStatusText.textContent = (brainOnline ? 'ONLINE' : 'OFFLINE') + ' // BUF ' + pad2(bufCount);
+    // A room whose agent has never sent a heartbeat is waiting, not broken.
+    const neverConnected = Boolean(state) && brainMode !== 'api' && !brainOnline && !state.last_agent_heartbeat;
+    if (neverConnected) {
+      dom.brainLed.className = 'led';
+      dom.brainStatusText.className = '';
+      dom.brainStatusText.textContent = 'WAITING // BUF ' + pad2(bufCount);
+      dom.brainStatusText.title = 'Waiting for the agent to connect';
+    } else {
+      dom.brainLed.className = 'led ' + (brainOnline ? 'ok' : 'err');
+      dom.brainStatusText.className = brainOnline ? 'rams-status-ok' : 'rams-status-err';
+      dom.brainStatusText.textContent = (brainOnline ? 'ONLINE' : 'OFFLINE') + ' // BUF ' + pad2(bufCount);
+      dom.brainStatusText.title = '';
+    }
     dom.brainMetaLine.textContent = 'MODE: ' + brainMode.toUpperCase() + ' · /r/' + ROOM_ID;
     dom.waitingSub.textContent = brainMode === 'agent'
       ? (isRoomHost()
-        ? 'This room\'s questions come from your coding agent. Use OPEN AGENT PROMPT and paste it into the agent to start.'
+        ? 'This room\'s questions come from your coding agent. Use COPY AGENT PROMPT and paste it into the agent to start.'
         : 'Waiting for the host\'s coding agent to send the next question.')
       : 'The built-in AI is writing the next question. Upload notes under SOURCES to focus it on your material.';
 
     const hasFallback = Boolean((meta && meta.has_fallback_llm) || (state && state.has_fallback_llm));
-    if (!brainOnline && getMe()) { // the replay action needs a joined device cookie (#48)
+    const canFallback = hasFallback && isRoomHost();
+    // the replay action needs a joined device cookie (#48)
+    if (!brainOnline && getMe() && (!neverConnected || spacedDue > 0 || canFallback)) {
       dom.brainOfflineWarn.hidden = false;
-      dom.brainOfflineMsg.textContent = spacedDue > 0
-        ? ('BRAIN OFFLINE — ' + spacedDue + ' SPACED-REP ITEM(S) DUE FOR ZERO-COST REPLAY.')
-        : 'BRAIN OFFLINE — NO RECENT HEARTBEAT. SPACED-REP REPLAY AVAILABLE WHEN ITEMS ARE DUE.';
-      dom.btnPlaySpacedRep.hidden = false;
-      dom.btnFallbackApi.hidden = !hasFallback || !isRoomHost();
+      dom.brainOfflineWarn.classList.toggle('is-waiting', neverConnected);
+      const due = spacedDue > 0 ? (spacedDue + ' SPACED-REP ITEM(S) DUE FOR ZERO-COST REPLAY.') : '';
+      if (neverConnected) {
+        dom.brainOfflineMsg.textContent = (isRoomHost() ? 'WAITING FOR YOUR AGENT TO CONNECT.' : 'WAITING FOR THE HOST\'S AGENT TO CONNECT.') +
+          (due ? ' ' + due : '');
+      } else {
+        dom.brainOfflineMsg.textContent = 'BRAIN OFFLINE — ' + (due || (brainMode === 'api' ? 'THE BUILT-IN AI IS NOT RUNNING.' : 'NO RECENT HEARTBEAT.'));
+      }
+      dom.btnPlaySpacedRep.hidden = spacedDue <= 0;
+      dom.btnFallbackApi.hidden = !canFallback;
     } else {
       dom.brainOfflineWarn.hidden = true;
       dom.btnFallbackApi.hidden = true;
@@ -2192,6 +2307,7 @@
 
   function renderState(state) {
     if (isHostedMode() && !IS_ROOM_ROUTE) return;
+    if (app.roomGone || app.authRequired) return;
 
     app.roomState = state;
     if (state) {
@@ -2365,15 +2481,7 @@
       dom.actionsActive.hidden = true;
       dom.actionsRevealed.hidden = false;
 
-      const players = (state && (state.players || state.members || state.squad)) || [];
-      const activePlayers = players.filter((p) => !(p.is_idle || p.idle));
-      const voted = activePlayers.filter((p) => Boolean(p.voted_next));
-      const myPlayer = me ? players.find((p) => String(p.id || p.user_id) === String(me.id)) : null;
-      const iVoted = Boolean(myPlayer && myPlayer.voted_next);
-      dom.voteNextLabel.textContent = (iVoted ? 'VOTED NEXT ' : 'VOTE NEXT ') +
-        '(' + voted.length + '/' + Math.max(1, activePlayers.length) + ')';
-      const buf = Number((state && (state.buffer_count ?? state.buffered_count)) || 0);
-      dom.actBufferMeta.textContent = 'BUFFER: ' + pad2(buf) + ' READY';
+      renderVoteNext(state);
     } else {
       dom.revealPanel.hidden = true;
       dom.actionsRevealed.hidden = true;
@@ -2386,6 +2494,27 @@
       const everyoneLocked = roomActive.length > 0 && roomActive.every((p) => Boolean(p.is_locked_in || p.locked_in));
       dom.btnReveal.disabled = phase === 'GRADING' || everyoneLocked;
     }
+  }
+
+  // VOTE NEXT label and wait state. While a Why reply streams the server holds the advance
+  // (up to the clarify timeout), so the button says so instead of looking hung.
+  function renderVoteNext(state) {
+    const me = getMe();
+    const players = (state && (state.players || state.members || state.squad)) || [];
+    const activePlayers = players.filter((p) => !(p.is_idle || p.idle));
+    const voted = activePlayers.filter((p) => Boolean(p.voted_next));
+    const myPlayer = me ? players.find((p) => String(p.id || p.user_id) === String(me.id)) : null;
+    const iVoted = Boolean(myPlayer && myPlayer.voted_next);
+    const waiting = Boolean(state && state.clarify_streaming);
+    dom.voteNextLabel.textContent = (iVoted ? 'VOTED NEXT ' : 'VOTE NEXT ') +
+      '(' + voted.length + '/' + Math.max(1, activePlayers.length) + ')' +
+      (waiting && iVoted ? ' · WAITING ON WHY' : '');
+    dom.btnVoteNext.classList.toggle('is-waiting', waiting);
+    dom.btnVoteNext.setAttribute('aria-busy', waiting ? 'true' : 'false');
+    const buf = Number((state && (state.buffer_count ?? state.buffered_count)) || 0);
+    dom.actBufferMeta.textContent = waiting
+      ? 'WHY REPLY IN PROGRESS · NEXT QUESTION WAITS FOR IT (UP TO 60S)'
+      : 'BUFFER: ' + pad2(buf) + ' READY';
   }
 
   // --------------------------------------------------------------------------
@@ -2482,6 +2611,33 @@
 
   // The server stores only a hash of the agent token, so a usable prompt needs a fresh
   // token: rotating invalidates the previous one (any running agent must be re-pasted).
+  function disarmAgentPromptCopy() {
+    const a = app.rotateArmed;
+    if (!a) return;
+    clearTimeout(a.timer);
+    a.btn.textContent = a.orig;
+    app.rotateArmed = null;
+  }
+
+  // Rotating disconnects a running agent, so once an agent has been seen the first click only arms the button.
+  function requestAgentPromptCopy(btn) {
+    if (app.rotateArmed && app.rotateArmed.btn === btn) {
+      disarmAgentPromptCopy();
+      copyAgentPromptWithNewToken();
+      return;
+    }
+    disarmAgentPromptCopy();
+    const st = app.roomState || {};
+    if (!st.brain_online && !st.last_agent_heartbeat) {
+      copyAgentPromptWithNewToken();
+      return;
+    }
+    const orig = btn.textContent;
+    btn.textContent = 'CONFIRM: DISCONNECTS RUNNING AGENT';
+    showToast('A NEW AGENT PROMPT ISSUES A NEW TOKEN AND DISCONNECTS THE AGENT RUNNING NOW. CLICK AGAIN TO CONFIRM.', 'warn');
+    app.rotateArmed = { btn: btn, orig: orig, timer: setTimeout(disarmAgentPromptCopy, 8000) };
+  }
+
   async function copyAgentPromptWithNewToken() {
     if (app.rotatingToken) return;
     app.rotatingToken = true;
@@ -2605,6 +2761,12 @@
 
       meta.appendChild(name);
       meta.appendChild(sub);
+      if (src.approved === false) {
+        const pendingHint = document.createElement('div');
+        pendingHint.className = 'micro';
+        pendingHint.textContent = 'The host must approve this source before questions use it.';
+        meta.appendChild(pendingHint);
+      }
 
       const actions = document.createElement('div');
       actions.className = 'rams-source-actions';
@@ -2637,6 +2799,7 @@
         delBtn.type = 'button';
         delBtn.className = 'rams-mini-btn';
         delBtn.dataset.deleteSourceId = String(src.id);
+        delBtn.dataset.sourceName = String(src.filename || src.id);
         delBtn.textContent = 'DELETE';
         actions.appendChild(delBtn);
       }
@@ -2721,7 +2884,7 @@
         dom.sourcesUploadStatus.textContent = 'UPLOADED WITH WARNINGS: ' + warnings.join('; ');
         showToast('SOURCE UPLOADED — ' + warnings[0], 'warn');
       } else {
-        dom.sourcesUploadStatus.hidden = true;
+        dom.sourcesUploadStatus.textContent = 'UPLOADED';
         showToast('SOURCE UPLOADED & INDEXED', 'ok');
       }
       await refreshSourcesList();
@@ -2975,7 +3138,14 @@
       });
       if (!res.ok) {
         const txt = await res.text().catch(() => '');
-        throw new Error(txt || ('HTTP ' + res.status));
+        let detail = txt;
+        try {
+          const obj = JSON.parse(txt);
+          detail = (obj && (obj.error || obj.message)) || txt;
+        } catch (_) {
+          // plain text body
+        }
+        throw new Error(detail || ('HTTP ' + res.status));
       }
       const disp = res.headers.get('content-disposition') || '';
       const fnMatch = disp.match(/filename="?([^"]+)"?/i);
@@ -2999,8 +3169,17 @@
   async function handleImportPackFile(file) {
     if (!file) return;
     try {
-      const txt = await file.text();
-      const parsed = JSON.parse(txt);
+      let parsed;
+      try {
+        parsed = JSON.parse(await file.text());
+      } catch (_) {
+        showToast("That file isn't valid JSON", 'err');
+        return;
+      }
+      if (!parsed || !Array.isArray(parsed.questions)) {
+        showToast('Not a LockIn pack', 'err');
+        return;
+      }
       await apiRequest('/import', {
         method: 'POST',
         body: parsed
@@ -3044,7 +3223,12 @@
     const q = getQuestion(app.roomState);
     if (!q || app.lockedIn) return;
     if (!hasLockableDraft(q)) {
-      showToast('PICK OR ENTER AN ANSWER FIRST', 'warn');
+      const isNumeric = q && String(q.type || q.q_type || 'single').toLowerCase() === 'numeric';
+      if (isNumeric && dom.numericInput.value.trim()) {
+        showToast('ENTER A NUMBER OR A FRACTION LIKE 3/4', 'err');
+      } else {
+        showToast('PICK OR ENTER AN ANSWER FIRST', 'warn');
+      }
       return;
     }
     if (app.numericDebounceId) {
@@ -3105,13 +3289,14 @@
   async function skipQuestion() {
     const q = getQuestion(app.roomState);
     if (!q) return;
+    if (!confirm('Reveal the answer for everyone now? Unanswered players get no credit.')) return;
     try {
       await apiRequest('/skip', {
         method: 'POST',
         body: { question_id: q.id }
       });
     } catch (err) {
-      showToast('SKIP FAILED: ' + err.message, 'err');
+      showToast('REVEAL FOR ALL FAILED: ' + err.message, 'err');
     }
   }
 
@@ -3199,14 +3384,18 @@
 
   async function addDirective(text, remaining) {
     const clean = String(text || '').trim();
-    if (!clean) return;
+    if (!clean) {
+      showToast('Type a directive first', 'warn');
+      return;
+    }
     try {
       await apiRequest('/directives', {
         method: 'POST',
         body: { text: clean, remaining: remaining }
       });
       dom.directiveInput.value = '';
-      showToast('DIRECTIVE ADDED · QUEUED QUESTIONS REGENERATE IN 5S', 'ok');
+      const brainMode = String((app.roomState && app.roomState.brain_mode) || (app.meta && app.meta.brain_mode) || 'agent').toLowerCase();
+      showToast(brainMode === 'agent' ? 'DIRECTIVE ADDED' : 'DIRECTIVE ADDED · QUEUED QUESTIONS REGENERATE IN 5S', 'ok');
     } catch (err) {
       showToast('DIRECTIVE ERROR: ' + err.message, 'err');
     }
@@ -3255,6 +3444,7 @@
         if (q && String(app.roomState.state).toUpperCase() === 'REVEALED') {
           renderClarifyList(dom.clarifyList, app.roomState.clarify);
           dom.clarifyStreaming.hidden = !app.roomState.clarify_streaming;
+          renderVoteNext(app.roomState);
         }
       }
     } else if (eventName === 'directives' && payload) {
@@ -3285,6 +3475,13 @@
       es.onopen = () => {
         app.sseConnected = true;
         checkUiBuild();
+      };
+      es.onerror = () => {
+        if (app.roomGone) {
+          es.close();
+          return;
+        }
+        probeRoomAlive();
       };
       ['state', 'clarify', 'directives', 'sources', 'toast'].forEach((evName) => {
         es.addEventListener(evName, (ev) => {
@@ -3504,8 +3701,11 @@
         await fetchGlobalMeta();
         if (isHostedMode() && !IS_ROOM_ROUTE) {
           renderHostedView();
+          showToast('SIGNED OUT', 'ok');
         } else {
-          window.location.reload();
+          // In a room, leave for the home page rather than reloading into a bare join gate.
+          try { window.sessionStorage.setItem('lockin_flash', 'SIGNED OUT'); } catch (_) { /* private mode */ }
+          window.location.href = (ROOT_PREFIX || '') + '/';
         }
       } catch (err) {
         showToast('LOGOUT FAILED: ' + err.message, 'err');
@@ -3586,10 +3786,35 @@
       }
     });
 
+    const setCreateRoomError = (msg) => {
+      dom.createRoomError.textContent = msg || '';
+      dom.createRoomError.hidden = !msg;
+    };
+    // Reject < and > before submit: checked as the user types and again on submit.
+    const checkCreateRoomTitle = () => {
+      if (/[<>]/.test(dom.createRoomTitle.value)) {
+        setCreateRoomError("Room titles can't contain < or >.");
+        return false;
+      }
+      setCreateRoomError('');
+      return true;
+    };
+    dom.createRoomTitle.addEventListener('input', checkCreateRoomTitle);
+    dom.createRoomAllowGuests.addEventListener('change', syncCreateRoomGuests);
+    syncCreateRoomGuests();
+
     dom.createRoomForm.addEventListener('submit', async (e) => {
       e.preventDefault();
       const title = dom.createRoomTitle.value.trim();
-      if (!title) return;
+      if (!title) {
+        setCreateRoomError('Enter a room title.');
+        dom.createRoomTitle.focus();
+        return;
+      }
+      if (!checkCreateRoomTitle()) {
+        dom.createRoomTitle.focus();
+        return;
+      }
       try {
         const res = await apiGlobal('/rooms', {
           method: 'POST',
@@ -3602,6 +3827,7 @@
           }
         });
         dom.createRoomTitle.value = '';
+        setCreateRoomError('');
         showToast('ROOM CREATED: ' + ((res && (res.id || (res.room && res.room.id))) || title), 'ok');
         await loadHostedDashboard();
       } catch (err) {
@@ -3624,12 +3850,13 @@
       if (copyBtn) {
         const rid = copyBtn.dataset.copyRoomId;
         const url = window.location.origin + ROOT_PREFIX + '/r/' + encodeURIComponent(rid);
-        copyText(url, 'GUEST ROOM LINK');
+        copyText(url, copyBtn.dataset.authOnly ? 'ROOM LINK (SIGN-IN REQUIRED TO OPEN IT)' : 'GUEST ROOM LINK');
         return;
       }
       const delBtn = e.target.closest('[data-delete-room-id]');
       if (delBtn) {
         const rid = delBtn.dataset.deleteRoomId;
+        if (!confirm('Delete room "' + delBtn.dataset.roomTitle + '"? This removes its history for everyone.')) return;
         try {
           await apiGlobal('/rooms/' + encodeURIComponent(rid), { method: 'DELETE' });
           showToast('ROOM DELETED', 'ok');
@@ -3645,7 +3872,7 @@
     dom.mobPairBtn.addEventListener('click', () => openPanel(dom.panelPair));
     dom.btnOpenAgent.addEventListener('click', openAgentPanel);
     dom.mobAgentBtn.addEventListener('click', openAgentPanel);
-    dom.waitingAgentBtn.addEventListener('click', openAgentPanel);
+    dom.waitingAgentBtn.addEventListener('click', () => requestAgentPromptCopy(dom.waitingAgentBtn));
     dom.btnOpenSources.addEventListener('click', openSourcesPanel);
     dom.mobSourcesBtn.addEventListener('click', openSourcesPanel);
     dom.btnRailOpenSources.addEventListener('click', openSourcesPanel);
@@ -3725,6 +3952,7 @@
       const delBtn = e.target.closest('[data-delete-source-id]');
       if (delBtn) {
         const sid = delBtn.dataset.deleteSourceId;
+        if (!confirm('Delete source "' + delBtn.dataset.sourceName + '"? Its indexed text is removed.')) return;
         try {
           await apiRequest('/sources/' + encodeURIComponent(sid), { method: 'DELETE' });
           showToast('SOURCE REMOVED', 'ok');
@@ -3750,7 +3978,7 @@
       e.preventDefault();
       const name = dom.joinNameInput.value.trim();
       if (!name) {
-        setJoinError('Enter a display name (letters, numbers or spaces).');
+        setJoinError('Enter a display name (up to 40 characters).');
         dom.joinNameInput.focus();
         return;
       }
@@ -3770,9 +3998,10 @@
     dom.joinNameInput.addEventListener('input', () => setJoinError(''));
 
     async function claimPairCode(codeRaw) {
-      const code = String(codeRaw || '').trim();
-      if (!/^\d{4}$/.test(code)) {
-        showToast('ENTER A VALID 4-DIGIT CODE', 'warn');
+      const code = String(codeRaw || '').trim().toUpperCase();
+      // Server alphabet (internal/auth): A-Z without I and O, digits 2-9; six characters.
+      if (!/^[A-HJ-NP-Z2-9]{6}$/.test(code)) {
+        showToast('ENTER THE 6-CHARACTER PAIR CODE (LETTERS AND DIGITS)', 'warn');
         return;
       }
       try {
@@ -3781,6 +4010,8 @@
           body: { code }
         });
         closeAllPanels();
+        await fetchGlobalMeta().catch(() => {}); // a paired device is room-only: refresh header/DASHBOARD
+        renderHostedChrome();
         await bootstrapRoomState();
         if (typeof app.reconnectSse === 'function') app.reconnectSse();
         showToast('DEVICE PAIRED SUCCESSFULLY', 'ok');
@@ -3788,6 +4019,13 @@
         showToast('PAIR CLAIM FAILED: ' + err.message, 'err');
       }
     }
+
+    [dom.joinPairInput, dom.pairClaimInput].forEach((inp) => {
+      inp.addEventListener('input', () => {
+        const up = inp.value.toUpperCase().replace(/[^A-Z0-9]/g, '');
+        if (up !== inp.value) inp.value = up;
+      });
+    });
 
     dom.joinPairForm.addEventListener('submit', (e) => {
       e.preventDefault();
@@ -3834,8 +4072,8 @@
       app.tokenRevealed = !app.tokenRevealed;
       openAgentPanel();
     });
-    dom.btnCopyAgentPrompt.addEventListener('click', copyAgentPromptWithNewToken);
-    dom.btnRailCopyPrompt.addEventListener('click', copyAgentPromptWithNewToken);
+    dom.btnCopyAgentPrompt.addEventListener('click', () => requestAgentPromptCopy(dom.btnCopyAgentPrompt));
+    dom.btnRailCopyPrompt.addEventListener('click', () => requestAgentPromptCopy(dom.btnRailCopyPrompt));
 
     // Option switches (delegated)
     dom.optionsList.addEventListener('click', (e) => {
@@ -3983,7 +4221,11 @@
       e.preventDefault();
       const q = getQuestion(app.roomState);
       const content = dom.clarifyInput.value.trim();
-      if (!q || !content) return;
+      if (!content) {
+        showToast('Type a question first', 'warn');
+        return;
+      }
+      if (!q) return;
       try {
         await apiRequest('/clarify', {
           method: 'POST',
@@ -4125,6 +4367,84 @@
     }
   }
 
+  function isAuthRequiredError(err) {
+    return Boolean(err) && (err.status === 403 || /sign in/i.test(String(err.message || '')));
+  }
+
+  function hideRoomStages() {
+    dom.waitingStage.hidden = true;
+    dom.questionStage.hidden = true;
+    dom.optionsList.hidden = true;
+    dom.numericScope.hidden = true;
+    dom.shortScope.hidden = true;
+    dom.orderingScope.hidden = true;
+    dom.gradingBanner.hidden = true;
+    dom.revealPanel.hidden = true;
+    dom.actionsActive.hidden = true;
+    dom.actionsRevealed.hidden = true;
+    dom.brainOfflineWarn.hidden = true;
+  }
+
+  // Signed-out visitor on a room that disallows guests: show the sign-in gate, nothing else.
+  function showAuthRequiredGate() {
+    app.authRequired = true;
+    hideRoomStages();
+    dom.hostedView.hidden = true;
+    dom.joinGate.hidden = false;
+    dom.joinRoomTitle.textContent = ((app.meta && app.meta.title) || ROOM_ID).toUpperCase();
+    dom.joinGuestWrap.hidden = true;
+    dom.joinAuthRequired.hidden = false;
+    dom.joinHostedHint.hidden = true;
+    renderTopStrip(null, null);
+  }
+
+  // The room was deleted (API/SSE answered 404): say so and offer the way out.
+  function showRoomGone() {
+    if (app.roomGone) return;
+    app.roomGone = true;
+    app.roomState = null;
+    app.timerRemaining = null;
+    hideRoomStages();
+    closeAllPanels();
+    dom.hostedView.hidden = true;
+    dom.joinGate.hidden = true;
+    dom.roomGone.hidden = false;
+    dom.roomGoneLink.href = (ROOT_PREFIX || '') + '/';
+    dom.stripSession.textContent = 'ROOM // UNAVAILABLE';
+    dom.stripTopic.textContent = ROOM_ID.toUpperCase();
+    dom.stripConstraint.textContent = 'DELETED';
+    dom.stripTimerLabel.textContent = 'STANDBY';
+    dom.stripPausedTag.hidden = true;
+    dom.stripClock.classList.add('is-idle');
+    dom.stripClock.textContent = '--:--';
+    renderHostedChrome();
+  }
+
+  let lastRoomProbe = 0;
+  // After an SSE error: a cheap meta request tells a deleted room (404) from a network blip.
+  function probeRoomAlive() {
+    const now = Date.now();
+    if (app.roomGone || app.authRequired || document.hidden || now - lastRoomProbe < 4000) return;
+    lastRoomProbe = now;
+    apiRequest('/meta').catch(() => { /* 404 is handled in requestJSON */ });
+  }
+
+  // A 401 on a dashboard call means the session ended elsewhere (e.g. logout in another tab).
+  let staleSessionBusy = false;
+  async function handleStaleSession() {
+    if (staleSessionBusy || IS_ROOM_ROUTE) return;
+    staleSessionBusy = true;
+    try {
+      await fetchGlobalMeta();
+      if (!(app.globalMeta && app.globalMeta.user)) {
+        renderHostedView();
+        showToast('SESSION ENDED. SIGN IN AGAIN.', 'warn');
+      }
+    } finally {
+      staleSessionBusy = false;
+    }
+  }
+
   async function bootstrapRoomState() {
     refreshRailSourcesCount();
     try {
@@ -4135,6 +4455,11 @@
         return;
       }
     } catch (err) {
+      if (app.roomGone) return;
+      if (isAuthRequiredError(err)) {
+        showAuthRequiredGate();
+        return;
+      }
       showToast('META LOAD ERROR: ' + err.message, 'err');
     }
 
@@ -4142,6 +4467,11 @@
       const state = await apiRequest('/snapshot');
       if (state) renderState(state);
     } catch (err) {
+      if (app.roomGone) return;
+      if (isAuthRequiredError(err)) {
+        showAuthRequiredGate();
+        return;
+      }
       if (app.meta) {
         renderState({
           room_id: ROOM_ID,
@@ -4162,12 +4492,23 @@
     setInterval(renderClock, 1000);
 
     try {
+      const flash = window.sessionStorage.getItem('lockin_flash');
+      if (flash) {
+        window.sessionStorage.removeItem('lockin_flash');
+        showToast(flash, 'ok');
+      }
+    } catch (_) {
+      // sessionStorage unavailable
+    }
+
+    try {
       await fetchGlobalMeta();
       if (isHostedMode() && !IS_ROOM_ROUTE) {
         renderHostedView();
         initUiBuildWatch();
         return;
       }
+      renderHostedChrome(); // join-gate chrome from the first paint, before the room answers
     } finally {
       // The grid stays hidden (style.css) until we know whether / is the hosted dashboard or
       // the room; otherwise the room layout flashes before the dashboard replaces it.
@@ -4177,6 +4518,11 @@
     await bootstrapRoomState();
     initSseTransport();
     initUiBuildWatch();
+    // The event stream of a deleted room can stay open without ever erroring, so also poll.
+    setInterval(probeRoomAlive, 20000);
+    document.addEventListener('visibilitychange', () => {
+      if (document.visibilityState === 'visible') probeRoomAlive();
+    });
   }
 
   if (document.readyState === 'loading') {

@@ -129,6 +129,12 @@ func NewManagerWithSecret(database *db.DB, secret []byte) (*Manager, error) {
 // IssueDeviceCookie creates a 32-byte random device session, persists its SHA-256 hash
 // in SQLite sessions, and writes an HMAC-signed HttpOnly grind_sid cookie.
 func (m *Manager) IssueDeviceCookie(w http.ResponseWriter, r *http.Request, userID string, ttl time.Duration) error {
+	return m.IssueScopedDeviceCookie(w, r, userID, "", ttl)
+}
+
+// IssueScopedDeviceCookie is IssueDeviceCookie for a session valid only under
+// /api/r/{roomScope}/ (a device paired into one room). Empty roomScope = full session.
+func (m *Manager) IssueScopedDeviceCookie(w http.ResponseWriter, r *http.Request, userID, roomScope string, ttl time.Duration) error {
 	if w == nil {
 		return errors.New("auth.IssueDeviceCookie: ResponseWriter must not be nil")
 	}
@@ -148,7 +154,7 @@ func (m *Manager) IssueDeviceCookie(w http.ResponseWriter, r *http.Request, user
 	tokenHash := HashToken(raw)
 
 	expiresAt := m.nowFunc().Add(ttl)
-	if err := m.db.CreateSession(tokenHash, userID, expiresAt.Unix()); err != nil {
+	if err := m.db.CreateScopedSession(tokenHash, userID, roomScope, expiresAt.Unix()); err != nil {
 		return fmt.Errorf("auth.IssueDeviceCookie: %w", err)
 	}
 
@@ -399,6 +405,7 @@ func dummyPasswordHash() string {
 
 // AuthenticateRequest validates the grind_sid cookie HMAC in constant time and resolves
 // the active session user from SQLite, returning the user and session token hash.
+// Room-scoped (pair-claimed) sessions authenticate only for /api/r/{their room}/ requests.
 func (m *Manager) AuthenticateRequest(r *http.Request) (*db.User, string, error) {
 	if r == nil {
 		return nil, "", ErrInvalidCookie
@@ -419,9 +426,14 @@ func (m *Manager) AuthenticateRequest(r *http.Request) (*db.User, string, error)
 	}
 
 	tokenHash := HashToken(raw)
-	user, err := m.db.GetUserBySessionHash(tokenHash, m.nowFunc().Unix())
+	user, scope, err := m.db.GetUserAndScopeBySessionHash(tokenHash, m.nowFunc().Unix())
 	if err != nil {
 		return nil, "", fmt.Errorf("auth.AuthenticateRequest: %w", err)
+	}
+	// A pair-claimed session acts only inside its room. Enforced here so every handler
+	// (including /api/me, /api/rooms*, mastery) sees it as signed out elsewhere.
+	if scope != "" && !(strings.HasPrefix(r.URL.Path, "/api/r/") && r.PathValue("id") == scope) {
+		return nil, "", ErrInvalidCookie
 	}
 	return user, tokenHash, nil
 }

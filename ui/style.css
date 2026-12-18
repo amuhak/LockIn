@@ -123,6 +123,19 @@ code, pre {
   display: none;
 }
 
+/* Join gate / deleted room: no live rail (names, scores, logs) before the visitor has joined. */
+.rams-grid.is-prejoin {
+  grid-template-columns: 1fr;
+}
+
+.rams-grid.is-prejoin .rams-main {
+  border-right: none;
+}
+
+.rams-grid.is-prejoin .rams-rail {
+  display: none;
+}
+
 .rams-main {
   display: flex;
   flex-direction: column;
@@ -880,6 +893,38 @@ code, pre {
   background: var(--bg);
 }
 
+.rams-act-link {
+  text-decoration: none;
+  align-self: flex-start;
+  margin-top: 8px;
+  border: 1px solid var(--rule-heavy);
+}
+
+.rams-dir-note {
+  margin-top: 8px;
+  color: var(--fg-dim, var(--fg));
+}
+
+.rams-act.is-waiting .led {
+  animation: rams-wait-pulse 1.1s ease-in-out infinite;
+}
+
+@keyframes rams-wait-pulse {
+  50% { opacity: 0.25; }
+}
+
+#join-pair-input,
+#pair-claim-input {
+  text-transform: uppercase;
+  letter-spacing: 0.12em;
+}
+
+#join-pair-input::placeholder,
+#pair-claim-input::placeholder {
+  text-transform: none;
+  letter-spacing: normal;
+}
+
 .rams-act {
   padding: 15px 22px;
   font-family: var(--font-mono);
@@ -1029,6 +1074,11 @@ code, pre {
 .rams-offline-warn > div {
   flex: 1 1 260px;
   min-width: 0;
+}
+
+.rams-offline-warn.is-waiting {
+  border-bottom-color: var(--rule-heavy);
+  box-shadow: inset 3px 0 0 0 var(--rule-heavy);
 }
 
 .rams-offline-warn .rams-rail-btn {
@@ -1587,6 +1637,11 @@ code, pre {
   align-items: center;
   gap: 7px;
   cursor: pointer;
+}
+
+.rams-check:has(input:disabled) {
+  opacity: 0.45;
+  cursor: not-allowed;
 }
 
 .rams-check input[type="checkbox"] {
