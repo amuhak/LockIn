@@ -68,6 +68,13 @@
         </div>
       </header>
 
+      <!-- Brain-offline banner (both layouts; toggled by renderRail) -->
+      <div class="rams-offline-warn" id="brain-offline-warn" hidden>
+        <div id="brain-offline-msg">BRAIN OFFLINE — NO RECENT HEARTBEAT. SPACED-REP REPLAY AVAILABLE.</div>
+        <button type="button" class="rams-rail-btn" id="btn-play-spaced-rep">PLAY SPACED-REP REPLAY</button>
+        <button type="button" class="rams-rail-btn" id="btn-fallback-api" hidden>SWITCH TO API FALLBACK</button>
+      </div>
+
       <!-- Inline Toast / Status Notification Bar -->
       <div class="rams-toast-bar" id="toast-bar" hidden>
         <span id="toast-msg"></span>
@@ -388,11 +395,6 @@
         </div>
         <div class="rams-brain-meta" id="brain-meta-line">MODE: --</div>
         <button type="button" class="rams-rail-btn" id="btn-rail-copy-prompt">COPY AGENT PROMPT</button>
-        <div class="rams-offline-warn" id="brain-offline-warn" hidden>
-          <div id="brain-offline-msg">BRAIN OFFLINE — NO RECENT HEARTBEAT. SPACED-REP REPLAY AVAILABLE.</div>
-          <button type="button" class="rams-rail-btn" id="btn-play-spaced-rep">PLAY SPACED-REP REPLAY</button>
-          <button type="button" class="rams-rail-btn" id="btn-fallback-api" hidden>SWITCH TO API FALLBACK</button>
-        </div>
       </section>
 
       <!-- Zone 2: Squad Telemetry -->

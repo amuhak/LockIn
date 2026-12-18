@@ -949,18 +949,28 @@ code, pre {
 }
 
 .rams-offline-warn {
-  margin-top: 10px;
-  padding: 10px;
-  border: 1px solid var(--err);
-  background: var(--err-soft);
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 12px;
+  padding: 8px 18px;
+  border-bottom: 1px solid var(--err);
+  background: var(--bg-recess);
+  box-shadow: inset 3px 0 0 0 var(--err);
   font-family: var(--font-mono);
   font-size: 11px;
   line-height: 1.45;
   color: var(--fg);
 }
 
+.rams-offline-warn > div {
+  flex: 1 1 260px;
+  min-width: 0;
+}
+
 .rams-offline-warn .rams-rail-btn {
-  margin-top: 8px;
+  width: auto;
+  flex: 0 0 auto;
   border-color: var(--warn);
 }
 
@@ -1811,6 +1821,10 @@ code, pre {
 
   .rams-toast-bar {
     right: 0;
+    padding: 8px 14px;
+  }
+
+  .rams-offline-warn {
     padding: 8px 14px;
   }
 
