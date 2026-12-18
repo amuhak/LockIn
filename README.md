@@ -18,7 +18,7 @@ CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o grind ./cmd/grind
 ./grind serve --port 8080 --data-dir ./data --title "CS3251 Final Cram"
 ```
 
-Open `http://localhost:8080` (share over LAN, Tailscale Serve/Funnel, or `cloudflared`). In local mode, `grind serve` prints a **Copy-Paste Coding-Agent Prompt** containing your room URL and scoped bearer token (`GRIND_ROOM_TOKEN`).
+Open `http://localhost:8080` (share over LAN, Tailscale Serve/Funnel, or `cloudflared`). In local mode, `grind serve` prints a **Copy-Paste Coding-Agent Prompt** containing your room URL and scoped bearer token once, on first start (or when `GRIND_ROOM_TOKEN` is set). Only a hash is stored; later, **COPY AGENT PROMPT** in the UI issues a new token and invalidates the old one.
 
 Verify health anytime at `GET /healthz`.
 
