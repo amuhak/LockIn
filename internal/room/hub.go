@@ -38,6 +38,7 @@ const (
 	defaultTickInterval        = 1 * time.Second
 	defaultClarifyTimeout      = 60 * time.Second
 	defaultDisconnectGrace     = 15 * time.Second
+	defaultBroadcastInterval   = 150 * time.Millisecond
 	defaultLongQuestionGrace   = 60 * time.Second
 	maxDirectiveRemaining      = 100
 	directiveRateWindow        = 1 * time.Minute
@@ -75,6 +76,7 @@ type Config struct {
 	ClarifyTimeout      time.Duration // how long an unanswered Ask Why blocks vote-to-next (default 60s)
 	DisconnectGrace     time.Duration // dropped SSE stream counts as idle only after this (default 15s; <0 disables)
 	LongQuestionGrace   time.Duration // extra blur grace on numeric/short_answer while ACTIVE (default 60s; <0 disables)
+	BroadcastInterval   time.Duration // min gap between coalesced SSE state broadcasts (default 150ms; <0 broadcasts every change immediately)
 	RNG                 *rand.Rand
 	NowFunc             func() time.Time
 	OnUserActivity      func(roomID string)
@@ -305,15 +307,122 @@ type AnswerInput struct {
 	Order      []string `json:"order,omitempty"`
 }
 
-// SSEClient represents a subscribed SSE stream receiver.
+// maxPendingSSEEvents bounds the per-client queue of non-state events (clarify, directives, ...).
+const maxPendingSSEEvents = 64
+
+type queuedSSEEvent struct {
+	id  uint64
+	msg SSEMessage
+}
+
+// SSEClient represents a subscribed SSE stream receiver. State snapshots are "latest wins"
+// (a single slot that is overwritten); other events go through a small FIFO queue and are
+// delivered ahead of the pending state.
 type SSEClient struct {
 	userID string
-	ch     chan SSEMessage
+	out    chan SSEMessage
+	notify chan struct{} // cap 1: new data pending
+	done   chan struct{}
+	stop   sync.Once
+
+	mu       sync.Mutex
+	state    SSEMessage
+	hasState bool
+	stateSeq uint64
+	events   []queuedSSEEvent
+	eventSeq uint64
+}
+
+func newSSEClient(userID string) *SSEClient {
+	c := &SSEClient{
+		userID: userID,
+		out:    make(chan SSEMessage),
+		notify: make(chan struct{}, 1),
+		done:   make(chan struct{}),
+	}
+	go c.pump()
+	return c
 }
 
 // Events returns the read-only SSE event channel for this subscriber.
 func (c *SSEClient) Events() <-chan SSEMessage {
-	return c.ch
+	return c.out
+}
+
+func (c *SSEClient) wake() {
+	select {
+	case c.notify <- struct{}{}:
+	default:
+	}
+}
+
+func (c *SSEClient) push(msg SSEMessage) {
+	c.mu.Lock()
+	if msg.Event == "state" {
+		c.state, c.hasState = msg, true
+		c.stateSeq++
+	} else {
+		if len(c.events) >= maxPendingSSEEvents {
+			c.events = c.events[1:] // slow consumer: drop oldest
+		}
+		c.eventSeq++
+		c.events = append(c.events, queuedSSEEvent{id: c.eventSeq, msg: msg})
+	}
+	c.mu.Unlock()
+	c.wake()
+}
+
+func (c *SSEClient) close() {
+	c.stop.Do(func() { close(c.done) })
+}
+
+// pump moves pending messages to the unbuffered out channel. It re-evaluates on every new
+// push while blocked on a slow reader, so the state eventually sent is always the latest.
+func (c *SSEClient) pump() {
+	for {
+		c.mu.Lock()
+		var (
+			msg     SSEMessage
+			isEvent bool
+			id      uint64
+			ok      bool
+		)
+		switch {
+		case len(c.events) > 0:
+			msg, isEvent, id, ok = c.events[0].msg, true, c.events[0].id, true
+		case c.hasState:
+			msg, id, ok = c.state, c.stateSeq, true
+		}
+		c.mu.Unlock()
+
+		if !ok {
+			select {
+			case <-c.notify:
+				continue
+			case <-c.done:
+				return
+			}
+		}
+		select {
+		case c.out <- msg:
+			c.mu.Lock()
+			if isEvent {
+				if len(c.events) > 0 && c.events[0].id == id {
+					c.events = c.events[1:]
+					if len(c.events) == 0 {
+						c.events = nil
+					}
+				}
+			} else if c.stateSeq == id {
+				c.hasState = false
+				c.state = SSEMessage{}
+			}
+			c.mu.Unlock()
+		case <-c.notify:
+		case <-c.done:
+			return
+		}
+	}
 }
 
 type playerRuntime struct {
@@ -350,6 +459,9 @@ type Hub struct {
 	currentTurnCounted bool
 	dirChanged         bool
 	flushTimer         *time.Timer
+	stateDirty         bool        // SSE state broadcast pending (coalesced)
+	bcastTimer         *time.Timer // scheduled flush of pending state broadcast
+	lastBroadcast      time.Time   // wall-clock time of the last state flush
 	lastAgentHB        time.Time
 	brainOnline        bool
 	engineOnline       bool
@@ -404,6 +516,9 @@ func NewHub(database *db.DB, cfg Config) (*Hub, error) {
 	}
 	if cfg.ClarifyTimeout <= 0 {
 		cfg.ClarifyTimeout = defaultClarifyTimeout
+	}
+	if cfg.BroadcastInterval == 0 {
+		cfg.BroadcastInterval = defaultBroadcastInterval
 	}
 	switch {
 	case cfg.DisconnectGrace == 0:
@@ -529,6 +644,13 @@ func (h *Hub) Close() {
 		h.flushTimer.Stop()
 		h.flushTimer = nil
 	}
+	if h.bcastTimer != nil {
+		h.bcastTimer.Stop()
+		h.bcastTimer = nil
+	}
+	for c := range h.sseSubs {
+		c.close()
+	}
 	for ch := range h.waiters {
 		close(ch)
 		delete(h.waiters, ch)
@@ -635,22 +757,44 @@ func (h *Hub) onTick() {
 type sseDispatch struct {
 	client *SSEClient
 	msg    SSEMessage
-	state  *PublicRoomState
 }
 
 func deliverSSE(items []sseDispatch) {
 	for _, it := range items {
-		msg := it.msg
-		if it.state != nil {
-			raw, _ := json.Marshal(it.state)
-			msg = SSEMessage{Event: "state", Data: raw}
-		}
-		select {
-		case it.client.ch <- msg:
-		default:
-			// Slow consumer buffer full; drop stale snapshot safely.
-		}
+		it.client.push(it.msg)
 	}
+}
+
+// scheduleStateBroadcastLocked marks the room state dirty. With coalescing enabled the
+// actual broadcast runs at most once per BroadcastInterval (the first change after a quiet
+// period goes out immediately).
+func (h *Hub) scheduleStateBroadcastLocked() {
+	if h.closed {
+		return
+	}
+	h.stateDirty = true
+	if h.bcastTimer != nil {
+		return
+	}
+	delay := h.cfg.BroadcastInterval - time.Since(h.lastBroadcast)
+	if delay < 0 {
+		delay = 0
+	}
+	h.bcastTimer = time.AfterFunc(delay, h.flushState)
+}
+
+func (h *Hub) flushState() {
+	h.mu.Lock()
+	h.bcastTimer = nil
+	if h.closed || !h.stateDirty {
+		h.mu.Unlock()
+		return
+	}
+	h.stateDirty = false
+	h.lastBroadcast = time.Now()
+	msgs := h.buildAllClientStatesLocked()
+	h.mu.Unlock()
+	deliverSSE(msgs)
 }
 
 func hasAnswerContent(sub question.AnswerSubmission) bool {
@@ -990,10 +1134,7 @@ func (h *Hub) RefreshMember(user *db.User) {
 // SubscribeSSE registers a live SSE stream for userID (which may be empty for pre-join lobby)
 // and returns the client handle plus an initial state snapshot event.
 func (h *Hub) SubscribeSSE(userID string) (*SSEClient, SSEMessage) {
-	c := &SSEClient{
-		userID: userID,
-		ch:     make(chan SSEMessage, 16),
-	}
+	c := newSSEClient(userID)
 
 	var msgs []sseDispatch
 	h.mu.Lock()
@@ -1010,7 +1151,7 @@ func (h *Hub) SubscribeSSE(userID string) (*SSEClient, SSEMessage) {
 	msgs = h.buildPerClientStateLocked()
 	h.mu.Unlock()
 
-	// Broadcast updated online/idle state to sibling clients.
+	// Broadcast updated online/idle state to sibling clients (no-op when coalescing).
 	deliverSSE(excludeClient(msgs, c))
 	if userID != "" {
 		h.emitUserActivity()
@@ -1026,6 +1167,7 @@ func (h *Hub) UnsubscribeSSE(c *SSEClient) {
 
 	h.mu.Lock()
 	delete(h.sseSubs, c)
+	c.close()
 	if c.userID != "" {
 		if pr, ok := h.players[c.userID]; ok {
 			if pr.sseConns > 0 {
@@ -3176,18 +3318,62 @@ func (h *Hub) personalizeSharedStateLocked(sb sharedStateBase, userID string) Pu
 	return st
 }
 
+// buildPerClientStateLocked is called after every state change. With coalescing (default) it
+// only marks the state dirty and returns nil; the flush builds and delivers all snapshots.
+// With BroadcastInterval < 0 it returns the per-client snapshots for immediate delivery.
 func (h *Hub) buildPerClientStateLocked() []sseDispatch {
 	if len(h.sseSubs) == 0 {
 		return nil
 	}
+	if h.cfg.BroadcastInterval >= 0 {
+		h.scheduleStateBroadcastLocked()
+		return nil
+	}
+	return h.buildAllClientStatesLocked()
+}
+
+// stateWireShared is PublicRoomState minus the per-user fields (shadowed to nil + omitempty),
+// so the shared part can be marshaled once per flush.
+type stateWireShared struct {
+	PublicRoomState
+	Me           *UserView       `json:"me,omitempty"`
+	MySubmission *SubmissionView `json:"my_submission,omitempty"`
+	History      []HistoryItem   `json:"history,omitempty"`
+}
+
+type stateWirePersonal struct {
+	Me           *UserView       `json:"me,omitempty"`
+	MySubmission *SubmissionView `json:"my_submission,omitempty"`
+	History      []HistoryItem   `json:"history"`
+}
+
+// buildAllClientStatesLocked marshals the shared snapshot once and splices a small per-user
+// section (me, my_submission, history scores) onto it for each subscriber. The result is
+// byte-equivalent (modulo key order) to marshaling a personalized PublicRoomState.
+func (h *Hub) buildAllClientStatesLocked() []sseDispatch {
+	if len(h.sseSubs) == 0 {
+		return nil
+	}
 	sb := h.buildSharedBaseLocked()
+	shared, err := json.Marshal(stateWireShared{PublicRoomState: sb.base})
+	if err != nil || len(shared) < 2 {
+		return nil
+	}
+	shared = shared[:len(shared)-1] // drop closing '}'
+	perUser := make(map[string][]byte)
 	out := make([]sseDispatch, 0, len(h.sseSubs))
 	for client := range h.sseSubs {
-		st := h.personalizeSharedStateLocked(sb, client.userID)
-		out = append(out, sseDispatch{
-			client: client,
-			state:  &st,
-		})
+		data, ok := perUser[client.userID]
+		if !ok {
+			st := h.personalizeSharedStateLocked(sb, client.userID)
+			personal, _ := json.Marshal(stateWirePersonal{Me: st.Me, MySubmission: st.MySubmission, History: st.History})
+			data = make([]byte, 0, len(shared)+len(personal))
+			data = append(data, shared...)
+			data = append(data, ',')
+			data = append(data, personal[1:]...)
+			perUser[client.userID] = data
+		}
+		out = append(out, sseDispatch{client: client, msg: SSEMessage{Event: "state", Data: data}})
 	}
 	return out
 }

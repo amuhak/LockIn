@@ -17,6 +17,7 @@ type ManagerConfig struct {
 	BrainOfflineAfter   time.Duration
 	GradingTimeout      time.Duration
 	TickInterval        time.Duration
+	BroadcastInterval   time.Duration
 	OnHubOpen           func(*Hub)
 	OnHubClose          func(string)
 }
@@ -49,6 +50,7 @@ func (m *Manager) hubConfig(roomID string) Config {
 		BrainOfflineAfter:   m.cfg.BrainOfflineAfter,
 		GradingTimeout:      m.cfg.GradingTimeout,
 		TickInterval:        m.cfg.TickInterval,
+		BroadcastInterval:   m.cfg.BroadcastInterval,
 	}
 }
 
