@@ -24,6 +24,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 	"sync"
@@ -1270,7 +1271,7 @@ func (s *Server) handleJoin(w http.ResponseWriter, r *http.Request) {
 		switch {
 		case errors.Is(err, room.ErrBadInput):
 			status = http.StatusBadRequest
-		case errors.Is(err, room.ErrRoomFull):
+		case errors.Is(err, room.ErrRoomFull), errors.Is(err, room.ErrNameTaken):
 			status = http.StatusConflict
 		}
 		writeErrorJSON(w, r, status, err.Error())
@@ -2682,7 +2683,7 @@ func writeRoomErrJSON(w http.ResponseWriter, r *http.Request, err error) {
 	switch {
 	case errors.Is(err, room.ErrRateLimited):
 		writeErrorJSON(w, r, http.StatusTooManyRequests, err.Error())
-	case errors.Is(err, room.ErrInvalidState), errors.Is(err, room.ErrRoomFull):
+	case errors.Is(err, room.ErrInvalidState), errors.Is(err, room.ErrRoomFull), errors.Is(err, room.ErrNameTaken):
 		writeErrorJSON(w, r, http.StatusConflict, err.Error())
 	case errors.Is(err, room.ErrNoSpacedRep), errors.Is(err, room.ErrNotFound):
 		writeErrorJSON(w, r, http.StatusNotFound, err.Error())
@@ -2699,8 +2700,21 @@ func writeBusy(w http.ResponseWriter, r *http.Request) {
 	writeErrorJSON(w, r, http.StatusServiceUnavailable, auth.ErrBusy.Error())
 }
 
+// internalPrefixRE matches the "room: "/"auth: " sentinel prefixes of internal errors.
+var internalPrefixRE = regexp.MustCompile(`(^|: )(room|auth): `)
+
+// userMessage turns an internal error string into a message fit for end users: no sentinel
+// prefixes, no generic sentinel text ahead of a specific detail, and no JSON field names.
+func userMessage(msg string) string {
+	msg = internalPrefixRE.ReplaceAllString(msg, "$1")
+	for _, generic := range []string{"invalid request payload: ", "username or password validation failed: "} {
+		msg = strings.TrimPrefix(msg, generic)
+	}
+	return strings.ReplaceAll(msg, "display_name", "display name")
+}
+
 func writeErrorJSON(w http.ResponseWriter, r *http.Request, status int, msg string) {
-	writeJSON(w, r, status, map[string]string{"error": msg})
+	writeJSON(w, r, status, map[string]string{"error": userMessage(msg)})
 }
 
 func writeJSON(w http.ResponseWriter, r *http.Request, status int, payload any) {

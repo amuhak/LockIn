@@ -52,7 +52,8 @@ var (
 	ErrNoSpacedRep  = errors.New("room: no spaced-repetition questions due")
 	ErrBadInput     = errors.New("room: invalid request payload")
 	ErrNotFound     = errors.New("room: resource not found")
-	ErrRoomFull     = errors.New("room: player limit reached")
+	ErrRoomFull     = errors.New("room: this room is full")
+	ErrNameTaken    = errors.New("room: that display name is already taken")
 
 	// ErrAnswerLocked rejects answer changes after lock-in until the player unlocks (409).
 	ErrAnswerLocked = fmt.Errorf("%w: answer is locked in (unlock to change it)", ErrInvalidState)
@@ -477,6 +478,7 @@ type Hub struct {
 	stateDirty         bool        // SSE state broadcast pending (coalesced)
 	bcastTimer         *time.Timer // scheduled flush of pending state broadcast
 	lastBroadcast      time.Time   // wall-clock time of the last state flush
+	flushMu            sync.Mutex  // serializes flushState build+deliver so snapshots arrive in build order
 	lastAgentHB        time.Time
 	brainOnline        bool
 	engineOnline       bool
@@ -803,6 +805,10 @@ func (h *Hub) scheduleStateBroadcastLocked() {
 }
 
 func (h *Hub) flushState() {
+	// Delivery happens after h.mu is released; without this, an older flush could push its
+	// snapshot after a newer one and the latest-wins slot would keep the stale state.
+	h.flushMu.Lock()
+	defer h.flushMu.Unlock()
 	h.mu.Lock()
 	h.bcastTimer = nil
 	if h.closed || !h.stateDirty {
@@ -1007,6 +1013,11 @@ func (h *Hub) JoinWithRole(displayName, role string, claimHostIfVacant bool) (*U
 		}
 	}
 
+	if user == nil && h.nameInUseLocked(name) {
+		h.mu.Unlock()
+		return nil, fmt.Errorf("%w; choose a different name", ErrNameTaken)
+	}
+
 	if !(claimHostIfVacant && !h.hasHostLocked()) { // a vacant host seat can always be claimed
 		if err := h.checkCapacityLocked(user); err != nil {
 			h.mu.Unlock()
@@ -1057,9 +1068,24 @@ func (h *Hub) checkCapacityLocked(user *db.User) error {
 		}
 	}
 	if len(h.players) >= h.cfg.MaxPlayers {
-		return fmt.Errorf("%w: this room already has %d players", ErrRoomFull, h.cfg.MaxPlayers)
+		unit := "players"
+		if h.cfg.MaxPlayers == 1 {
+			unit = "player"
+		}
+		return fmt.Errorf("%w (limit: %d %s)", ErrRoomFull, h.cfg.MaxPlayers, unit)
 	}
 	return nil
+}
+
+// nameInUseLocked reports whether a current member already uses name (case-insensitive), so
+// two players never share an ambiguous display name in telemetry and grades.
+func (h *Hub) nameInUseLocked(name string) bool {
+	for _, p := range h.players {
+		if strings.EqualFold(strings.TrimSpace(p.displayName), name) {
+			return true
+		}
+	}
+	return false
 }
 
 func (h *Hub) hasHostLocked() bool {
@@ -1428,6 +1454,11 @@ func (h *Hub) LockIn(userID string, in AnswerInput) error {
 			return ErrAnswerLocked
 		}
 		return nil
+	}
+	if !hasAnswerContent(sub) {
+		// Nothing selected or typed (and no saved draft): locking would grade a blank answer as 0.
+		h.mu.Unlock()
+		return fmt.Errorf("%w: choose or enter an answer before locking in", ErrBadInput)
 	}
 	rawAns, err := json.Marshal(sub)
 	if err != nil {
