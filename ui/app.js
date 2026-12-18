@@ -1819,7 +1819,7 @@
     dom.brainMetaLine.textContent = 'MODE: ' + brainMode.toUpperCase() + ' · /r/' + ROOM_ID;
 
     const hasFallback = Boolean((meta && meta.has_fallback_llm) || (state && state.has_fallback_llm));
-    if (!brainOnline) {
+    if (!brainOnline && getMe()) { // the replay action needs a joined device cookie (#48)
       dom.brainOfflineWarn.hidden = false;
       dom.brainOfflineMsg.textContent = spacedDue > 0
         ? ('BRAIN OFFLINE — ' + spacedDue + ' SPACED-REP ITEM(S) DUE FOR ZERO-COST REPLAY.')
