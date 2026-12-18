@@ -1,11 +1,14 @@
 package server
 
 import (
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/amuhak/grind/internal/auth"
 	"github.com/amuhak/grind/internal/db"
@@ -106,5 +109,67 @@ func TestLoginRateLimited(t *testing.T) {
 	rec = serveFrom(srv, "POST", "/api/auth/login", "203.0.113.52:1234", `{"username":"someoneelse","password":"x"}`, nil)
 	if rec.Code != http.StatusUnauthorized {
 		t.Fatalf("unrelated login expected 401, got %d", rec.Code)
+	}
+}
+
+// Regression for #34: /api/auth/register is rate limited per client IP.
+func TestRegisterRateLimitedPerIP(t *testing.T) {
+	srv, _ := newHostedTestServer(t)
+	const attacker = "203.0.113.60:1234"
+	for i := 0; i < registerRateLimit; i++ {
+		body := fmt.Sprintf(`{"username":"spam%d","password":"password123"}`, i)
+		if rec := serveFrom(srv, "POST", "/api/auth/register", attacker, body, nil); rec.Code != http.StatusCreated {
+			t.Fatalf("register %d expected 201, got %d: %s", i, rec.Code, rec.Body.String())
+		}
+	}
+	rec := serveFrom(srv, "POST", "/api/auth/register", attacker, `{"username":"spamx","password":"password123"}`, map[string]string{"X-Forwarded-For": "192.0.2.77"})
+	if rec.Code != http.StatusTooManyRequests {
+		t.Fatalf("register over limit (spoofed XFF) expected 429, got %d", rec.Code)
+	}
+	rec = serveFrom(srv, "POST", "/api/auth/register", "203.0.113.61:1234", `{"username":"legit","password":"password123"}`, nil)
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("other IP expected 201, got %d", rec.Code)
+	}
+}
+
+// Regression for #34: when Argon2 slots and queue are full, register answers 503 + Retry-After
+// instead of queueing unboundedly.
+func TestRegisterBusyReturns503(t *testing.T) {
+	srv, _ := newHostedTestServer(t)
+	srv.auth.SetHashConcurrency(1, 0, time.Second)
+
+	const n = 32
+	codes := make([]int, n)
+	retry := make([]string, n)
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	for i := 0; i < n; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			<-start
+			body := fmt.Sprintf(`{"username":"burst%d","password":"password123"}`, i)
+			rec := serveFrom(srv, "POST", "/api/auth/register", fmt.Sprintf("198.51.100.%d:1", i+1), body, nil)
+			codes[i], retry[i] = rec.Code, rec.Header().Get("Retry-After")
+		}(i)
+	}
+	close(start)
+	wg.Wait()
+
+	busy := 0
+	for i, c := range codes {
+		switch c {
+		case http.StatusCreated:
+		case http.StatusServiceUnavailable:
+			busy++
+			if retry[i] == "" {
+				t.Errorf("503 without Retry-After")
+			}
+		default:
+			t.Errorf("request %d: unexpected status %d", i, c)
+		}
+	}
+	if busy == 0 {
+		t.Fatalf("expected some 503s with 1 slot and no queue, got none: %v", codes)
 	}
 }

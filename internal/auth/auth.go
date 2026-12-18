@@ -36,9 +36,11 @@ const (
 
 	roomTokenPrefix = "gr_live_"
 
+	// OWASP-recommended Argon2id parameters for new hashes. Each hash stores its own
+	// parameters, so hashes created with older settings (m=65536, p=2) still verify.
 	argon2Time    uint32 = 2
-	argon2Memory  uint32 = 64 * 1024
-	argon2Threads uint8  = 2
+	argon2Memory  uint32 = 19 * 1024
+	argon2Threads uint8  = 1
 	argon2KeyLen  uint32 = 32
 	argon2SaltLen        = 16
 )
@@ -86,6 +88,7 @@ type Manager struct {
 	pairFails   map[string]int
 	rateBuckets map[string]rateBucket
 	nowFunc     func() time.Time
+	hashLimit   *hashLimiter
 }
 
 // NewManager initializes an auth Manager using the persisted server HMAC secret from SQLite.
@@ -117,6 +120,7 @@ func NewManagerWithSecret(database *db.DB, secret []byte) (*Manager, error) {
 		pairFails:   make(map[string]int),
 		rateBuckets: make(map[string]rateBucket),
 		nowFunc:     time.Now,
+		hashLimit:   newHashLimiter(DefaultHashSlots, DefaultHashQueue, DefaultHashMaxWait),
 	}, nil
 }
 
@@ -190,8 +194,8 @@ type argon2Params struct {
 	threads uint8
 }
 
-// HashPassword hashes password using Argon2id (16-byte salt, t=2, m=65536 KiB, p=2, keyLen=32)
-// and formats it as `$argon2id$v=19$m=65536,t=2,p=2$<b64salt>$<b64hash>`.
+// HashPassword hashes password using Argon2id (16-byte salt, t=2, m=19456 KiB, p=1, keyLen=32)
+// and formats it as `$argon2id$v=19$m=19456,t=2,p=1$<b64salt>$<b64hash>`.
 func HashPassword(password string) (string, error) {
 	salt := make([]byte, argon2SaltLen)
 	if _, err := rand.Read(salt); err != nil {
@@ -324,7 +328,10 @@ func (m *Manager) RegisterAccount(username, displayName, password, inviteCode, r
 		return nil, err
 	}
 
-	hash, err := HashPassword(password)
+	var hash string
+	if limErr := m.hashLimit.do(func() { hash, err = HashPassword(password) }); limErr != nil {
+		return nil, limErr
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -357,7 +364,10 @@ func (m *Manager) AuthenticatePassword(username, password string) (*db.User, err
 		return nil, ErrInvalidCredentials
 	}
 
-	ok, err := VerifyPassword(password, *user.PasswordHash)
+	var ok bool
+	if limErr := m.hashLimit.do(func() { ok, err = VerifyPassword(password, *user.PasswordHash) }); limErr != nil {
+		return nil, limErr
+	}
 	if err != nil || !ok {
 		return nil, ErrInvalidCredentials
 	}
