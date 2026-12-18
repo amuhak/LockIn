@@ -9,7 +9,9 @@ package vision
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -27,9 +29,10 @@ const (
 	// DefaultConcurrency suits a single local GPU.
 	DefaultConcurrency = 1
 
-	defaultTimeout       = 15 * time.Minute
+	defaultTimeout       = 5 * time.Minute
 	maxTokensPerPage     = 4096
 	maxTokensCap         = 32768
+	singlePageTokens     = 8192 // first budget for a one-page call; a truncated reply retries at maxTokensCap
 	maxResponseBytes     = 8 << 20
 	maxHTTPAttempts      = 3
 	defaultRetryBaseWait = 500 * time.Millisecond
@@ -42,7 +45,7 @@ type Config struct {
 	Model        string
 	PagesPerCall int                              // pages per request; <=0 means DefaultPagesPerCall
 	Concurrency  int                              // concurrent requests; <=0 means DefaultConcurrency
-	Timeout      time.Duration                    // per request; 0 means 15 minutes
+	Timeout      time.Duration                    // per request; 0 means 5 minutes
 	RetryBase    time.Duration                    // base backoff between HTTP retries; 0 means 500ms
 	Logf         func(format string, args ...any) // optional: notes when a batch falls back to one page per call
 }
@@ -112,19 +115,59 @@ func NewConverter(cfg Config, cache Cache) *Converter {
 // Config returns the effective configuration.
 func (c *Converter) Config() Config { return c.cfg }
 
-// ConvertPages converts pages 0..n-1 and returns their Markdown in order. Cached pages are not
-// sent to the model. progress, when non-nil, is called with the number of finished pages after
-// each batch (cache hits count immediately). If any page fails the whole call fails.
-func (c *Converter) ConvertPages(ctx context.Context, sha256, scope string, n int, load PageLoader, progress func(done, total int)) ([]string, error) {
+// cacheKey addresses one cached page transcript.
+type cacheKey struct {
+	sha, scope string
+	page       int
+}
+
+// ConvertPages converts pages 0..n-1 and returns their Markdown in order, caching each page
+// under (sha256, scope, page index). Cached pages are not sent to the model. progress, when
+// non-nil, is called with the number of finished pages after each batch (cache hits count
+// immediately). If any page fails the whole call fails.
+func (c *Converter) ConvertPages(ctx context.Context, sha256 string, scope string, n int, load PageLoader, progress func(done, total int)) ([]string, error) {
+	return c.convertPages(ctx, n, load, progress, func(i int) (cacheKey, bool) {
+		return cacheKey{sha256, scope, i}, sha256 != ""
+	})
+}
+
+// ConvertPagesByContent is ConvertPages for page images that came from an untrusted client: each
+// page is cached under the SHA-256 of its own image bytes, scoped to scope, so a transcript can
+// only ever be reused for an identical image.
+func (c *Converter) ConvertPagesByContent(ctx context.Context, scope string, n int, load PageLoader, progress func(done, total int)) ([]string, error) {
+	return c.convertPages(ctx, n, load, progress, func(i int) (cacheKey, bool) {
+		data, _, err := load(i)
+		if err != nil {
+			return cacheKey{}, false
+		}
+		sum := sha256.Sum256(data)
+		return cacheKey{hex.EncodeToString(sum[:]), scope, 0}, true
+	})
+}
+
+// WithCache returns a Converter sharing this one's HTTP client and concurrency limit but using
+// cache (nil disables caching).
+func (c *Converter) WithCache(cache Cache) *Converter {
+	cp := *c
+	cp.cache = cache
+	return &cp
+}
+
+func (c *Converter) convertPages(ctx context.Context, n int, load PageLoader, progress func(done, total int), keyOf func(int) (cacheKey, bool)) ([]string, error) {
 	if n <= 0 {
 		return nil, errors.New("vision: no pages to convert")
 	}
 	out := make([]string, n)
+	keys := make([]cacheKey, n)
+	cacheable := make([]bool, n)
 	var todo []int
 	done := 0
 	for i := 0; i < n; i++ {
-		if c.cache != nil && sha256 != "" {
-			if md, ok := c.cache.GetPage(sha256, scope, i); ok {
+		if c.cache != nil {
+			keys[i], cacheable[i] = keyOf(i)
+		}
+		if cacheable[i] {
+			if md, ok := c.cache.GetPage(keys[i].sha, keys[i].scope, keys[i].page); ok {
 				out[i] = md
 				done++
 				continue
@@ -185,8 +228,8 @@ func (c *Converter) ConvertPages(ctx context.Context, sha256, scope string, n in
 			}
 			for i, idx := range batch {
 				out[idx] = res[i]
-				if c.cache != nil && sha256 != "" {
-					c.cache.PutPage(sha256, scope, idx, res[i])
+				if cacheable[idx] {
+					c.cache.PutPage(keys[idx].sha, keys[idx].scope, keys[idx].page, res[i])
 				}
 			}
 			report(len(batch))
@@ -225,8 +268,10 @@ func (c *Converter) convertBatch(ctx context.Context, batch []int, load PageLoad
 	if err != nil {
 		return nil, err
 	}
-	reply, err := c.call(ctx, batch, images)
-	if err == nil {
+	reply, truncated, err := c.call(ctx, batch, images, min(maxTokensPerPage*len(batch), maxTokensCap))
+	if err == nil && truncated {
+		c.logf("vision: pages %v hit the output token limit; retrying one page per call", labels(batch))
+	} else if err == nil {
 		if parts, ok := SplitPages(reply, labels(batch)); ok {
 			return parts, nil
 		}
@@ -261,11 +306,19 @@ func (c *Converter) convertSingle(ctx context.Context, idx int, load PageLoader)
 	if err != nil {
 		return "", err
 	}
-	reply, err := c.call(ctx, []int{idx}, images)
-	if err != nil {
-		return "", err
+	// A reply cut off at max_tokens is never accepted as the page: retry once with the largest
+	// budget, then give up rather than store half a page as the whole.
+	for _, budget := range []int{singlePageTokens, maxTokensCap} {
+		reply, truncated, err := c.call(ctx, []int{idx}, images, budget)
+		if err != nil {
+			return "", err
+		}
+		if !truncated {
+			return CleanSinglePage(reply, idx+1), nil
+		}
+		c.logf("vision: page %d hit the %d token output limit", idx+1, budget)
 	}
-	return CleanSinglePage(reply, idx+1), nil
+	return "", fmt.Errorf("vision: page %d reply was truncated at %d tokens", idx+1, maxTokensCap)
 }
 
 type pageImage struct {
@@ -335,6 +388,7 @@ type chatResponse struct {
 		Message struct {
 			Content string `json:"content"`
 		} `json:"message"`
+		FinishReason string `json:"finish_reason"`
 	} `json:"choices"`
 	Error *struct {
 		Message string `json:"message"`
@@ -342,10 +396,10 @@ type chatResponse struct {
 }
 
 // call sends one chat-completions request holding the given pages and returns the raw reply.
-func (c *Converter) call(ctx context.Context, batch []int, images []pageImage) (string, error) {
+func (c *Converter) call(ctx context.Context, batch []int, images []pageImage, maxTok int) (string, bool, error) {
 	endpoint := c.cfg.ChatCompletionsURL()
 	if endpoint == "" || strings.TrimSpace(c.cfg.Model) == "" {
-		return "", errors.New("vision: endpoint and model must be configured")
+		return "", false, errors.New("vision: endpoint and model must be configured")
 	}
 
 	var parts []contentPart
@@ -358,10 +412,6 @@ func (c *Converter) call(ctx context.Context, batch []int, images []pageImage) (
 			ImageURL: &imageURL{URL: "data:" + images[i].mime + ";base64," + base64.StdEncoding.EncodeToString(images[i].data)},
 		})
 	}
-	maxTok := maxTokensPerPage * len(batch)
-	if maxTok > maxTokensCap {
-		maxTok = maxTokensCap
-	}
 	body, err := json.Marshal(chatRequest{
 		Model: c.cfg.Model,
 		Messages: []chatMessage{
@@ -372,22 +422,22 @@ func (c *Converter) call(ctx context.Context, batch []int, images []pageImage) (
 		MaxTokens:   maxTok,
 	})
 	if err != nil {
-		return "", fmt.Errorf("vision: marshal request: %w", err)
+		return "", false, fmt.Errorf("vision: marshal request: %w", err)
 	}
 
 	var lastErr error
 	for attempt := 0; attempt < maxHTTPAttempts; attempt++ {
 		if err := ctx.Err(); err != nil {
-			return "", err
+			return "", false, err
 		}
-		reply, err := c.doRequest(ctx, endpoint, body)
+		reply, truncated, err := c.doRequest(ctx, endpoint, body)
 		if err == nil {
-			return reply, nil
+			return reply, truncated, nil
 		}
 		lastErr = err
 		var se *statusError
 		if errors.As(err, &se) && se.code != http.StatusTooManyRequests && se.code < 500 {
-			return "", err // 4xx other than 429 will not improve by retrying
+			return "", false, err // 4xx other than 429 will not improve by retrying
 		}
 		if attempt == maxHTTPAttempts-1 {
 			break
@@ -396,19 +446,19 @@ func (c *Converter) call(ctx context.Context, batch []int, images []pageImage) (
 		select {
 		case <-ctx.Done():
 			timer.Stop()
-			return "", ctx.Err()
+			return "", false, ctx.Err()
 		case <-timer.C:
 		}
 	}
-	return "", fmt.Errorf("vision: failed after %d attempts: %w", maxHTTPAttempts, lastErr)
+	return "", false, fmt.Errorf("vision: failed after %d attempts: %w", maxHTTPAttempts, lastErr)
 }
 
-func (c *Converter) doRequest(ctx context.Context, endpoint string, body []byte) (string, error) {
+func (c *Converter) doRequest(ctx context.Context, endpoint string, body []byte) (string, bool, error) {
 	reqCtx, cancel := context.WithTimeout(ctx, c.cfg.Timeout)
 	defer cancel()
 	req, err := http.NewRequestWithContext(reqCtx, http.MethodPost, endpoint, bytes.NewReader(body))
 	if err != nil {
-		return "", err
+		return "", false, err
 	}
 	req.Header.Set("Content-Type", "application/json")
 	if key := strings.TrimSpace(c.cfg.APIKey); key != "" {
@@ -416,29 +466,29 @@ func (c *Converter) doRequest(ctx context.Context, endpoint string, body []byte)
 	}
 	resp, err := c.http.Do(req)
 	if err != nil {
-		return "", err
+		return "", false, err
 	}
 	defer resp.Body.Close()
 	raw, err := io.ReadAll(io.LimitReader(resp.Body, maxResponseBytes))
 	if err != nil {
-		return "", fmt.Errorf("vision: read response: %w", err)
+		return "", false, fmt.Errorf("vision: read response: %w", err)
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		msg := strings.TrimSpace(string(raw))
 		if len(msg) > 300 {
 			msg = msg[:300] + "..."
 		}
-		return "", &statusError{code: resp.StatusCode, body: msg}
+		return "", false, &statusError{code: resp.StatusCode, body: msg}
 	}
 	var parsed chatResponse
 	if err := json.Unmarshal(raw, &parsed); err != nil {
-		return "", fmt.Errorf("vision: decode response: %w", err)
+		return "", false, fmt.Errorf("vision: decode response: %w", err)
 	}
 	if parsed.Error != nil && parsed.Error.Message != "" {
-		return "", fmt.Errorf("vision: api error: %s", parsed.Error.Message)
+		return "", false, fmt.Errorf("vision: api error: %s", parsed.Error.Message)
 	}
 	if len(parsed.Choices) == 0 {
-		return "", errors.New("vision: response contained no choices")
+		return "", false, errors.New("vision: response contained no choices")
 	}
-	return parsed.Choices[0].Message.Content, nil
+	return parsed.Choices[0].Message.Content, parsed.Choices[0].FinishReason == "length", nil
 }

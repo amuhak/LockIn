@@ -30,7 +30,10 @@ type SourceContent struct {
 // its progress finished. byte_size becomes len(Markdown) so quota counts only stored Markdown.
 func (d *DB) ReplaceSourceContent(roomID, sourceID string, c SourceContent) error {
 	err := d.withTx(func(tx *sql.Tx) error {
-		q := `UPDATE sources SET markdown = ?, byte_size = ?, progress_done = progress_total`
+		// The status is cleared in the same transaction as the content swap so a crash cannot
+		// leave finished content marked "converting".
+		q := `UPDATE sources SET markdown = ?, byte_size = ?, progress_done = 0, progress_total = 0,
+			pages_bytes = 0, index_status = '', index_error = ''`
 		if c.ClearOriginal {
 			q += `, storage_path = ''`
 		}
@@ -90,17 +93,19 @@ type ConvertCandidate struct {
 	BrainMode                                       string
 	ProgressTotal                                   int
 	HasMarkdown                                     bool
+	Attempts                                        int
 }
 
-// ListConvertCandidates returns sources whose original file still exists and that are mid
-// conversion (interrupted by a restart), were left unread/failed, or await approval. The caller decides by file
+// ListConvertCandidates returns sources that are mid conversion (interrupted by a restart,
+// whether or not their original is still stored) and sources whose original file still exists
+// but were left unread/failed or await approval. The caller decides by file
 // type which can be converted.
 func (d *DB) ListConvertCandidates() ([]ConvertCandidate, error) {
 	rows, err := d.sql.Query(`
 		SELECT s.room_id, s.id, s.filename, s.storage_path, s.sha256, s.index_status, s.approved,
-		       r.brain_mode, s.progress_total, s.markdown <> ''
+		       r.brain_mode, s.progress_total, s.markdown <> '', s.convert_attempts
 		FROM sources s JOIN rooms r ON r.id = s.room_id
-		WHERE s.storage_path <> '' AND (s.index_status IN (?, ?, ?) OR (s.index_status = '' AND s.approved = 0))
+		WHERE s.index_status = ? OR (s.storage_path <> '' AND (s.index_status IN (?, ?) OR (s.index_status = '' AND s.approved = 0)))
 		ORDER BY s.created_at`, SourceIndexConverting, SourceIndexUnread, SourceIndexFailed)
 	if err != nil {
 		return nil, fmt.Errorf("db.ListConvertCandidates: %w", err)
@@ -111,13 +116,62 @@ func (d *DB) ListConvertCandidates() ([]ConvertCandidate, error) {
 		var c ConvertCandidate
 		var approved, hasMD int
 		if err := rows.Scan(&c.RoomID, &c.SourceID, &c.Filename, &c.StoragePath, &c.SHA256, &c.Status, &approved,
-			&c.BrainMode, &c.ProgressTotal, &hasMD); err != nil {
+			&c.BrainMode, &c.ProgressTotal, &hasMD, &c.Attempts); err != nil {
 			return nil, fmt.Errorf("db.ListConvertCandidates: %w", err)
 		}
 		c.Approved, c.HasMarkdown = approved != 0, hasMD != 0
 		out = append(out, c)
 	}
 	return out, rows.Err()
+}
+
+// SettleSourceOnMarkdown finalizes a source on the Markdown it already holds (a PDF's text
+// layer after vision gave up): the original is forgotten, byte_size becomes the Markdown size
+// and the converting state is cleared.
+func (d *DB) SettleSourceOnMarkdown(roomID, sourceID string) error {
+	res, err := d.sql.Exec(`UPDATE sources SET storage_path = '', byte_size = length(CAST(markdown AS BLOB)),
+		progress_done = 0, progress_total = 0, pages_bytes = 0, index_status = '', index_error = ''
+		WHERE room_id = ? AND id = ?`, roomID, sourceID)
+	if err != nil {
+		return fmt.Errorf("db.SettleSourceOnMarkdown: %w", err)
+	}
+	return checkRowsAffected(res, "db.SettleSourceOnMarkdown")
+}
+
+// BumpConvertAttempts records another vision conversion try for a source.
+func (d *DB) BumpConvertAttempts(sourceID string) error {
+	if _, err := d.sql.Exec(`UPDATE sources SET convert_attempts = convert_attempts + 1 WHERE id = ?`, sourceID); err != nil {
+		return fmt.Errorf("db.BumpConvertAttempts: %w", err)
+	}
+	return nil
+}
+
+// SetSourcePagesBytes records the size of a source's rasterized page images on disk.
+func (d *DB) SetSourcePagesBytes(sourceID string, n int64) error {
+	if _, err := d.sql.Exec(`UPDATE sources SET pages_bytes = ? WHERE id = ?`, n, sourceID); err != nil {
+		return fmt.Errorf("db.SetSourcePagesBytes: %w", err)
+	}
+	return nil
+}
+
+// CountConvertingSources returns how many of a room's sources are queued for or in conversion.
+func (d *DB) CountConvertingSources(roomID string) (int, error) {
+	var n int
+	err := d.sql.QueryRow(`SELECT COUNT(*) FROM sources WHERE room_id = ? AND index_status = ?`, roomID, SourceIndexConverting).Scan(&n)
+	if err != nil {
+		return 0, fmt.Errorf("db.CountConvertingSources: %w", err)
+	}
+	return n, nil
+}
+
+// DeleteVisionCacheForSource drops the room-scoped cache rows a source created.
+func (d *DB) DeleteVisionCacheForSource(sourceID string) {
+	_, _ = d.sql.Exec(`DELETE FROM vision_cache WHERE source_id = ? AND source_id <> ''`, sourceID)
+}
+
+// DeleteVisionCacheForRoom drops every room-scoped cache row of a room.
+func (d *DB) DeleteVisionCacheForRoom(roomID string) {
+	_, _ = d.sql.Exec(`DELETE FROM vision_cache WHERE scope = ? AND scope <> ''`, roomID)
 }
 
 // GetVisionPage returns a cached vision conversion.
@@ -134,9 +188,9 @@ func (d *DB) GetVisionPage(sha256, scope string, page int) (string, bool, error)
 }
 
 // PutVisionPage stores a vision conversion in the cache.
-func (d *DB) PutVisionPage(sha256, scope string, page int, markdown string) error {
-	_, err := d.sql.Exec(`INSERT OR REPLACE INTO vision_cache (sha256, scope, page, markdown, created_at) VALUES (?, ?, ?, ?, ?)`,
-		sha256, scope, page, markdown, time.Now().Unix())
+func (d *DB) PutVisionPage(sha256, scope string, page int, markdown, sourceID string) error {
+	_, err := d.sql.Exec(`INSERT OR REPLACE INTO vision_cache (sha256, scope, page, markdown, created_at, source_id) VALUES (?, ?, ?, ?, ?, ?)`,
+		sha256, scope, page, markdown, time.Now().Unix(), sourceID)
 	if err != nil {
 		return fmt.Errorf("db.PutVisionPage: %w", err)
 	}
@@ -146,8 +200,8 @@ func (d *DB) PutVisionPage(sha256, scope string, page int, markdown string) erro
 // GetSourceIndexState returns one source's processing status.
 func (d *DB) GetSourceIndexState(sourceID string) (SourceIndexState, error) {
 	var st SourceIndexState
-	err := d.sql.QueryRow(`SELECT index_status, index_error, progress_done, progress_total FROM sources WHERE id = ?`, sourceID).
-		Scan(&st.Status, &st.Error, &st.ProgressDone, &st.ProgressTotal)
+	err := d.sql.QueryRow(`SELECT index_status, index_error, progress_done, progress_total, pages_bytes FROM sources WHERE id = ?`, sourceID).
+		Scan(&st.Status, &st.Error, &st.ProgressDone, &st.ProgressTotal, &st.PagesBytes)
 	if err != nil {
 		return st, fmt.Errorf("db.GetSourceIndexState: %w", err)
 	}

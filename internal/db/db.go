@@ -134,6 +134,8 @@ func migrate(sqlDB *sql.DB) error {
 		{"markdown", "TEXT NOT NULL DEFAULT ''"},
 		{"progress_done", "INTEGER NOT NULL DEFAULT 0"},
 		{"progress_total", "INTEGER NOT NULL DEFAULT 0"},
+		{"convert_attempts", "INTEGER NOT NULL DEFAULT 0"}, // vision conversion tries (caps restart retries)
+		{"pages_bytes", "INTEGER NOT NULL DEFAULT 0"},      // rasterized page images on disk, counted in the quota
 	} {
 		if err := sqlDB.QueryRow(`SELECT COUNT(*) FROM pragma_table_info('sources') WHERE name = ?`, c.name).Scan(&n); err != nil {
 			return fmt.Errorf("db.Open: inspect sources: %w", err)
@@ -142,6 +144,14 @@ func migrate(sqlDB *sql.DB) error {
 			if _, err := sqlDB.Exec(`ALTER TABLE sources ADD COLUMN ` + c.name + ` ` + c.ddl); err != nil {
 				return fmt.Errorf("db.Open: add sources.%s: %w", c.name, err)
 			}
+		}
+	}
+	if err := sqlDB.QueryRow(`SELECT COUNT(*) FROM pragma_table_info('vision_cache') WHERE name = 'source_id'`).Scan(&n); err != nil {
+		return fmt.Errorf("db.Open: inspect vision_cache: %w", err)
+	}
+	if n == 0 {
+		if _, err := sqlDB.Exec(`ALTER TABLE vision_cache ADD COLUMN source_id TEXT NOT NULL DEFAULT ''`); err != nil {
+			return fmt.Errorf("db.Open: add vision_cache.source_id: %w", err)
 		}
 	}
 	// Image uploads stored only as a placeholder were once skill-indexed into a junk

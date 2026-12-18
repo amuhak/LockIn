@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestChunkMarkdownSplitsAtHeadings(t *testing.T) {
@@ -266,4 +267,60 @@ func TestPPTXToMarkdown(t *testing.T) {
 	if len(chunks) != 1 || chunks[0].PageRef != "slide 1-10" {
 		t.Errorf("pptx chunks = %+v", chunks)
 	}
+}
+
+// maxChunk is the largest chunk the chunker may emit for any input: the hard cap on one unit
+// plus the headings glued to it.
+const maxChunk = 8*2200 + 2200
+
+func assertBoundedChunks(t *testing.T, chunks []Chunk) {
+	t.Helper()
+	for i, c := range chunks {
+		if len(c.Content) > maxChunk {
+			t.Fatalf("chunk %d is %d bytes, over the hard cap %d", i, len(c.Content), maxChunk)
+		}
+	}
+}
+
+func TestChunkMarkdownEndlessHeadingsAreBounded(t *testing.T) {
+	md := strings.Repeat("# h\n", 500_000) // 2 MB of heading lines, no body
+	start := time.Now()
+	chunks := ChunkMarkdown(md, 2200, "d")
+	if len(chunks) < 1000 {
+		t.Fatalf("heading lines were glued into %d chunks", len(chunks))
+	}
+	assertBoundedChunks(t, chunks)
+	if d := time.Since(start); d > 30*time.Second { // generous: the race detector is ~20x slower
+		t.Errorf("took %s", d)
+	}
+	// One enormous heading line is split too.
+	assertBoundedChunks(t, ChunkMarkdown("# "+strings.Repeat("x", 2<<20), 2200, "d"))
+}
+
+func TestChunkMarkdownUnclosedOrHugeMathCannotSwallowDocument(t *testing.T) {
+	// An unclosed $$ block that runs to the end of the document...
+	md := "$$\nopen\n" + strings.Repeat("line of text that is not math at all\n", 50_000)
+	assertBoundedChunks(t, ChunkMarkdown(md, 2200, "d"))
+	// ...a single paragraph line holding $$ that is far over the cap...
+	md = "intro\n\n" + strings.Repeat("word $$ ", 100_000) + "\n\nafter"
+	chunks := ChunkMarkdown(md, 2200, "d")
+	assertBoundedChunks(t, chunks)
+	if !strings.Contains(chunks[len(chunks)-1].Content, "after") {
+		t.Error("document tail lost")
+	}
+	// ...and a giant closed $$ block.
+	md = "$$\n" + strings.Repeat("a = b \\\\\n", 200_000) + "$$\n\ntail"
+	assertBoundedChunks(t, ChunkMarkdown(md, 2200, "d"))
+}
+
+func TestChunkMarkdownIsLinear(t *testing.T) {
+	md := strings.Repeat("a\n\n", 2_000_000) // 6 MB of one-character paragraphs
+	start := time.Now()
+	chunks := ChunkMarkdown(md, 2200, "d")
+	d := time.Since(start)
+	assertBoundedChunks(t, chunks)
+	if d > 30*time.Second {
+		t.Errorf("6 MB of tiny paragraphs took %s; the chunker is not linear", d)
+	}
+	t.Logf("6 MB of tiny paragraphs: %d chunks in %s", len(chunks), d)
 }

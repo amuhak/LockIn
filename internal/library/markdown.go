@@ -250,11 +250,10 @@ func ChunkMarkdown(md string, targetChars int, defaultHeading string) []Chunk {
 	if targetChars <= 0 {
 		targetChars = DefaultChunkTargetChars
 	}
-	units := markdownUnits(md, targetChars, defaultHeading)
 
 	var chunks []Chunk
 	var cur []mdUnit
-	curLen := 0
+	curLen := 0 // running length of cur joined with "\n\n"
 	flush := func(us []mdUnit) {
 		if len(us) == 0 {
 			return
@@ -275,26 +274,23 @@ func ChunkMarkdown(md string, targetChars int, defaultHeading string) []Chunk {
 		}
 		chunks = append(chunks, Chunk{PageRef: ref, Heading: us[0].heading, Content: content})
 	}
-	recompute := func() {
-		curLen = 0
-		for i, u := range cur {
-			if i > 0 {
-				curLen += 2
-			}
-			curLen += len(u.text)
+	add := func(u mdUnit) {
+		if len(cur) > 0 {
+			curLen += 2
 		}
+		curLen += len(u.text)
+		cur = append(cur, u)
 	}
 
-	for _, u := range units {
+	walkMarkdownUnits(md, targetChars, defaultHeading, func(u mdUnit) {
 		for {
 			sep := 2
 			if len(cur) == 0 {
 				sep = 0
 			}
 			if len(cur) == 0 || curLen+sep+len(u.text) <= targetChars {
-				cur = append(cur, u)
-				recompute()
-				break
+				add(u)
+				return
 			}
 			// Overflow: break at the latest heading boundary inside the chunk if there is one.
 			k := -1
@@ -306,26 +302,36 @@ func ChunkMarkdown(md string, targetChars int, defaultHeading string) []Chunk {
 			}
 			if k > 0 {
 				flush(cur[:k])
-				cur = append([]mdUnit(nil), cur[k:]...)
+				rest := append([]mdUnit(nil), cur[k:]...)
+				cur, curLen = cur[:0], 0
+				for _, r := range rest {
+					add(r)
+				}
 			} else {
 				flush(cur)
-				cur = nil
+				cur, curLen = nil, 0
 			}
-			recompute()
 		}
-	}
+	})
 	flush(cur)
 	return chunks
 }
 
-// markdownUnits tokenizes md into packable units: headings glued to the block that follows them,
-// atomic blocks (tables, fences, math) whole, and long paragraphs pre-split to fit.
-func markdownUnits(md string, target int, defaultHeading string) []mdUnit {
+// maxPendingHeadings bounds how many consecutive heading lines are glued to the block after
+// them; beyond that they become a unit of their own.
+const maxPendingHeadings = 8
+
+// walkMarkdownUnits tokenizes md into packable units and passes each to yield as it is
+// produced: headings glued to the block that follows them, atomic blocks (tables, fences, math)
+// whole, long paragraphs pre-split to fit, and anything past hardMaxFactor x target split no
+// matter what it contains.
+func walkMarkdownUnits(md string, target int, defaultHeading string, yield func(mdUnit)) {
 	lines := strings.Split(normalizeNewlines(md), "\n")
+	hardMax := target * hardMaxFactor
 	heading := defaultHeading
 	ref := ""
-	var units []mdUnit
 	var pending []string // heading lines waiting for the next block
+	pendingLen := 0
 	pendingLine := 0
 	pendingRef := ""
 	pendingHeading := ""
@@ -337,31 +343,42 @@ func markdownUnits(md string, target int, defaultHeading string) []mdUnit {
 			prefix = strings.Join(pending, "\n\n")
 			u.heading, u.ref, u.line = pendingHeading, pendingRef, pendingLine
 			u.startSection = true
-			pending = nil
+			pending, pendingLen = nil, 0
 		}
 		// Split oversized content: atomic blocks only past the hard cap, prose past the target.
 		pieces := []string{body}
 		switch {
-		case atomic && len(body) > target*hardMaxFactor:
+		case atomic && len(body) > hardMax:
 			pieces = splitAtomic(body, target)
 		case !atomic && len(body) > target:
 			pieces = splitProse(body, target)
 		}
+		first := true
 		for i, p := range pieces {
-			pu := u
-			pu.text = p
+			text := p
 			if i == 0 && prefix != "" {
-				pu.text = prefix
+				text = prefix
 				if p != "" {
-					pu.text += "\n\n" + p
+					text += "\n\n" + p
 				}
 			}
-			if i > 0 {
-				pu.startSection = false
-				pu.heading = heading
-				pu.ref = ref
+			// Nothing is ever kept whole past the hard cap (a giant $$ block, an unbroken
+			// line, an endless heading): split it at line boundaries, then words.
+			sub := []string{text}
+			if len(text) > hardMax {
+				sub = hardSplit(text, hardMax)
 			}
-			units = append(units, pu)
+			for _, t := range sub {
+				pu := u
+				pu.text = t
+				if !first {
+					pu.startSection = false
+					pu.heading = heading
+					pu.ref = ref
+				}
+				first = false
+				yield(pu)
+			}
 		}
 	}
 
@@ -386,11 +403,15 @@ func markdownUnits(md string, target int, defaultHeading string) []mdUnit {
 			if text == "" {
 				text = strings.TrimSpace(m[2])
 			}
+			if len(pending) >= maxPendingHeadings || pendingLen > target {
+				emit("", pendingLine, false) // a heading-only unit rather than an endless prefix
+			}
 			heading = text
 			if len(pending) == 0 {
 				pendingLine, pendingRef, pendingHeading = i+1, ref, heading
 			}
 			pending = append(pending, strings.TrimSpace(line))
+			pendingLen += len(line) + 2
 			i++
 		case fenceOpenRe.MatchString(line):
 			end := fenceEnd(lines, i)
@@ -419,7 +440,35 @@ func markdownUnits(md string, target int, defaultHeading string) []mdUnit {
 	if len(pending) > 0 {
 		emit("", pendingLine, false)
 	}
-	return units
+}
+
+// hardSplit cuts text into pieces of at most limit bytes at line boundaries, falling back to
+// word and then rune boundaries for a single over-long line.
+func hardSplit(text string, limit int) []string {
+	var pieces []string
+	var b strings.Builder
+	flush := func() {
+		if s := strings.TrimSpace(b.String()); s != "" {
+			pieces = append(pieces, s)
+		}
+		b.Reset()
+	}
+	for _, ln := range strings.Split(text, "\n") {
+		if len(ln) > limit {
+			flush()
+			pieces = append(pieces, splitLongLine(ln, limit)...)
+			continue
+		}
+		if b.Len() > 0 && b.Len()+1+len(ln) > limit {
+			flush()
+		}
+		if b.Len() > 0 {
+			b.WriteByte('\n')
+		}
+		b.WriteString(ln)
+	}
+	flush()
+	return pieces
 }
 
 func interruptsParagraph(lines []string, i int) bool {

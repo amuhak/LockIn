@@ -233,8 +233,8 @@ A unified **Sources** drawer lets authorized users upload PDFs, `.pptx`, `.docx`
 ### One Canonical Markdown Document per Source
 Every upload becomes one Markdown document (`sources.markdown`); chunks are derived from it, and the original file is deleted once the Markdown exists (agents and downloads get the Markdown). `byte_size` and the room quota count only the stored Markdown; the 25 MiB cap applies to the raw file in transit.
 1. **Text, code, `.docx`, `.pptx` (pure Go, zip-bomb caps):** text and `.md` pass through, code goes in a fenced block, `.docx` headings/lists/tables/emphasis become Markdown, `.pptx` becomes one `##` section per slide with bullets nested by paragraph level.
-2. **Images and PDFs via a vision model** (`--vision-url/--vision-model/--vision-api-key`, defaulting to `--llm-*`): images queue for background conversion (`converting` -> `ready`). For a PDF the browser still sends the pdf.js text layer (it serves search meanwhile) plus `page_count`, rasterizes every page, and POSTs the page images in batches to `/sources/{id}/pages`; the server streams them to disk and converts `--vision-pages-per-call` (default 5) pages per request with `<<<PAGE n>>>` markers, retrying pages one per call when markers come back wrong, `--vision-concurrency` requests at a time. Results are cached in `vision_cache` by SHA-256 + page index. Progress shows as `converting 35/100`. With no vision model, images stay `unread` placeholders and PDFs keep their text layer (original kept).
-3. **Restart/backfill:** interrupted conversions resume at startup, and `unread` images whose original still exists are converted once a vision model is configured. Failed PDF conversions fall back to the text layer.
+2. **Images and PDFs via a vision model** (`--vision-url/--vision-model/--vision-api-key`, defaulting to `--llm-*`): images queue for background conversion (`converting` -> `ready`). For a PDF the browser still sends the pdf.js text layer (it serves search meanwhile) plus `page_count`, rasterizes every page, and POSTs the page images in batches to `/sources/{id}/pages`; the server streams them to disk and converts `--vision-pages-per-call` (default 5) pages per request with `<<<PAGE n>>>` markers, retrying pages one per call when markers come back wrong, `--vision-concurrency` requests at a time. Results are cached in `vision_cache`: an image by its own SHA-256, a PDF page by the SHA-256 of the page image (scoped to the room, deleted with its source or room). A reply cut off at `max_tokens` is retried per page with a bigger budget and never stored as complete. Progress shows as `converting 35/100`. Until a conversion succeeds the raw original counts toward the quota (plus any page images on disk); at most 50 sources per room may be converting at once, and a job is cancelled when its source or room is deleted and has a deadline. With no vision model, images stay `unread` placeholders and PDFs keep their text layer (original kept).
+3. **Restart/backfill:** interrupted conversions resume at startup, and `unread` images whose original still exists are converted once a vision model is configured. Failed PDF conversions settle on the text layer as the content (the PDF and page images are deleted). Failed images are retried on restart at most 3 times.
 4. **Optional Host Hook:** `--extractor` CLI override (e.g., `pdftotext` / `pymupdf`) for server-side PDF text.
 
 ### Retrieval Without a Vector DB (SQLite FTS5 + Merge-Only Skill Tree)
@@ -281,7 +281,7 @@ You are running a live multiplayer study room using the course materials in this
 | `POST /api/r/{id}/grade` | Submits rubric grades for a `GRADING` `short_answer` question. |
 | `POST /api/r/{id}/regrade` | Applies an audited `question_revisions` patch and recalculates scores + mastery. |
 | `GET /api/r/{id}/sources/{file_id}` | Canonical Markdown of an approved upload: `?format=text` frames it as untrusted room data, the bare URL downloads it as `<name>.md`. `?format=raw` returns the original only while one still exists (originals are deleted once converted; 404 afterwards; 409 while an image is still converting). |
-| `POST /api/r/{id}/sources/{file_id}/pages` | Page images of a PDF uploaded with `page_count`: multipart, `start` (1-based) then consecutive `page` files (PNG/JPEG/WebP), streamed to disk. Conversion starts when every page is present. |
+| `POST /api/r/{id}/sources/{file_id}/pages` | Page images of a PDF uploaded with `page_count`: multipart, `start` (1-based) then consecutive `page` files (decodable PNG/JPEG, 64 B–8 MiB, at most 2000 pages and 1 GiB per PDF), streamed to disk and counted in the room quota. Conversion starts when every page is present; `abort=1` keeps the text layer. |
 
 ### Single-Binary CLI Subcommands
 ```bash
@@ -376,7 +376,8 @@ CREATE TABLE sources (
 CREATE TABLE vision_cache (
     sha256 TEXT NOT NULL, scope TEXT NOT NULL DEFAULT '', page INTEGER NOT NULL,
     markdown TEXT NOT NULL, created_at INTEGER NOT NULL,
-    PRIMARY KEY (sha256, scope, page)           -- scope: '' for images, room ID for PDF pages
+    source_id TEXT NOT NULL DEFAULT '',
+    PRIMARY KEY (sha256, scope, page)           -- scope: '' = image's own hash; room ID = PDF page image hash
 );
 
 CREATE TABLE source_chunks (

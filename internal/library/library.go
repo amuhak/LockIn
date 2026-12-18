@@ -1358,10 +1358,13 @@ func (s *Store) SaveFile(roomID, sourceID, filename string, data []byte) (string
 		return "", err
 	}
 
-	if err := os.MkdirAll(filepath.Dir(absTarget), 0o755); err != nil {
-		return "", fmt.Errorf("create storage dir: %w", err)
-	}
-	if err := os.WriteFile(absTarget, data, 0o644); err != nil {
+	// PruneRoomDir may remove the (empty) room dir between the mkdir and the write: retry once.
+	if err := retryENOENT(func() error {
+		if err := os.MkdirAll(filepath.Dir(absTarget), 0o755); err != nil {
+			return err
+		}
+		return os.WriteFile(absTarget, data, 0o644)
+	}); err != nil {
 		return "", fmt.Errorf("write stored file: %w", err)
 	}
 	return filepath.ToSlash(relPath), nil

@@ -46,6 +46,8 @@ type fakeVision struct {
 	reply    func(pages []int, call int) string // nil = well-formed marker reply
 	status   func(call int) int                 // nil = 200
 	lastBody map[string]any
+	finish   func(pages []int, maxTokens int) string // finish_reason; nil = "stop"
+	maxToks  []int
 }
 
 func (f *fakeVision) handler(t *testing.T) http.Handler {
@@ -100,6 +102,8 @@ func (f *fakeVision) handler(t *testing.T) http.Handler {
 			f.maxInfl = f.infl
 		}
 		f.lastBody = raw
+		mt, _ := raw["max_tokens"].(float64)
+		f.maxToks = append(f.maxToks, int(mt))
 		f.mu.Unlock()
 		defer func() { f.mu.Lock(); f.infl--; f.mu.Unlock() }()
 		time.Sleep(5 * time.Millisecond)
@@ -116,8 +120,12 @@ func (f *fakeVision) handler(t *testing.T) http.Handler {
 		} else {
 			content = wellFormed(pages)
 		}
+		reason := "stop"
+		if f.finish != nil {
+			reason = f.finish(pages, int(mt))
+		}
 		_ = json.NewEncoder(w).Encode(map[string]any{
-			"choices": []any{map[string]any{"message": map[string]any{"content": content}}},
+			"choices": []any{map[string]any{"message": map[string]any{"content": content}, "finish_reason": reason}},
 		})
 	})
 }
@@ -356,5 +364,85 @@ func TestConfigURL(t *testing.T) {
 	}
 	if (Config{BaseURL: "http://x"}).Enabled() || !(Config{BaseURL: "http://x", Model: "m"}).Enabled() {
 		t.Error("Enabled() wrong")
+	}
+}
+
+func TestTruncatedReplyIsNeverStoredAsComplete(t *testing.T) {
+	// A multi-page reply cut off at max_tokens still has valid-looking markers for the pages it
+	// reached; it must be retried page by page with a bigger budget, not accepted.
+	f := &fakeVision{finish: func(pages []int, maxTokens int) string {
+		if len(pages) > 1 {
+			return "length"
+		}
+		return "stop"
+	}}
+	cache := &memCache{}
+	c := newConv(t, f, 3, 1, cache)
+	out, err := c.ConvertPages(context.Background(), "sha", "", 3, loader, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if out[2] != pageText(3) || fmt.Sprint(f.calls) != "[[1 2 3] [1] [2] [3]]" {
+		t.Errorf("calls=%v out=%q", f.calls, out)
+	}
+	if f.maxToks[1] <= f.maxToks[0]/3 {
+		t.Errorf("single-page retry should have its own budget: %v", f.maxToks)
+	}
+
+	// A single page truncated even at the largest budget fails and is not cached.
+	f2 := &fakeVision{finish: func([]int, int) string { return "length" }}
+	cache2 := &memCache{}
+	c2 := newConv(t, f2, 5, 1, cache2)
+	if _, err := c2.ConvertPages(context.Background(), "sha", "", 1, loader, nil); err == nil || !strings.Contains(err.Error(), "truncated") {
+		t.Fatalf("err = %v, want a truncation error", err)
+	}
+	if len(cache2.m) != 0 {
+		t.Errorf("truncated page was cached: %v", cache2.m)
+	}
+	if len(f2.maxToks) != 2 || f2.maxToks[1] != maxTokensCap {
+		t.Errorf("budgets tried = %v, want escalation to %d", f2.maxToks, maxTokensCap)
+	}
+	// Truncated once, complete at the larger budget: accepted.
+	f3 := &fakeVision{finish: func(_ []int, mt int) string {
+		if mt < maxTokensCap {
+			return "length"
+		}
+		return "stop"
+	}}
+	c3 := newConv(t, f3, 5, 1, nil)
+	if out, err := c3.ConvertPages(context.Background(), "", "", 1, loader, nil); err != nil || out[0] != pageText(1) {
+		t.Fatalf("out=%q err=%v", out, err)
+	}
+}
+
+func TestCleanSinglePageOnlyStripsExactMarker(t *testing.T) {
+	if got := CleanSinglePage("# Page 7\n\nbody", 7); got != "# Page 7\n\nbody" {
+		t.Errorf("real heading dropped: %q", got)
+	}
+	if got := CleanSinglePage("Page 3\nbody", 3); got != "Page 3\nbody" {
+		t.Errorf("plain text dropped: %q", got)
+	}
+	if got := CleanSinglePage("<<<PAGE 7>>>\nbody", 7); got != "body" {
+		t.Errorf("exact marker kept: %q", got)
+	}
+}
+
+func TestConvertPagesByContentKeysOnImageBytes(t *testing.T) {
+	f := &fakeVision{}
+	cache := &memCache{}
+	c := newConv(t, f, 5, 1, cache)
+	if _, err := c.ConvertPagesByContent(context.Background(), "room1", 3, loader, nil); err != nil {
+		t.Fatal(err)
+	}
+	n := len(f.calls)
+	// Same images again (a different PDF, same room): cache hit, whatever the document or index.
+	shifted := func(i int) ([]byte, string, error) { return loader(2 - i) }
+	out, err := c.ConvertPagesByContent(context.Background(), "room1", 3, shifted, nil)
+	if err != nil || len(f.calls) != n || out[0] != pageText(3) {
+		t.Errorf("content-keyed cache miss: calls %d -> %d out=%q err=%v", n, len(f.calls), out, err)
+	}
+	// Another room never sees them; nor does a different image.
+	if _, err := c.ConvertPagesByContent(context.Background(), "room2", 1, loader, nil); err != nil || len(f.calls) != n+1 {
+		t.Errorf("other room should miss the cache")
 	}
 }

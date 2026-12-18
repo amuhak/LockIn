@@ -4,6 +4,9 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"image"
+	_ "image/jpeg"
+	_ "image/png"
 	"io"
 	"os"
 	"path/filepath"
@@ -15,24 +18,34 @@ import (
 const (
 	// MaxPageImageBytes caps one rasterized PDF page image.
 	MaxPageImageBytes = 8 << 20
-	// MaxPageImagesBytes caps all stored page images of one PDF (they live on disk, not in RAM).
-	MaxPageImagesBytes = 1 << 30
+	// DefaultMaxPageImagesBytes caps all stored page images of one PDF (they live on disk, not
+	// in RAM).
+	DefaultMaxPageImagesBytes = 1 << 30
 )
 
-// PageImageMIME sniffs a page image's type from its leading bytes ("" if not PNG/JPEG/WebP).
+// MaxPageImagesBytes is the per-PDF page-image cap (a variable so tests can shrink it).
+var MaxPageImagesBytes int64 = DefaultMaxPageImagesBytes
+
+// Page image sanity limits. Real rasterized pages are far from both ends.
+const (
+	minPageImageBytes  = 64
+	minPageImageSide   = 8
+	maxPageImageSide   = 16384
+	maxPageImagePixels = 64 << 20
+)
+
+// PageImageMIME sniffs a page image's type from its leading bytes ("" if not PNG or JPEG).
 func PageImageMIME(head []byte) string {
 	switch {
 	case bytes.HasPrefix(head, []byte("\x89PNG\r\n\x1a\n")):
 		return "image/png"
 	case bytes.HasPrefix(head, []byte("\xff\xd8\xff")):
 		return "image/jpeg"
-	case len(head) >= 12 && bytes.Equal(head[:4], []byte("RIFF")) && bytes.Equal(head[8:12], []byte("WEBP")):
-		return "image/webp"
 	}
 	return ""
 }
 
-var pageExt = map[string]string{"image/png": ".png", "image/jpeg": ".jpg", "image/webp": ".webp"}
+var pageExt = map[string]string{"image/png": ".png", "image/jpeg": ".jpg"}
 
 func (s *Store) pagesDir(roomID, sourceID string) (string, error) {
 	absRoot, err := s.resolvedRoot()
@@ -52,51 +65,179 @@ func (s *Store) pagesDir(roomID, sourceID string) (string, error) {
 
 func pageBase(idx int) string { return fmt.Sprintf("%05d", idx) }
 
-// SavePage streams page idx (1-based) of a PDF's rasterized pages to disk, replacing any earlier
-// copy. The image type is sniffed from the content; at most MaxPageImageBytes are accepted.
-// It returns the stored size and the MIME type.
-func (s *Store) SavePage(roomID, sourceID string, idx int, r io.Reader) (int64, string, error) {
-	if idx < 1 {
-		return 0, "", errors.New("page index must be >= 1")
-	}
+// StagedPage is a validated page image written to a temp file, waiting to be committed.
+type StagedPage struct {
+	Path string
+	Size int64
+	MIME string
+	dir  string
+}
+
+// ErrBadPageImage marks an upload that is not a plausible PNG/JPEG page.
+var ErrBadPageImage = errors.New("invalid page image")
+
+// StagePage streams one page image from r into a temp file next to the stored pages and checks
+// it: PNG or JPEG magic, at least minPageImageBytes, at most MaxPageImageBytes, and a header
+// that decodes to sane dimensions. Nothing is visible to PagesPresent until CommitPage.
+func (s *Store) StagePage(roomID, sourceID string, r io.Reader) (*StagedPage, error) {
 	dir, err := s.pagesDir(roomID, sourceID)
 	if err != nil {
-		return 0, "", err
+		return nil, err
 	}
-	if err := os.MkdirAll(dir, 0o755); err != nil {
-		return 0, "", fmt.Errorf("create pages dir: %w", err)
-	}
-	head := make([]byte, 16)
-	n, err := io.ReadFull(r, head)
-	if err != nil && !errors.Is(err, io.ErrUnexpectedEOF) && !errors.Is(err, io.EOF) {
-		return 0, "", err
-	}
-	head = head[:n]
-	mime := PageImageMIME(head)
-	if mime == "" {
-		return 0, "", errors.New("page image must be PNG, JPEG or WebP")
-	}
-	tmp, err := os.CreateTemp(dir, ".tmp-*")
+	var tmp *os.File
+	err = retryENOENT(func() error {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			return err
+		}
+		f, err := os.CreateTemp(dir, ".tmp-*")
+		tmp = f
+		return err
+	})
 	if err != nil {
-		return 0, "", err
+		return nil, fmt.Errorf("create pages dir: %w", err)
 	}
-	tmpName := tmp.Name()
-	defer func() { _ = os.Remove(tmpName) }()
-	size, err := io.Copy(tmp, io.LimitReader(io.MultiReader(bytes.NewReader(head), r), MaxPageImageBytes+1))
-	if cerr := tmp.Close(); err == nil {
-		err = cerr
+	name := tmp.Name()
+	fail := func(err error) (*StagedPage, error) {
+		_ = tmp.Close()
+		_ = os.Remove(name)
+		return nil, err
 	}
+	size, err := io.Copy(tmp, io.LimitReader(r, MaxPageImageBytes+1))
 	if err != nil {
-		return 0, "", err
+		return fail(err)
 	}
 	if size > MaxPageImageBytes {
-		return 0, "", fmt.Errorf("page image exceeds %d MiB", MaxPageImageBytes>>20)
+		return fail(fmt.Errorf("page image exceeds %d MiB", MaxPageImageBytes>>20))
 	}
-	s.removePageFiles(dir, idx)
-	if err := os.Rename(tmpName, filepath.Join(dir, pageBase(idx)+pageExt[mime])); err != nil {
+	if size < minPageImageBytes {
+		return fail(fmt.Errorf("%w: only %d bytes", ErrBadPageImage, size))
+	}
+	head := make([]byte, 16)
+	if _, err := tmp.ReadAt(head, 0); err != nil {
+		return fail(fmt.Errorf("%w: %v", ErrBadPageImage, err))
+	}
+	mime := PageImageMIME(head)
+	if mime == "" {
+		return fail(fmt.Errorf("%w: must be PNG or JPEG", ErrBadPageImage))
+	}
+	cfg, _, err := image.DecodeConfig(io.NewSectionReader(tmp, 0, size))
+	if err != nil {
+		return fail(fmt.Errorf("%w: unreadable header: %v", ErrBadPageImage, err))
+	}
+	if cfg.Width < minPageImageSide || cfg.Height < minPageImageSide || cfg.Width > maxPageImageSide ||
+		cfg.Height > maxPageImageSide || cfg.Width*cfg.Height > maxPageImagePixels {
+		return fail(fmt.Errorf("%w: %dx%d pixels", ErrBadPageImage, cfg.Width, cfg.Height))
+	}
+	if err := tmp.Close(); err != nil {
+		return fail(err)
+	}
+	return &StagedPage{Path: name, Size: size, MIME: mime, dir: dir}, nil
+}
+
+// Discard removes a staged page that will not be committed (and the pages dir if it is empty).
+func (p *StagedPage) Discard() {
+	_ = os.Remove(p.Path)
+	_ = os.Remove(p.dir) // only succeeds when nothing else is stored
+}
+
+// PageSize returns the stored size of page idx (1-based), 0 if absent.
+func (s *Store) PageSize(roomID, sourceID string, idx int) int64 {
+	dir, err := s.pagesDir(roomID, sourceID)
+	if err != nil {
+		return 0
+	}
+	for _, ext := range pageExt {
+		if info, err := os.Stat(filepath.Join(dir, pageBase(idx)+ext)); err == nil {
+			return info.Size()
+		}
+	}
+	return 0
+}
+
+// CommitPage moves a staged page into place as page idx (1-based), replacing any earlier copy.
+func (s *Store) CommitPage(p *StagedPage, idx int) error {
+	if idx < 1 {
+		p.Discard()
+		return errors.New("page index must be >= 1")
+	}
+	s.removePageFiles(p.dir, idx)
+	if err := os.Rename(p.Path, filepath.Join(p.dir, pageBase(idx)+pageExt[p.MIME])); err != nil {
+		_ = os.Remove(p.Path)
+		return err
+	}
+	return nil
+}
+
+// SavePage stages and commits page idx in one step, returning the stored size and MIME type.
+func (s *Store) SavePage(roomID, sourceID string, idx int, r io.Reader) (int64, string, error) {
+	p, err := s.StagePage(roomID, sourceID, r)
+	if err != nil {
 		return 0, "", err
 	}
-	return size, mime, nil
+	if err := s.CommitPage(p, idx); err != nil {
+		return 0, "", err
+	}
+	return p.Size, p.MIME, nil
+}
+
+// PagesDirEntry names a stored page-image directory.
+type PagesDirEntry struct{ RoomID, SourceID string }
+
+// ListPagesDirs returns every page-image directory under the store root.
+func (s *Store) ListPagesDirs() []PagesDirEntry {
+	absRoot, err := s.resolvedRoot()
+	if err != nil {
+		return nil
+	}
+	var out []PagesDirEntry
+	rooms, err := os.ReadDir(absRoot)
+	if err != nil {
+		return nil
+	}
+	for _, r := range rooms {
+		if !r.IsDir() {
+			continue
+		}
+		subs, err := os.ReadDir(filepath.Join(absRoot, r.Name()))
+		if err != nil {
+			continue
+		}
+		for _, d := range subs {
+			if d.IsDir() && strings.HasSuffix(d.Name(), "_pages") {
+				out = append(out, PagesDirEntry{RoomID: r.Name(), SourceID: strings.TrimSuffix(d.Name(), "_pages")})
+			}
+		}
+	}
+	return out
+}
+
+// ListRoomDirs returns the names of the room directories under the store root.
+func (s *Store) ListRoomDirs() []string {
+	absRoot, err := s.resolvedRoot()
+	if err != nil {
+		return nil
+	}
+	var out []string
+	entries, err := os.ReadDir(absRoot)
+	if err != nil {
+		return nil
+	}
+	for _, e := range entries {
+		if e.IsDir() {
+			out = append(out, e.Name())
+		}
+	}
+	return out
+}
+
+// retryENOENT runs fn, once more if it failed because a directory it relied on was pruned
+// underneath it (PruneRoomDir removes empty room dirs).
+func retryENOENT(fn func() error) error {
+	err := fn()
+	if err != nil && errors.Is(err, os.ErrNotExist) {
+		err = fn()
+	}
+	return err
 }
 
 func (s *Store) removePageFiles(dir string, idx int) {

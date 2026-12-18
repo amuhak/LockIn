@@ -2444,7 +2444,7 @@ func (d *DB) DeleteSource(roomID, sourceID string) error {
 // RoomStorageBytes returns the total byte size of all sources stored in roomID.
 func (d *DB) RoomStorageBytes(roomID string) (int64, error) {
 	var total int64
-	if err := d.sql.QueryRow(`SELECT COALESCE(SUM(byte_size), 0) FROM sources WHERE room_id = ?`, roomID).Scan(&total); err != nil {
+	if err := d.sql.QueryRow(`SELECT COALESCE(SUM(byte_size + pages_bytes), 0) FROM sources WHERE room_id = ?`, roomID).Scan(&total); err != nil {
 		return 0, fmt.Errorf("db.RoomStorageBytes: %w", err)
 	}
 	return total, nil
@@ -2678,6 +2678,7 @@ type SourceIndexState struct {
 	Error         string
 	ProgressDone  int
 	ProgressTotal int
+	PagesBytes    int64 // rasterized page images on disk (set by GetSourceIndexState only)
 }
 
 // SetSourceIndexStatus records a source's processing status (errMsg only for failures).

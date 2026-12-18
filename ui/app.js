@@ -973,6 +973,7 @@
 
   // Page rasters for the server's vision model: 144 DPI (72 x 2), capped so a poster-sized page
   // stays a sane image; PNG unless that is unusually large.
+  const PDF_MAX_VISION_PAGES = 2000;              // mirrors the server's page_count limit
   const PDF_RENDER_SCALE = 2;
   const PDF_RENDER_MAX_PX = 3200;
   const PDF_PAGE_BATCH_MAX_PAGES = 8;
@@ -3177,6 +3178,11 @@
         item.note = 'EXTRACTING PAGE ' + p + ' / ' + total;
         item.onChange();
       });
+      if (sendPageImages && pdf.totalPages > PDF_MAX_VISION_PAGES) {
+        // Past the server's page limit: keep today's text-layer-only upload.
+        sendPageImages = false;
+        warnings.push('OVER ' + PDF_MAX_VISION_PAGES + ' PAGES: USING THE PDF TEXT LAYER ONLY');
+      }
       if (sendPageImages) {
         // The vision model reads the page images; the text layer only serves search until then
         // (and may be empty for a scanned PDF).

@@ -41,6 +41,8 @@ func userPrompt(pageNums []int, multi bool) string {
 // (bold, headings, brackets, different bracket counts, "Page n" with or without angle brackets).
 var markerRe = regexp.MustCompile(`(?i)^[\s>*#_=\-<\[(]*page\s*[:#]?\s*(\d+)[\s>*#_=\-\]):.]*$`)
 
+var exactMarkerRe = regexp.MustCompile(`^\s*<<<\s*PAGE\s*\d+\s*>>>\s*$`)
+
 var thinkRe = regexp.MustCompile(`(?is)<think>.*?</think>`)
 
 // SplitPages splits a multi-page reply on its <<<PAGE n>>> markers. want lists the page numbers
@@ -114,10 +116,8 @@ func CleanSinglePage(reply string, pageNum int) string {
 	for len(lines) > 0 && strings.TrimSpace(lines[0]) == "" {
 		lines = lines[1:]
 	}
-	if len(lines) > 0 {
-		if m := markerRe.FindStringSubmatch(lines[0]); m != nil {
-			lines = lines[1:]
-		}
+	if len(lines) > 0 && exactMarkerRe.MatchString(lines[0]) {
+		lines = lines[1:] // only the literal <<<PAGE n>>> syntax: "# Page 7" may be real content
 	}
 	return strings.TrimSpace(strings.Join(lines, "\n"))
 }

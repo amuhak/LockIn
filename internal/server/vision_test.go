@@ -5,6 +5,8 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	"image"
+	"image/png"
 	"io"
 	"mime/multipart"
 	"net/http"
@@ -16,6 +18,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/amuhak/grind/internal/auth"
 	"github.com/amuhak/grind/internal/db"
@@ -24,9 +27,29 @@ import (
 	"github.com/amuhak/grind/internal/vision"
 )
 
-const pngMagic = "\x89PNG\r\n\x1a\n"
+// pngEnd is the tail of every PNG; test pages carry their label after it, where decoders ignore it.
+const pngEnd = "IEND\xaeB`\x82"
 
-// fakeVL is a fake OpenAI-compatible vision server. Each image's bytes are pngMagic+label; the
+var (
+	testPNGOnce sync.Once
+	testPNGData []byte
+)
+
+// pngLabel returns a real, decodable PNG with label appended after the IEND chunk.
+func pngLabel(label string) []byte {
+	testPNGOnce.Do(func() {
+		img := image.NewRGBA(image.Rect(0, 0, 32, 32))
+		for i := range img.Pix {
+			img.Pix[i] = byte(i*7 + i/13)
+		}
+		var buf bytes.Buffer
+		_ = png.Encode(&buf, img)
+		testPNGData = buf.Bytes()
+	})
+	return append(append([]byte(nil), testPNGData...), label...)
+}
+
+// fakeVL is a fake OpenAI-compatible vision server. Each image is a real PNG with its label after IEND; the
 // reply for a label is "# Heading <label>\n\nContent of <label> with $x^2$."
 type fakeVL struct {
 	mu      sync.Mutex
@@ -35,6 +58,11 @@ type fakeVL struct {
 	garble  bool       // multi-page replies come back without markers
 	srv     *httptest.Server
 	lastReq map[string]any
+
+	truncate bool          // finish_reason "length" on every reply
+	hold     chan struct{} // when set, requests wait here (or for the client to give up)
+	entered  chan struct{} // receives one value per request that reaches the handler
+	gaveUp   chan struct{} // receives one value per request whose client disconnected while held
 }
 
 func newFakeVL(t *testing.T) *fakeVL {
@@ -60,15 +88,29 @@ func newFakeVL(t *testing.T) *fakeVL {
 				if pm["type"] == "image_url" {
 					u := pm["image_url"].(map[string]any)["url"].(string)
 					dec, _ := base64.StdEncoding.DecodeString(strings.TrimPrefix(u[strings.Index(u, "base64,"):], "base64,"))
-					labels = append(labels, strings.TrimPrefix(string(dec), pngMagic))
+					labels = append(labels, string(dec[bytes.LastIndex(dec, []byte(pngEnd))+len(pngEnd):]))
 				}
 			}
 		}
 		f.mu.Lock()
 		f.calls = append(f.calls, labels)
-		fail, garble := f.fail, f.garble
+		fail, garble, truncate := f.fail, f.garble, f.truncate
+		hold, entered, gaveUp := f.hold, f.entered, f.gaveUp
 		f.lastReq = req
 		f.mu.Unlock()
+		if entered != nil {
+			entered <- struct{}{}
+		}
+		if hold != nil {
+			select {
+			case <-hold:
+			case <-r.Context().Done():
+				if gaveUp != nil {
+					gaveUp <- struct{}{}
+				}
+				return
+			}
+		}
 		if fail {
 			http.Error(w, "down", http.StatusInternalServerError)
 			return
@@ -84,7 +126,11 @@ func newFakeVL(t *testing.T) *fakeVL {
 				fmt.Fprintf(&out, "<<<PAGE %s>>>\n%s\n\n", nums[i], text)
 			}
 		}
-		_ = json.NewEncoder(w).Encode(map[string]any{"choices": []any{map[string]any{"message": map[string]any{"content": out.String()}}}})
+		reason := "stop"
+		if truncate {
+			reason = "length"
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"choices": []any{map[string]any{"message": map[string]any{"content": out.String()}, "finish_reason": reason}}})
 	}))
 	t.Cleanup(f.srv.Close)
 	return f
@@ -153,7 +199,7 @@ func newVisionEnv(t *testing.T, fake *fakeVL, pagesPerCall int) *visionEnv {
 func (e *visionEnv) newServer(t *testing.T, fake *fakeVL, pagesPerCall int) *Server {
 	opts := Options{Hosted: true, Library: e.store}
 	if fake != nil {
-		opts.Vision = vision.Config{BaseURL: fake.srv.URL, Model: "fake-vl", PagesPerCall: pagesPerCall, Concurrency: 1}
+		opts.Vision = vision.Config{BaseURL: fake.srv.URL, Model: "fake-vl", PagesPerCall: pagesPerCall, Concurrency: 1, RetryBase: time.Millisecond}
 	}
 	srv, err := NewMulti(e.db, e.authMgr, e.mgr, opts)
 	if err != nil {
@@ -233,8 +279,6 @@ func (e *visionEnv) storedFiles(t *testing.T) []string {
 	})
 	return out
 }
-
-func pngLabel(label string) []byte { return []byte(pngMagic + label) }
 
 func TestVisionImageConvertsInBackgroundAndDeletesOriginal(t *testing.T) {
 	fake := newFakeVL(t)
@@ -529,8 +573,20 @@ func TestVisionFailureKeepsOriginalAndFallsBackToTextLayer(t *testing.T) {
 	if pdf.IndexStatus != "ready" || pdf.ChunkCount == 0 {
 		t.Errorf("PDF should fall back to its text layer: %+v", pdf)
 	}
-	if !strings.Contains(e.markdown(t, id), "surviving text layer") {
+	md := e.markdown(t, id)
+	if !strings.Contains(md, "surviving text layer") {
 		t.Error("text layer Markdown lost")
+	}
+	// The text layer is the content now: the PDF and its page images are deleted and the
+	// source is counted by the Markdown, not by the PDF it no longer holds.
+	if files := e.storedFiles(t); len(files) != 1 { // only the failed image remains
+		t.Errorf("stored files = %v", files)
+	}
+	if pdf.ByteSize != int64(len(md)) {
+		t.Errorf("fallback byte_size = %d, want %d", pdf.ByteSize, len(md))
+	}
+	if src, _ := e.db.GetSource(e.roomID, id); src.StoragePath != "" {
+		t.Errorf("storage_path = %q after fallback, want empty", src.StoragePath)
 	}
 }
 
@@ -608,8 +664,13 @@ func TestVisionResumeSettlesInterruptedPDFUpload(t *testing.T) {
 	if s.IndexStatus != "ready" || s.ChunkCount == 0 || fake.callCount() != 0 {
 		t.Errorf("interrupted upload should settle on the text layer: %+v calls=%d", s, fake.callCount())
 	}
-	if files := e.storedFiles(t); len(files) != 1 { // the PDF itself; partial page images are gone
+	// The text layer is now the content: the PDF and the partial page images are both gone, and
+	// byte_size is the Markdown size.
+	if files := e.storedFiles(t); len(files) != 0 {
 		t.Errorf("stored files = %v", files)
+	}
+	if md := e.markdown(t, id); s.ByteSize != int64(len(md)) {
+		t.Errorf("byte_size = %d, want Markdown size %d", s.ByteSize, len(md))
 	}
 
 	// A fully uploaded but unconverted PDF is resumed.

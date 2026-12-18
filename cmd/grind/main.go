@@ -525,6 +525,7 @@ func runServe(args []string) error {
 	if err != nil {
 		return fmt.Errorf("init http server: %w", err)
 	}
+	defer srv.Close() // stop background vision conversions on shutdown
 
 	addr := fmt.Sprintf("%s:%d", cfg.Bind, cfg.Port)
 	httpSrv := &http.Server{

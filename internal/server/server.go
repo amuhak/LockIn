@@ -152,6 +152,9 @@ type Server struct {
 	libStore     *library.Store
 	visionConv   *vision.Converter // nil when no vision model is configured
 	convQ        *convertQueue
+	conv         convState
+	baseCtx      context.Context // parent of every conversion job; cancelled by Close
+	baseCancel   context.CancelFunc
 	opts         Options
 	mux          *http.ServeMux
 	assets       map[string]cachedAsset
@@ -235,6 +238,7 @@ func newServer(database *db.DB, authMgr *auth.Manager, mgr *room.Manager, defaul
 		version:      ver,
 	}
 
+	s.baseCtx, s.baseCancel = context.WithCancel(context.Background())
 	if opts.Vision.Enabled() {
 		vcfg := opts.Vision
 		if vcfg.Logf == nil {
@@ -1136,8 +1140,9 @@ func (s *Server) handleDeleteRoom(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	for i := range sources {
-		s.deleteOriginals(&sources[i])
+		s.forgetSource(&sources[i])
 	}
+	s.db.DeleteVisionCacheForRoom(roomID)
 	writeJSON(w, r, http.StatusOK, map[string]any{"ok": true})
 }
 
@@ -2190,6 +2195,14 @@ func (s *Server) ingestSource(ctx context.Context, in sourceIngest) (*ingestResu
 	conv, err := library.Convert(ctx, in.name, data, in.clientPages, library.ExtractionConfig{ExtractorCmd: s.opts.ExtractorCmd})
 	// A PDF whose pages arrive as images needs no text layer: scanned PDFs are the point.
 	pagesMode := in.pageCount > 0 && s.visionConv != nil && library.IsPDFName(in.name)
+	if pagesMode {
+		if in.pageCount > maxPDFPages {
+			return nil, &ingestError{http.StatusBadRequest, library.SkipExtractFailed, fmt.Sprintf("page_count %d exceeds the %d page limit", in.pageCount, maxPDFPages)}
+		}
+		if !bytes.HasPrefix(data, []byte("%PDF-")) {
+			return nil, &ingestError{http.StatusBadRequest, library.SkipExtractFailed, "file is not a PDF (missing %PDF- header)"}
+		}
+	}
 	if err != nil {
 		if !pagesMode {
 			code := library.SkipExtractFailed
@@ -2201,16 +2214,23 @@ func (s *Server) ingestSource(ctx context.Context, in sourceIngest) (*ingestResu
 		conv = &library.Conversion{Kind: library.KindPDF}
 	}
 
-	// What is stored: Markdown (text, PDF text layer) or, until a vision model reads it, the
-	// original image. Only unconverted originals count by their raw size.
+	// What is stored: Markdown for text kinds, otherwise the original. An original on disk
+	// counts by its raw size (a failed or pending vision conversion is never free); once a
+	// conversion succeeds ReplaceSourceContent shrinks byte_size to the Markdown.
 	async := (conv.Kind == library.KindImage && s.visionConv != nil) || pagesMode
 	keepOriginal := conv.Kind != library.KindText
 	byteSize := int64(len(conv.Markdown))
-	switch {
-	case async:
-		byteSize = int64(len(conv.Markdown))
-	case keepOriginal: // no vision model: today's behaviour, the original is what is stored
+	if keepOriginal {
 		byteSize = int64(len(data))
+	}
+	if async {
+		n, err := s.db.CountConvertingSources(in.roomID)
+		if err != nil {
+			return nil, &ingestError{http.StatusInternalServerError, "", err.Error()}
+		}
+		if n >= maxConvertingPerRoom {
+			return nil, &ingestError{http.StatusTooManyRequests, library.SkipOverQuota, fmt.Sprintf("too many files are converting in this room (max %d); wait for some to finish", maxConvertingPerRoom)}
+		}
 	}
 
 	if s.opts.Hosted {
@@ -2218,7 +2238,7 @@ func (s *Server) ingestSource(ctx context.Context, in sourceIngest) (*ingestResu
 		if err != nil {
 			return nil, &ingestError{http.StatusInternalServerError, "", err.Error()}
 		}
-		if usedBytes+byteSize > library.MaxRoomQuotaBytes || (async && usedBytes >= library.MaxRoomQuotaBytes) {
+		if usedBytes+byteSize > library.MaxRoomQuotaBytes {
 			return nil, &ingestError{http.StatusRequestEntityTooLarge, library.SkipOverQuota, "room storage quota (100 MiB) exceeded"}
 		}
 	}
@@ -2381,7 +2401,7 @@ func (s *Server) handleZipUpload(w http.ResponseWriter, r *http.Request, hub *ro
 			if derr := s.db.DeleteSource(up.roomID, src.ID); derr != nil {
 				log.Printf("grind: zip rollback: delete source %s in room %s: %v", src.ID, up.roomID, derr)
 			}
-			s.deleteOriginals(&src)
+			s.forgetSource(&src)
 		}
 		status := http.StatusInternalServerError
 		var zerr *library.ZipError
@@ -2567,7 +2587,7 @@ func (s *Server) handleDeleteSource(w http.ResponseWriter, r *http.Request) {
 		writeErrorJSON(w, r, http.StatusInternalServerError, err.Error())
 		return
 	}
-	s.deleteOriginals(src)
+	s.forgetSource(src)
 	writeJSON(w, r, http.StatusOK, map[string]any{"ok": true})
 }
 
@@ -2730,7 +2750,7 @@ func (s *Server) startSourceIndexing(roomID, brainMode, sourceID, filename strin
 	go func() {
 		if err := s.opts.LLM.IndexSource(context.Background(), roomID, sourceID); err != nil {
 			log.Printf("grind: skill indexing for source %s (%s) in room %s failed: %v", sourceID, filename, roomID, err)
-			_ = s.db.SetSourceIndexStatus(sourceID, db.SourceIndexFailed, err.Error())
+			_ = s.db.SetSourceIndexStatus(sourceID, db.SourceIndexFailed, "skill indexing failed; see the server log")
 			return
 		}
 		_ = s.db.SetSourceIndexStatus(sourceID, db.SourceIndexReady, "")

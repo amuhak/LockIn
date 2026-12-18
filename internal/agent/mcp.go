@@ -396,7 +396,7 @@ func (s *mcpServer) callTool(ctx context.Context, name string, rawArgs json.RawM
 		case "text":
 			target += "?format=text"
 		case "raw":
-			// Raw download omits ?format=text.
+			target += "?format=raw"
 		default:
 			return newToolErrorResult(`format must be "text" or "raw"`), nil
 		}
