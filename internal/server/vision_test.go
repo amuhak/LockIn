@@ -705,3 +705,46 @@ func TestVisionAgentRoomGetsMarkdownAfterConversion(t *testing.T) {
 		t.Errorf("original kept in an agent room: %v", e.storedFiles(t))
 	}
 }
+
+func TestVisionAbortedAndStalledPDFUploadsSettleOnTextLayer(t *testing.T) {
+	fake := newFakeVL(t)
+	e := newVisionEnv(t, fake, 5)
+	layer := func(txt string) map[string]string {
+		return map[string]string{"page_count": "6", "extracted_pages": `[{"page":1,"text":"` + txt + `"}]`}
+	}
+
+	// The browser reports it gave up.
+	_, d1 := e.upload(t, "abort.pdf", []byte("%PDF-1.4 abort"), layer("aborted text layer"))
+	var body bytes.Buffer
+	mw := multipart.NewWriter(&body)
+	_ = mw.WriteField("abort", "1")
+	_ = mw.Close()
+	req, _ := http.NewRequest("POST", e.base+"/sources/"+d1["id"].(string)+"/pages", &body)
+	req.Header.Set("Content-Type", mw.FormDataContentType())
+	resp, err := e.owner.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("abort: %d", resp.StatusCode)
+	}
+	if s := e.source(t, "abort.pdf"); s.IndexStatus != "ready" || s.ChunkCount == 0 || s.ProgressTotal != 0 {
+		t.Errorf("aborted PDF: %+v", s)
+	}
+
+	// The browser vanished: listing the sources settles the stalled upload.
+	e.upload(t, "stall.pdf", []byte("%PDF-1.4 stall"), layer("stalled text layer"))
+	if s := e.source(t, "stall.pdf"); s.IndexStatus != "converting" {
+		t.Fatalf("fresh upload should still be converting: %+v", s)
+	}
+	old := stalledUploadTimeout
+	stalledUploadTimeout = 0
+	defer func() { stalledUploadTimeout = old }()
+	if s := e.source(t, "stall.pdf"); s.IndexStatus != "ready" || s.ChunkCount == 0 {
+		t.Errorf("stalled PDF should settle on its text layer: %+v", s)
+	}
+	if fake.callCount() != 0 {
+		t.Error("no conversion should have run")
+	}
+}

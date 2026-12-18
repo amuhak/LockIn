@@ -2015,6 +2015,10 @@ func (s *Server) handleListSources(w http.ResponseWriter, r *http.Request) {
 	}
 
 	states, _ := s.db.SourceIndexStates(roomID)
+	s.settleStalledUploads(roomID, states)
+	if s.visionConv != nil {
+		states, _ = s.db.SourceIndexStates(roomID) // settling may have changed statuses
+	}
 	dtos := make([]sourceDTO, 0, len(sources))
 	for _, src := range sources {
 		chunks, _ := s.db.GetSourceChunks(src.ID)

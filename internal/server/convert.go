@@ -14,6 +14,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/amuhak/grind/internal/db"
 	"github.com/amuhak/grind/internal/library"
@@ -324,6 +325,7 @@ func (s *Server) handleUploadSourcePages(w http.ResponseWriter, r *http.Request)
 
 	next := 0
 	saved := 0
+	aborted := false
 	for {
 		part, err := mr.NextPart()
 		if err == io.EOF {
@@ -373,9 +375,17 @@ func (s *Server) handleUploadSourcePages(w http.ResponseWriter, r *http.Request)
 			storedBytes += size
 			saved++
 			next++
+		case "abort":
+			aborted = true
 		default:
 			_, _ = io.Copy(io.Discard, io.LimitReader(part, 1<<10))
 		}
+	}
+	if aborted {
+		// The browser gave up rasterizing: settle on the text layer instead of waiting forever.
+		s.fallbackToTextLayer(src, errors.New("the browser aborted the page upload"))
+		writeJSON(w, r, http.StatusOK, map[string]any{"aborted": true})
+		return
 	}
 
 	have, _, err := s.libStore.PagesPresent(roomID, sourceID)
@@ -434,6 +444,38 @@ func (s *Server) resumeConversions() {
 				continue
 			}
 			s.fallbackToTextLayer(src, errors.New("page upload or conversion was interrupted by a restart"))
+		}
+	}
+}
+
+// stalledUploadTimeout is how long a PDF may wait for its page images before it settles on its
+// text layer (the browser closed or lost its connection mid-upload).
+var stalledUploadTimeout = 10 * time.Minute
+
+// settleStalledUploads gives up on PDFs whose page upload stopped; run when a room's sources
+// are listed, so no background timer is needed.
+func (s *Server) settleStalledUploads(roomID string, states map[string]db.SourceIndexState) {
+	if s.visionConv == nil {
+		return
+	}
+	for id, st := range states {
+		if st.Status != db.SourceIndexConverting || st.ProgressTotal < 1 || s.convQ.isActive(id) {
+			continue
+		}
+		src, err := s.db.GetSource(roomID, id)
+		if err != nil || !library.IsPDFName(src.Filename) {
+			continue
+		}
+		if s.pagesComplete(roomID, id, st.ProgressTotal) {
+			s.queueConversion(jobPDF, roomID, id)
+			continue
+		}
+		last := time.Unix(src.CreatedAt, 0)
+		if t := s.libStore.PagesActivity(roomID, id); t.After(last) {
+			last = t
+		}
+		if time.Since(last) > stalledUploadTimeout {
+			s.fallbackToTextLayer(src, errors.New("page upload stalled"))
 		}
 	}
 }

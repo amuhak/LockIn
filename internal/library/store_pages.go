@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"time"
 )
 
 const (
@@ -152,6 +153,19 @@ func (s *Store) PagesPresent(roomID, sourceID string) (map[int]bool, int64, erro
 		}
 	}
 	return have, total, nil
+}
+
+// PagesActivity returns when page images were last added (zero if none are stored).
+func (s *Store) PagesActivity(roomID, sourceID string) time.Time {
+	dir, err := s.pagesDir(roomID, sourceID)
+	if err != nil {
+		return time.Time{}
+	}
+	info, err := os.Stat(dir)
+	if err != nil {
+		return time.Time{}
+	}
+	return info.ModTime()
 }
 
 // RemovePages deletes every stored page image of a source.
