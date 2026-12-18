@@ -276,6 +276,8 @@
 
     actionsActive: $('actions-active'),
     btnLockin: $('btn-lockin'),
+    lockinLabel: $('lockin-label'),
+    lockinKbd: $('lockin-kbd'),
     btnReveal: $('btn-reveal'),
     btnSkip: $('btn-skip'),
     btnChangeAnswer: $('btn-change-answer'),
@@ -430,6 +432,11 @@
     if (!dom.srLive || !msg) return;
     dom.srLive.textContent = '';
     setTimeout(() => { dom.srLive.textContent = String(msg); }, 60);
+  }
+
+  // Enum-ish values (short_answer, WAITING_FOR_Q) as display text.
+  function enumLabel(v) {
+    return String(v).replace(/_/g, ' ').toUpperCase();
   }
 
   function sourcesLabel(n) {
@@ -961,7 +968,9 @@
     const me = getMe();
     dom.sourcesGuestNote.textContent = me && String(me.role || '').toLowerCase() === 'guest'
       ? 'GUEST UPLOADS ARE DISABLED IN THIS ROOM.'
-      : 'UPLOADS ARE LIMITED TO THE HOST AND SIGNED-IN ACCOUNTS IN THIS ROOM.';
+      : (isHostedMode()
+        ? 'UPLOADS ARE LIMITED TO THE HOST AND SIGNED-IN ACCOUNTS IN THIS ROOM.'
+        : 'UPLOADS ARE LIMITED TO THE HOST IN THIS ROOM.');
     dom.btnImportPack.hidden = !host;
     dom.directiveInput.disabled = !steer;
     dom.directivePinBtn.disabled = !steer;
@@ -1045,7 +1054,7 @@
     }
     if (qType === 'short_answer') return 'SHORT ANSWER';
     if (qType === 'ordering') return 'ORDERING';
-    return qType.toUpperCase();
+    return enumLabel(qType);
   }
 
   function currentDraftPayload(q) {
@@ -1087,6 +1096,8 @@
   function syncLockInEnabled(q) {
     const phase = app.roomState && app.roomState.state ? String(app.roomState.state).toUpperCase() : '';
     dom.btnLockin.disabled = phase === 'GRADING' || app.lockedIn || !hasLockableDraft(q);
+    dom.lockinLabel.textContent = app.lockedIn ? 'LOCKED IN' : 'LOCK IN';
+    dom.lockinKbd.hidden = app.lockedIn;
   }
 
   function updateDraftStatusUI(q) {
@@ -1226,7 +1237,7 @@
         'POLICY: ' + String(rm.target_policy || 'weakest_active').toUpperCase(),
         rm.allow_guests === false ? 'AUTH ONLY' : 'GUESTS OK'
       ];
-      if (rm.state) parts.push('STATE: ' + String(rm.state).toUpperCase());
+      if (rm.state) parts.push('STATE: ' + enumLabel(rm.state));
       meta.textContent = parts.join(' // ');
 
       info.appendChild(title);
@@ -1436,12 +1447,12 @@
 
     if (q) {
       const seqLabel = qLabel(q.seq_num);
-      const qType = String(q.type || q.q_type || 'single').toUpperCase();
+      const qType = enumLabel(q.type || q.q_type || 'single');
       dom.stripSession.textContent = title.toUpperCase() + ' // ' + seqLabel + ' · ' + qType;
       const diffText = q.difficulty ? ('L' + q.difficulty) : '';
       dom.stripTopic.textContent = humanizeSkill(q) + (diffText ? ' · ' + diffText : '');
     } else {
-      dom.stripSession.textContent = title.toUpperCase() + ' // ' + phase;
+      dom.stripSession.textContent = title.toUpperCase() + ' // ' + enumLabel(phase);
       dom.stripTopic.textContent = roomName + ' // CONTROL SURFACE';
     }
 
@@ -1901,6 +1912,7 @@
     if (!Array.isArray(players) || players.length === 0) {
       dom.squadLockedCount.textContent = '0/0 LOCKED';
       dom.mobSquadCount.textContent = '0/0';
+      dom.mobSquadCount.hidden = !me;
       const note = document.createElement('div');
       note.className = 'rams-empty-note';
       note.textContent = 'NO ACTIVE PLAYERS';
@@ -1911,6 +1923,7 @@
       const countText = lockedPlayers.length + '/' + activePlayers.length;
       dom.squadLockedCount.textContent = countText + ' LOCKED';
       dom.mobSquadCount.textContent = countText;
+      dom.mobSquadCount.hidden = !me; // no squad count on the join gate
 
       players.forEach((p) => {
         const isIdle = Boolean(p.is_idle || p.idle);
@@ -1953,7 +1966,7 @@
     // Recent Log
     const history = (state && (state.history || state.recent_log)) || [];
     dom.recentList.textContent = '';
-    dom.recentCount.textContent = history.length + ' ITEMS';
+    dom.recentCount.textContent = history.length + (history.length === 1 ? ' ITEM' : ' ITEMS');
     if (!Array.isArray(history) || history.length === 0) {
       const note = document.createElement('div');
       note.className = 'rams-empty-note';
@@ -2135,7 +2148,7 @@
     const seqLabel = qLabel(q.seq_num);
     const qType = String(q.type || q.q_type || 'single').toLowerCase();
     const answerLocked = phase === 'REVEALED' || phase === 'GRADING' || app.lockedIn;
-    dom.qKicker.textContent = seqLabel + ' · ' + qType.toUpperCase() + (q.skill ? (' · ' + humanizeSkill(q).toUpperCase()) : '');
+    dom.qKicker.textContent = seqLabel + ' · ' + enumLabel(qType) + (q.skill ? (' · ' + humanizeSkill(q).toUpperCase()) : '');
     dom.qSpacedTag.hidden = !q.is_spaced_replay;
     dom.qGradingTag.hidden = phase !== 'GRADING';
     dom.qTitle.textContent = q.title || '';

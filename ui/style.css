@@ -1973,14 +1973,23 @@ code, pre {
   }
 
   .rams-act {
-    flex: 1;
-    padding: 14px 10px;
+    flex: 1 1 auto;
+    min-width: 0;
+    padding: 14px 6px;
     font-size: 11px;
+  }
+
+  /* Locked state is ~375px of labels: below that, wrap instead of clipping SKIP. */
+  @media (max-width: 380px) {
+    .rams-act {
+      white-space: normal;
+      text-align: center;
+    }
   }
 
   .rams-act.primary,
   .rams-act.ok-act {
-    flex: 1.4;
+    flex: 1.4 1 auto;
   }
 
   .rams-act-meta {
