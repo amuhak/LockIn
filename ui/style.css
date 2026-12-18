@@ -1359,10 +1359,17 @@ code, pre {
   flex-direction: column;
 }
 
+/* Centered hero that fills the viewport below the header and scales with it. */
 .rams-landing {
-  padding: 56px 30px 40px;
-  border-bottom: 1px solid var(--rule);
-  max-width: 880px;
+  box-sizing: border-box;
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  width: 100%;
+  max-width: 1180px;
+  min-height: calc(100dvh - 90px);
+  margin: 0 auto;
+  padding: clamp(40px, 7vh, 120px) clamp(18px, 4vw, 56px);
 }
 
 .rams-landing-kicker {
@@ -1371,17 +1378,18 @@ code, pre {
 }
 
 .rams-landing-title {
-  margin: 0 0 14px;
-  font-size: 34px;
+  margin: 0 0 clamp(14px, 1.6vw, 24px);
+  font-size: clamp(28px, 2.6vw + 12px, 64px);
   font-weight: 600;
   letter-spacing: -0.025em;
   line-height: 1.15;
+  text-wrap: balance;
 }
 
 .rams-landing-sub {
-  margin: 0 0 28px;
-  max-width: 640px;
-  font-size: 16px;
+  margin: 0 0 clamp(28px, 2.4vw, 44px);
+  max-width: 48ch;
+  font-size: clamp(16px, 0.45vw + 12px, 21px);
   line-height: 1.55;
   color: var(--fg-dim);
 }
@@ -1391,17 +1399,17 @@ code, pre {
   flex-wrap: wrap;
   align-items: center;
   gap: 14px 22px;
-  margin-bottom: 40px;
+  margin-bottom: clamp(40px, 4vw, 72px);
 }
 
 .rams-landing-btn {
-  min-height: 52px;
-  padding: 0 26px;
+  min-height: clamp(52px, 2vw + 24px, 64px);
+  padding: 0 clamp(26px, 1.6vw, 36px);
   background: var(--accent);
   color: #141413;
   border: 1px solid var(--accent);
   font-family: var(--font-mono);
-  font-size: 13px;
+  font-size: clamp(13px, 0.3vw + 9px, 16px);
   font-weight: 700;
   letter-spacing: 0.06em;
   cursor: pointer;
@@ -1417,10 +1425,36 @@ code, pre {
   background: none;
   border: none;
   color: var(--fg);
-  font-size: 14px;
+  font-size: clamp(14px, 0.3vw + 10px, 17px);
   text-decoration: underline;
   text-underline-offset: 3px;
   cursor: pointer;
+}
+
+/* Sign-up / log-in: a centered card instead of a strip pinned to the top-left. */
+#auth-panel {
+  box-sizing: border-box;
+  width: 100%;
+  max-width: 760px;
+  margin: clamp(24px, 10vh, 160px) auto 40px;
+  padding: clamp(24px, 3vw, 40px);
+  border: 1px solid var(--rule);
+}
+
+#auth-panel:last-child {
+  border-bottom: 1px solid var(--rule);
+}
+
+@media (max-width: 819px) {
+  #auth-panel {
+    margin: 0;
+    padding: 24px 18px;
+    border: none;
+  }
+
+  #auth-panel:last-child {
+    border-bottom: none;
+  }
 }
 
 .rams-auth-back {
@@ -1444,22 +1478,24 @@ code, pre {
   display: flex;
   flex-direction: column;
   gap: 8px;
-  padding: 16px 18px;
+  padding: clamp(16px, 1.4vw, 26px) clamp(18px, 1.5vw, 28px);
   border-right: 1px solid var(--rule);
   border-bottom: 1px solid var(--rule);
-  font-size: 14px;
+  font-size: clamp(14px, 0.3vw + 10px, 17px);
   line-height: 1.5;
   color: var(--fg-dim);
 }
 
 .rams-landing-foot {
   margin: 0;
-  font-size: 13px;
+  font-size: clamp(13px, 0.2vw + 10px, 15px);
   color: var(--fg-mute);
 }
 
 @media (max-width: 819px) {
   .rams-landing {
+    min-height: 0;
+    justify-content: flex-start;
     padding: 32px 18px 28px;
   }
 
