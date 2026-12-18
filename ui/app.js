@@ -3972,7 +3972,7 @@
       e.preventDefault();
       const name = dom.joinNameInput.value.trim();
       if (!name) {
-        setJoinError('Enter a display name (letters, numbers or spaces).');
+        setJoinError('Enter a display name (up to 40 characters).');
         dom.joinNameInput.focus();
         return;
       }
