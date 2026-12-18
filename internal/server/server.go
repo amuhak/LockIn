@@ -1340,8 +1340,23 @@ func (s *Server) handlePairClaim(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Rebind existing cookie session if present, otherwise issue a fresh cookie for targetUID.
-	if _, tokHash, err := s.auth.AuthenticateRequest(r); err == nil && tokHash != "" {
+	// Rebind an existing guest/device session if present, otherwise issue a fresh cookie for
+	// targetUID. Never rebind a signed-in account session: that would silently sign the browser
+	// out of its own account and into a room-scoped identity.
+	if cur, tokHash, err := s.auth.AuthenticateRequest(r); err == nil && tokHash != "" {
+		if !cur.IsGuest {
+			if _, scope, serr := s.db.GetUserAndScopeBySessionHash(tokHash, time.Now().Unix()); serr == nil && scope == "" {
+				if cur.ID != targetUID {
+					writeErrorJSON(w, r, http.StatusConflict, "this browser is signed in to another account; pair a different device or log out first")
+					return
+				}
+				// Already this account with a full session: nothing to pair.
+				hub.RefreshMember(targetUser)
+				snap := hub.Snapshot(targetUID)
+				writeJSON(w, r, http.StatusOK, map[string]any{"ok": true, "me": snap.Me, "room_state": snap})
+				return
+			}
+		}
 		if err := s.db.RebindSessionUser(tokHash, targetUID, roomID); err != nil {
 			if err := s.auth.IssueScopedDeviceCookie(w, r, targetUID, roomID, deviceSessionTTL); err != nil {
 				writeErrorJSON(w, r, http.StatusInternalServerError, err.Error())

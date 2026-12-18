@@ -104,3 +104,40 @@ func TestPairClaimIsRoomScoped(t *testing.T) {
 		t.Fatalf("owner /api/rooms: %d %s", r.StatusCode, raw)
 	}
 }
+
+// Claiming a code from a browser signed in to a different account must not silently replace that
+// account session; the same account claiming its own code keeps its full session.
+func TestPairClaimDoesNotHijackSignedInAccount(t *testing.T) {
+	srv, ts := newHostedTestServer(t)
+	owner := registerAccount(t, ts, "pairowner2")
+	other := registerAccount(t, ts, "pairother2")
+	room := newHostedRoom(t, srv, ts, owner, "Room", true)
+	if r, raw := doReq(t, owner, "POST", room.roomBase+"/join", `{}`, nil); r.StatusCode != http.StatusOK {
+		t.Fatalf("owner join: %d %s", r.StatusCode, raw)
+	}
+	newCode := func() string {
+		r, raw := doReq(t, owner, "POST", room.roomBase+"/pair/create", `{}`, nil)
+		if r.StatusCode != http.StatusOK {
+			t.Fatalf("pair/create: %d %s", r.StatusCode, raw)
+		}
+		var pc struct {
+			Code string `json:"code"`
+		}
+		_ = json.Unmarshal(raw, &pc)
+		return pc.Code
+	}
+
+	if r, raw := doReq(t, other, "POST", room.roomBase+"/pair/claim", map[string]string{"code": newCode()}, nil); r.StatusCode != http.StatusConflict {
+		t.Fatalf("claim from another signed-in account: want 409, got %d %s", r.StatusCode, raw)
+	}
+	if r, raw := doReq(t, other, "GET", ts.URL+"/api/auth/me", nil, nil); r.StatusCode != http.StatusOK {
+		t.Fatalf("other account lost its session: %d %s", r.StatusCode, raw)
+	}
+
+	if r, raw := doReq(t, owner, "POST", room.roomBase+"/pair/claim", map[string]string{"code": newCode()}, nil); r.StatusCode != http.StatusOK {
+		t.Fatalf("owner claiming own code: %d %s", r.StatusCode, raw)
+	}
+	if r, raw := doReq(t, owner, "GET", ts.URL+"/api/rooms", nil, nil); r.StatusCode != http.StatusOK {
+		t.Fatalf("owner session was downgraded to room scope: %d %s", r.StatusCode, raw)
+	}
+}

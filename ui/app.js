@@ -1238,10 +1238,15 @@
     }
   }
 
-  // A number (thousands commas allowed) or a simple fraction such as 3/4; denominator must be non-zero.
-  const NUMBER_PART_RE = /^(?=.*\d)[+-]?(\d{1,3}(,\d{3})+|\d*)(\.\d*)?$/;
+  // A number (thousands commas, scientific notation, a trailing unit like "5 m/s") or a simple
+  // fraction such as 3/4. Only a sanity check: the server does the authoritative parse.
+  const NUMBER_PART_RE = /^(?=[^eE]*\d)[+-]?(\d{1,3}(,\d{3})+|\d*)(\.\d*)?([eE][+-]?\d+)?$/;
+  const NUMBER_WITH_UNIT_RE = /^([+-]?[\d.,]+(?:[eE][+-]?\d+)?)\s*[A-Za-z%°µ][A-Za-z%°µ/^\d·*\s-]*$/;
   function isNumericEntry(raw) {
-    const parts = String(raw || '').trim().split('/').map((p) => p.trim());
+    const text = String(raw || '').trim();
+    const unit = text.match(NUMBER_WITH_UNIT_RE);
+    if (unit) return NUMBER_PART_RE.test(unit[1]);
+    const parts = text.split('/').map((p) => p.trim());
     if (parts.length > 2 || !parts.every((p) => NUMBER_PART_RE.test(p))) return false;
     return parts.length === 1 || Number(parts[1].replace(/,/g, '')) !== 0;
   }
@@ -1638,7 +1643,8 @@
     if (!next || next.charAt(0) !== '/' || next.indexOf('\\') !== -1) return null;
     try {
       const u = new URL(next, window.location.origin);
-      if (u.origin !== window.location.origin || u.pathname.charAt(0) !== '/') return null;
+      // The normalized path can still be protocol-relative ("/.//evil.com" -> "//evil.com").
+      if (u.origin !== window.location.origin || u.pathname.charAt(0) !== '/' || u.pathname.charAt(1) === '/') return null;
       if (u.pathname === window.location.pathname) return null; // would reload this page forever
       return u.pathname + u.search + u.hash;
     } catch (_) {
@@ -1649,7 +1655,7 @@
   function maybeRedirectNextAfterAuth() {
     const target = safeNextTarget();
     if (!target) return false;
-    window.location.replace(target);
+    window.location.replace(window.location.origin + target);
     return true;
   }
 
@@ -4004,6 +4010,8 @@
           body: { code }
         });
         closeAllPanels();
+        await fetchGlobalMeta().catch(() => {}); // a paired device is room-only: refresh header/DASHBOARD
+        renderHostedChrome();
         await bootstrapRoomState();
         if (typeof app.reconnectSse === 'function') app.reconnectSse();
         showToast('DEVICE PAIRED SUCCESSFULLY', 'ok');
@@ -4416,7 +4424,7 @@
   // After an SSE error: a cheap meta request tells a deleted room (404) from a network blip.
   function probeRoomAlive() {
     const now = Date.now();
-    if (app.roomGone || now - lastRoomProbe < 4000) return;
+    if (app.roomGone || app.authRequired || document.hidden || now - lastRoomProbe < 4000) return;
     lastRoomProbe = now;
     apiRequest('/meta').catch(() => { /* 404 is handled in requestJSON */ });
   }
