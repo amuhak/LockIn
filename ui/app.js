@@ -1274,8 +1274,13 @@
     const hosted = isHostedMode();
     const user = hosted && app.globalMeta.user ? app.globalMeta.user : null;
 
-    dom.btnOpenDashboard.hidden = !hosted;
-    dom.mobDashboardBtn.hidden = !hosted;
+    // On the dashboard itself the button only reloads the page (a visible flash), and it is
+    // the UTILITY cell's only visible button there, so hide the whole cell.
+    const onDashboard = hosted && !IS_ROOM_ROUTE;
+    dom.btnOpenDashboard.hidden = !hosted || onDashboard;
+    dom.mobDashboardBtn.hidden = !hosted || onDashboard;
+    const utilityCell = dom.btnOpenDashboard.closest('.rams-cell');
+    if (utilityCell) utilityCell.hidden = onDashboard;
 
     if (hosted && user) {
       dom.stripAccountCell.hidden = false;
