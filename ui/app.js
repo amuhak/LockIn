@@ -296,6 +296,7 @@
     lockinKbd: $('lockin-kbd'),
     btnReveal: $('btn-reveal'),
     btnSkip: $('btn-skip'),
+    btnAddTime: $('btn-add-time'),
     btnChangeAnswer: $('btn-change-answer'),
     actDraftMeta: $('act-draft-meta'),
 
@@ -2312,8 +2313,19 @@
     app.roomState = state;
     if (state) {
       const tr = state.timer_remaining !== undefined ? state.timer_remaining : state.timer_remaining_sec;
-      app.timerRemaining = (tr !== undefined && tr !== null) ? Number(tr) : null;
+      const next = (tr !== undefined && tr !== null) ? Number(tr) : null;
+      const qid = getQuestion(state) ? getQuestion(state).id : null;
+      if (next !== null && app.timerRemaining !== null && qid && qid === app.timerQid) {
+        // The clock only runs while ACTIVE; a paused room's timer stays put between syncs.
+        const elapsed = app.timerPhase === 'ACTIVE' ? Math.floor((Date.now() - (app.timerSyncedAt || Date.now())) / 1000) : 0;
+        const added = next - (app.timerRemaining - elapsed);
+        if (added >= 10) showToast('+' + Math.round(added / 5) * 5 + 'S ADDED TO THE CLOCK', 'ok');
+      }
+      app.timerRemaining = next;
+      app.timerQid = qid;
+      app.timerPhase = String(state.state || '').toUpperCase();
       app.timerSyncedAt = Date.now();
+      if (dom.btnAddTime) dom.btnAddTime.hidden = next === null;
     }
 
     dom.hostedView.hidden = true;
@@ -3300,6 +3312,17 @@
     }
   }
 
+  async function addTime() {
+    dom.btnAddTime.disabled = true;
+    try {
+      await apiRequest('/add-time', { method: 'POST', body: { seconds: 30 } });
+    } catch (err) {
+      showToast('COULDN\'T ADD TIME: ' + err.message, 'err');
+    } finally {
+      dom.btnAddTime.disabled = false;
+    }
+  }
+
   async function advanceNext(force) {
     try {
       await apiRequest('/next', {
@@ -4200,6 +4223,7 @@
     dom.btnLockin.addEventListener('click', lockInCurrent);
     dom.btnReveal.addEventListener('click', submitAndReveal);
     dom.btnSkip.addEventListener('click', skipQuestion);
+    dom.btnAddTime.addEventListener('click', addTime);
     dom.btnChangeAnswer.addEventListener('click', unlockCurrent);
     dom.btnVoteNext.addEventListener('click', () => advanceNext(false));
     dom.btnForceNext.addEventListener('click', () => advanceNext(true));

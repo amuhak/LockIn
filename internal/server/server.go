@@ -342,6 +342,7 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("POST /api/r/{id}/skip", s.handleSkip)
 	s.mux.HandleFunc("POST /api/r/{id}/vote-next", s.handleVoteNext)
 	s.mux.HandleFunc("POST /api/r/{id}/force-next", s.handleForceNext)
+	s.mux.HandleFunc("POST /api/r/{id}/add-time", s.handleAddTime)
 	s.mux.HandleFunc("POST /api/r/{id}/next", s.handleNext)
 	s.mux.HandleFunc("POST /api/r/{id}/self-grade", s.handleSelfGrade)
 	s.mux.HandleFunc("POST /api/r/{id}/fallback-api", s.handleFallbackAPI)
@@ -1609,6 +1610,38 @@ func (s *Server) handleForceNext(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, r, http.StatusOK, map[string]any{"ok": true})
+}
+
+// handleAddTime extends the current question's timer (default +30s). Any member may use it,
+// like force-next; the hub caps the total.
+func (s *Server) handleAddTime(w http.ResponseWriter, r *http.Request) {
+	_, hub, ok := s.resolveHub(w, r)
+	if !ok {
+		return
+	}
+	user, _, ok := s.requireRoomMemberOrOwner(w, r, hub)
+	if !ok {
+		return
+	}
+	var req struct {
+		Seconds int `json:"seconds"`
+	}
+	bodyBytes, err := io.ReadAll(io.LimitReader(r.Body, maxAPIBodyBytes))
+	if err == nil && len(bytes.TrimSpace(bodyBytes)) > 0 {
+		if err := json.Unmarshal(bodyBytes, &req); err != nil {
+			writeErrorJSON(w, r, http.StatusBadRequest, "invalid JSON body")
+			return
+		}
+	}
+	if req.Seconds == 0 {
+		req.Seconds = 30
+	}
+	rem, err := hub.AddTime(user.ID, req.Seconds)
+	if err != nil {
+		writeRoomErrJSON(w, r, err)
+		return
+	}
+	writeJSON(w, r, http.StatusOK, map[string]any{"ok": true, "timer_remaining": rem})
 }
 
 func (s *Server) handleNext(w http.ResponseWriter, r *http.Request) {
