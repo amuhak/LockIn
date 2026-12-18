@@ -878,11 +878,20 @@ code, pre {
   font-family: var(--font-mono);
   font-size: 11px;
   color: var(--fg-mute);
-  display: flex;
-  align-items: center;
+  display: block;
+  align-self: center;
   min-width: 0;
   overflow: hidden;
+  text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+/* Room beside the buttons (rail open) is ~93px at 820, ~273 at 1000; locked state
+   (CHANGE ANSWER) needs ~1100 for a multi-key draft, so hide the meta below that. */
+@media (min-width: 820px) and (max-width: 1099.98px) {
+  .rams-act-meta {
+    display: none;
+  }
 }
 
 /* ============================================================================

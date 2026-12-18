@@ -1026,9 +1026,20 @@
     return { question_id: q.id, selected: app.selectedKeys.slice() };
   }
 
+  // Action-bar meta: main text plus an optional key hint (dropped once locked; CSS hides it on narrow bars).
+  function setActMeta(main, hint) {
+    dom.actDraftMeta.textContent = main;
+    if (hint && !app.lockedIn) {
+      const h = document.createElement('span');
+      h.className = 'rams-act-hint';
+      h.textContent = ' // ' + hint;
+      dom.actDraftMeta.appendChild(h);
+    }
+  }
+
   function updateDraftStatusUI(q) {
     if (!q) {
-      dom.actDraftMeta.textContent = 'DRAFT: NONE';
+      setActMeta('DRAFT: NONE');
       return;
     }
     const qType = String(q.type || q.q_type || 'single').toLowerCase();
@@ -1036,17 +1047,17 @@
     if (qType === 'numeric') {
       const v = dom.numericInput.value.trim();
       dom.numericDraftStatus.textContent = (v ? 'DRAFT: ' + v : 'DRAFT: EMPTY') + lockTag;
-      dom.actDraftMeta.textContent = (v ? 'DRAFT: ' + v : 'DRAFT: EMPTY') + lockTag + ' // ENTER TO LOCK';
+      setActMeta((v ? 'DRAFT: ' + v : 'DRAFT: EMPTY') + lockTag, 'ENTER TO LOCK');
     } else if (qType === 'short_answer') {
       const len = dom.shortInput.value.trim().length;
       dom.shortDraftStatus.textContent = (len ? 'DRAFT: ' + len + ' CHARS' : 'DRAFT: EMPTY') + lockTag;
-      dom.actDraftMeta.textContent = (len ? 'DRAFT: ' + len + ' CHARS' : 'DRAFT: EMPTY') + lockTag;
+      setActMeta((len ? 'DRAFT: ' + len + ' CHARS' : 'DRAFT: EMPTY') + lockTag);
     } else if (qType === 'ordering') {
       const joined = app.orderingIDs.length ? app.orderingIDs.join(' -> ') : '--';
-      dom.actDraftMeta.textContent = 'ORDER: ' + joined + lockTag;
+      setActMeta('ORDER: ' + joined + lockTag);
     } else {
       const joined = app.selectedKeys.length ? app.selectedKeys.join(', ') : 'NONE';
-      dom.actDraftMeta.textContent = 'DRAFT: ' + joined + lockTag + ' // KEYS 1-5';
+      setActMeta('DRAFT: ' + joined + lockTag, 'KEYS 1-5');
     }
   }
 
