@@ -1826,3 +1826,35 @@ code, pre {
     padding-right: 14px;
   }
 }
+
+/* ---- a11y: keyboard focus + screen-reader-only text (#39) ---- */
+.sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  margin: -1px;
+  padding: 0;
+  overflow: hidden;
+  clip: rect(0 0 0 0);
+  white-space: nowrap;
+  border: 0;
+}
+
+input:focus-visible,
+textarea:focus-visible,
+select:focus-visible,
+button:focus-visible,
+a:focus-visible,
+[tabindex]:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
+}
+
+.rams-panel:focus,
+.rams-panel:focus-visible {
+  outline: none;
+}
+
+.rams-opt-who.rams-rank-flag {
+  font-weight: 600;
+}
