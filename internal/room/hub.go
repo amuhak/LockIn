@@ -1778,10 +1778,16 @@ func (h *Hub) SubmitGrades(qID int64, grades []GradeSubmissionInput) error {
 
 	// Late agent grades must not override (or double-count mastery on top of) a learner's self-grade.
 	selfGraded := make(map[string]bool)
+	// hadScore tracks submissions that already carry a score (from the reveal, an earlier grade
+	// call, or earlier in this one): re-grading them must replace, not stack on, the old mastery step.
+	hadScore := make(map[string]bool)
 	if subs, err := h.db.ListSubmissionsForQuestion(qID); err == nil {
 		for _, sub := range subs {
-			if sub.Score != nil && sub.Feedback != nil && *sub.Feedback == selfGradedFeedback {
-				selfGraded[sub.UserID] = true
+			if sub.Score != nil {
+				hadScore[sub.UserID] = true
+				if sub.Feedback != nil && *sub.Feedback == selfGradedFeedback {
+					selfGraded[sub.UserID] = true
+				}
 			}
 		}
 	}
@@ -1799,14 +1805,24 @@ func (h *Hub) SubmitGrades(qID int64, grades []GradeSubmissionInput) error {
 			}
 			return err
 		}
-		missNote := ""
-		if g.Score < 1.0 {
-			missNote = fmt.Sprintf("missed '%s'", qRow.Title)
+		if hadScore[uid] {
+			// Idempotent re-grade (#29): recompute mastery from the stored scores instead of
+			// applying a second EMA step for the same submission.
+			if err := h.db.RebuildUserSkillMastery(uid, h.cfg.RoomID, qRow.SkillKey); err != nil {
+				h.mu.Unlock()
+				return err
+			}
+		} else {
+			missNote := ""
+			if g.Score < 1.0 {
+				missNote = fmt.Sprintf("missed '%s'", qRow.Title)
+			}
+			if err := h.db.UpdateUserSkillMastery(uid, h.cfg.RoomID, qRow.SkillKey, g.Score, missNote); err != nil {
+				h.mu.Unlock()
+				return err
+			}
 		}
-		if err := h.db.UpdateUserSkillMastery(uid, h.cfg.RoomID, qRow.SkillKey, g.Score, missNote); err != nil {
-			h.mu.Unlock()
-			return err
-		}
+		hadScore[uid] = true
 		h.updateReviewScheduleLocked(qID, seq, qRow.IsSpacedReplay, qRow.SourceQuestionID, g.Score)
 	}
 
