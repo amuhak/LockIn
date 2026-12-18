@@ -114,6 +114,10 @@
     numericDraft: '',
     shortDraft: '',
     lockedIn: false,
+    panelOpener: null,
+    lastTimerAnnounce: '',
+    lastVerdictAnnounce: '',
+    histDetailId: null,
     disputePending: false,
     directiveRemaining: 5,
     tokenRevealed: false,
@@ -172,6 +176,7 @@
     toastBar: $('toast-bar'),
     toastMsg: $('toast-msg'),
     toastClose: $('toast-close'),
+    srLive: $('sr-live'),
 
     hostedView: $('hosted-view'),
     authPanel: $('auth-panel'),
@@ -272,6 +277,7 @@
     btnLockin: $('btn-lockin'),
     btnReveal: $('btn-reveal'),
     btnSkip: $('btn-skip'),
+    btnChangeAnswer: $('btn-change-answer'),
     actDraftMeta: $('act-draft-meta'),
 
     actionsRevealed: $('actions-revealed'),
@@ -358,6 +364,11 @@
     histDetailPrompt: $('hist-detail-prompt'),
     histDetailVisual: $('hist-detail-visual'),
     histDetailAnswer: $('hist-detail-answer'),
+    histDetailOptions: $('hist-detail-options'),
+    histDetailOrdering: $('hist-detail-ordering'),
+    histDetailMine: $('hist-detail-mine'),
+    histSelfGradeBar: $('hist-self-grade-bar'),
+    histSelfGradeGroup: $('hist-self-grade-group'),
     histDetailExplanation: $('hist-detail-explanation'),
     histDetailSource: $('hist-detail-source'),
     histDetailRevisions: $('hist-detail-revisions'),
@@ -413,8 +424,16 @@
   // --------------------------------------------------------------------------
   // Toast & Clipboard Helpers
   // --------------------------------------------------------------------------
+  // Always-rendered polite live region (toast/verdict/timer thresholds); clear first so repeats re-announce.
+  function announce(msg) {
+    if (!dom.srLive || !msg) return;
+    dom.srLive.textContent = '';
+    setTimeout(() => { dom.srLive.textContent = String(msg); }, 60);
+  }
+
   function showToast(msg, kind) {
     if (!msg) return;
+    announce(msg);
     dom.toastMsg.textContent = String(msg);
     dom.toastBar.className = 'rams-toast-bar' + (kind ? ' ' + kind : '');
     dom.toastBar.hidden = false;
@@ -649,6 +668,8 @@
         if (container.dataset.visualKey === renderKey) {
           const fallback = createPreScope('MERMAID DIAGRAM SOURCE', content);
           img.replaceWith(fallback);
+          const capEl = container.querySelector('.rams-fig-caption');
+          if (capEl) capEl.removeAttribute('aria-hidden');
         }
       });
 
@@ -664,6 +685,8 @@
           slot.textContent = '';
           slot.appendChild(createPreScope('MERMAID DIAGRAM SOURCE', content));
         }
+        const capEl = container.querySelector('.rams-fig-caption');
+        if (capEl) capEl.removeAttribute('aria-hidden');
       }
     }
   }
@@ -797,6 +820,9 @@
       const cap = document.createElement('div');
       cap.className = 'rams-fig-caption micro';
       cap.textContent = 'FIG // ' + String(visual.alt);
+      // svg/mermaid render an <img alt=visual.alt>; hide the visual caption from AT so alt isn't read twice.
+      // latex/pre have no img, so the caption is their only description and stays exposed.
+      if (vType === 'svg' || vType === 'mermaid') cap.setAttribute('aria-hidden', 'true');
       container.appendChild(cap);
     }
   }
@@ -822,6 +848,31 @@
     return Number.isInteger(num) ? String(num) + '.0' : num.toFixed(1);
   }
 
+  // One Q-number format everywhere, derived from seq_num.
+  function qLabel(seq) {
+    const n = Number(seq);
+    return n > 0 ? ('Q' + String(Math.floor(n)).padStart(3, '0')) : 'Q---';
+  }
+
+  // Skill display name when the server provides one, else title-case of the key (TCP_CONGESTION_CONTROL -> Tcp Congestion Control).
+  function humanizeSkill(q) {
+    if (!q) return 'General';
+    if (q.skill_display) return String(q.skill_display);
+    const key = String(q.skill || q.skill_key || '').trim();
+    if (!key) return 'General';
+    const stop = new Set(['and', 'of', 'the', 'for', 'to', 'in', 'on', 'by', 'or', 'vs', 'via', 'with']);
+    return key.replace(/[_\-\s]+/g, ' ').trim().toLowerCase().split(' ').map((w, i) => {
+      if (w.length <= 3 && !stop.has(w)) return w.toUpperCase(); // TCP, RTT, DNS
+      return (i > 0 && stop.has(w)) ? w : w.charAt(0).toUpperCase() + w.slice(1);
+    }).join(' ');
+  }
+
+  function plainText(str, max) {
+    const t = String(str || '').replace(/[`*_$\\]/g, '').replace(/\s+/g, ' ').trim();
+    const lim = max || 60;
+    return t.length > lim ? (t.slice(0, lim - 1) + '\u2026') : t;
+  }
+
   function formatBytes(bytes) {
     const b = Number(bytes || 0);
     if (b >= 1024 * 1024) return (b / (1024 * 1024)).toFixed(1) + ' MB';
@@ -842,8 +893,45 @@
   function isRoomHost() {
     const me = getMe();
     if (me && String(me.role || '').toLowerCase() === 'host') return true;
+    if (app.roomState && app.roomState.is_host === true) return true;
     if (app.meta && app.meta.is_host) return true;
     return false;
+  }
+
+  // Server-computed per-caller capabilities (state.can_upload / can_steer); role heuristics only for old servers.
+  function canUpload() {
+    const st = app.roomState;
+    if (st && typeof st.can_upload === 'boolean') return st.can_upload;
+    if (isRoomHost()) return true;
+    const me = getMe();
+    return !(me && String(me.role || '').toLowerCase() === 'guest' && !(st && st.allow_guest_uploads));
+  }
+
+  function canSteer() {
+    const st = app.roomState;
+    if (st && typeof st.can_steer === 'boolean') return st.can_steer;
+    if (isRoomHost()) return true;
+    return canUpload();
+  }
+
+  // Gate host/guest-only affordances at state render (not only when a panel is opened).
+  function applyCapabilities() {
+    const host = isRoomHost();
+    const upload = canUpload();
+    const steer = canSteer();
+    [dom.btnOpenAgent, dom.mobAgentBtn, dom.waitingAgentBtn, dom.btnRailCopyPrompt].forEach((b) => {
+      if (b) b.hidden = !host;
+    });
+    if (!host && dom.panelAgent && !dom.panelAgent.hidden) closeAllPanels();
+    dom.sourcesUploadWrap.hidden = !upload;
+    dom.sourcesGuestNote.hidden = upload;
+    dom.btnImportPack.hidden = !host;
+    dom.directiveInput.disabled = !steer;
+    dom.directivePinBtn.disabled = !steer;
+    const setBtn = dom.directiveForm.querySelector('button[type="submit"]');
+    if (setBtn) setBtn.disabled = !steer;
+    document.querySelectorAll('[data-directive-chip]').forEach((chip) => { chip.disabled = !steer; });
+    dom.directiveInput.title = steer ? '' : 'Steering is limited to the host in this room';
   }
 
   function getQuestion(state) {
@@ -975,14 +1063,24 @@
       displaySec = Math.max(0, app.timerRemaining - elapsed);
     }
 
+    const clockIdle = phase === 'WAITING_FOR_Q' || phase === 'REVEALED' || displaySec === null;
     dom.stripPausedTag.hidden = phase !== 'PAUSED';
     dom.stripClock.classList.toggle('is-paused', phase === 'PAUSED');
-    dom.stripClock.classList.toggle('is-idle', phase === 'WAITING_FOR_Q' || displaySec === null);
+    dom.stripClock.classList.toggle('is-idle', clockIdle);
 
-    if (phase === 'WAITING_FOR_Q' || displaySec === null) {
+    if (clockIdle) {
       dom.stripClock.textContent = '--:--';
     } else {
       dom.stripClock.textContent = formatMMSS(displaySec);
+    }
+
+    // Screen readers: announce only at key thresholds, never every second.
+    if (phase === 'ACTIVE' && displaySec !== null && [60, 30, 10, 0].includes(displaySec)) {
+      const key = String(app.activeQuestionId) + ':' + displaySec;
+      if (app.lastTimerAnnounce !== key) {
+        app.lastTimerAnnounce = key;
+        announce(displaySec === 0 ? 'Time is up' : (displaySec + ' seconds remaining'));
+      }
     }
   }
 
@@ -1256,12 +1354,13 @@
 
     const meta = app.meta || {};
     const title = (state && state.title) || meta.title || ('ROOM ' + ROOM_ID.toUpperCase());
+    const roomName = (state && state.title) || meta.title || ROOM_ID;
     const phase = (state && state.state) ? String(state.state).toUpperCase() : 'CONNECTING';
     const me = getMe();
 
     if (!me) {
       dom.stripSession.textContent = title.toUpperCase() + ' // JOIN GATE';
-      dom.stripTopic.textContent = ROOM_ID.toUpperCase() + ' DEVICE IDENTITY';
+      dom.stripTopic.textContent = roomName.toUpperCase() + ' // DEVICE IDENTITY';
       dom.stripConstraint.textContent = 'AUTHENTICATE';
       dom.stripTimerLabel.textContent = 'STANDBY';
       dom.stripPausedTag.hidden = true;
@@ -1272,31 +1371,57 @@
     }
 
     if (q) {
-      const seqLabel = q.seq_num ? ('Q' + String(q.seq_num).padStart(3, '0')) : ('Q#' + q.id);
+      const seqLabel = qLabel(q.seq_num);
       const qType = String(q.type || q.q_type || 'single').toUpperCase();
       dom.stripSession.textContent = title.toUpperCase() + ' // ' + seqLabel + ' · ' + qType;
-      const skillText = q.skill_display || q.skill || q.skill_key || 'GENERAL';
       const diffText = q.difficulty ? ('L' + q.difficulty) : '';
-      dom.stripTopic.textContent = (skillText + (diffText ? ' · ' + diffText : '')).toUpperCase();
+      dom.stripTopic.textContent = humanizeSkill(q) + (diffText ? ' · ' + diffText : '');
     } else {
       dom.stripSession.textContent = title.toUpperCase() + ' // ' + phase;
-      dom.stripTopic.textContent = ROOM_ID.toUpperCase() + ' CONTROL SURFACE';
+      dom.stripTopic.textContent = roomName + ' // CONTROL SURFACE';
     }
 
-    dom.stripConstraint.textContent = getConstraintLabel(q, phase);
-    dom.stripTimerLabel.textContent = phase === 'PAUSED' ? 'FROZEN' : 'REMAINING';
+    if (phase === 'REVEALED' && q) {
+      const roster = (state && (state.players || state.members || state.squad)) || [];
+      const activeRoster = roster.filter((p) => !(p.is_idle || p.idle));
+      const votedN = activeRoster.filter((p) => Boolean(p.voted_next)).length;
+      dom.stripConstraint.textContent = 'VOTES ' + votedN + '/' + Math.max(1, activeRoster.length);
+    } else {
+      dom.stripConstraint.textContent = getConstraintLabel(q, phase);
+    }
+    dom.stripTimerLabel.textContent = phase === 'PAUSED' ? 'FROZEN' : (phase === 'REVEALED' ? 'REVEALED' : 'REMAINING');
     renderClock();
   }
 
-  function renderOptions(state, q, phase) {
+  // SSE state pushes re-render the answer lists; keep keyboard focus on the same control across re-renders.
+  function captureFocus(container) {
+    const a = document.activeElement;
+    if (!a || a === document.body || !container.contains(a)) return null;
+    return { key: a.dataset.key, move: a.dataset.orderMove, idx: a.dataset.orderIdx };
+  }
+
+  function restoreFocus(container, f) {
+    if (!f) return;
+    let sel = null;
+    if (f.key !== undefined) sel = '.rams-opt[data-key="' + String(f.key).replace(/"/g, '\\"') + '"]';
+    else if (f.move !== undefined) sel = '.rams-order-btn[data-order-move="' + f.move + '"][data-order-idx="' + f.idx + '"]';
+    const el = sel ? container.querySelector(sel) : null;
+    if (el && !el.disabled) el.focus();
+  }
+
+  // opts (history review): { container, selected, subs } renders the same revealed view into another container.
+  function renderOptions(state, q, phase, opts) {
+    opts = opts || {};
+    const container = opts.container || dom.optionsList;
+    const refocus = opts.container ? null : captureFocus(container);
     const options = Array.isArray(q.options) ? q.options : [];
     const isRevealed = phase === 'REVEALED';
-    const isLockedPhase = isRevealed || phase === 'GRADING';
+    const isLockedPhase = isRevealed || phase === 'GRADING' || (!opts.container && app.lockedIn);
     const correctSet = new Set(Array.isArray(q.correct) ? q.correct.map(String) : []);
-    const selectedSet = new Set(app.selectedKeys.map(String));
+    const selectedSet = new Set((opts.selected || (opts.container ? [] : app.selectedKeys)).map(String));
 
     const picksByOpt = new Map();
-    const subs = (q && q.submissions) || (state && state.submissions) || [];
+    const subs = opts.subs || (q && q.submissions) || (state && state.submissions) || [];
     if (isRevealed && Array.isArray(subs)) {
       subs.forEach((sub) => {
         const who = sub.display_name || sub.name || sub.user_id || 'PLAYER';
@@ -1308,7 +1433,7 @@
       });
     }
 
-    dom.optionsList.textContent = '';
+    container.textContent = '';
     options.forEach((opt, idx) => {
       const key = String(opt.id || opt.key || String.fromCharCode(65 + idx));
       const btn = document.createElement('button');
@@ -1319,6 +1444,7 @@
 
       const isSelected = selectedSet.has(key);
       if (isSelected) btn.classList.add('selected');
+      btn.setAttribute('aria-pressed', isSelected ? 'true' : 'false');
 
       if (isRevealed) {
         if (correctSet.has(key)) {
@@ -1346,9 +1472,10 @@
           const whoSpan = document.createElement('span');
           whoSpan.className = 'rams-opt-who';
           const statusWord = isCorrect ? 'CORRECT' : 'INCORRECT';
+          const mine = isSelected ? 'YOUR PICK · ' : '';
           whoSpan.textContent = pickers.length
-            ? ('PICKED: ' + pickers.join(', ') + ' · ' + statusWord)
-            : statusWord;
+            ? (mine + 'PICKED: ' + pickers.join(', ') + ' · ' + statusWord)
+            : (mine + statusWord);
           textCol.appendChild(whoSpan);
         }
       }
@@ -1362,21 +1489,27 @@
       btn.appendChild(keyCol);
       btn.appendChild(textCol);
       btn.appendChild(ledWrap);
-      dom.optionsList.appendChild(btn);
+      container.appendChild(btn);
     });
+    restoreFocus(container, refocus);
   }
 
-  function renderOrdering(q, phase) {
+  // opts (history review): { container, order } renders the revealed ordering into another container.
+  function renderOrdering(q, phase, opts) {
+    opts = opts || {};
+    const container = opts.container || dom.orderingList;
+    const refocus = opts.container ? null : captureFocus(container);
+    const order = opts.order || app.orderingIDs;
     const items = Array.isArray(q.items) ? q.items : [];
     const byId = new Map();
     items.forEach((it) => byId.set(String(it.id), it));
 
     const isRevealed = phase === 'REVEALED';
-    const isLockedPhase = isRevealed || phase === 'GRADING';
+    const isLockedPhase = isRevealed || phase === 'GRADING' || (!opts.container && app.lockedIn);
     const correctOrder = Array.isArray(q.correct_order) ? q.correct_order.map(String) : [];
 
-    dom.orderingList.textContent = '';
-    app.orderingIDs.forEach((id, idx) => {
+    container.textContent = '';
+    order.forEach((id, idx) => {
       const item = byId.get(String(id)) || { id: id, text: '' };
       const row = document.createElement('div');
       row.className = 'rams-order-row';
@@ -1386,11 +1519,14 @@
         row.setAttribute('draggable', 'true');
       }
 
+      let rankFlag = '';
       if (isRevealed && correctOrder.length > idx) {
         if (String(id) === correctOrder[idx]) {
           row.classList.add('rev-ok');
+          rankFlag = '\u2713 CORRECT';
         } else {
           row.classList.add('rev-err');
+          rankFlag = 'SHOULD BE #' + (correctOrder.indexOf(String(id)) + 1);
         }
       }
 
@@ -1410,8 +1546,16 @@
       renderMathAndText(bodySpan, item.text || '');
       textCol.appendChild(bodySpan);
 
+      if (rankFlag) {
+        const flagSpan = document.createElement('span');
+        flagSpan.className = 'rams-opt-who rams-rank-flag';
+        flagSpan.textContent = rankFlag;
+        textCol.appendChild(flagSpan);
+      }
+
       const controls = document.createElement('span');
       controls.className = 'rams-order-controls';
+      const itemName = plainText(item.text, 50) || ('item ' + item.id);
 
       const upBtn = document.createElement('button');
       upBtn.type = 'button';
@@ -1419,7 +1563,7 @@
       upBtn.dataset.orderMove = '-1';
       upBtn.dataset.orderIdx = String(idx);
       upBtn.disabled = isLockedPhase || idx === 0;
-      upBtn.setAttribute('aria-label', 'Move item up');
+      upBtn.setAttribute('aria-label', 'Move "' + itemName + '" up (position ' + (idx + 1) + ' of ' + order.length + ')');
       upBtn.textContent = '\u2191';
 
       const downBtn = document.createElement('button');
@@ -1427,8 +1571,8 @@
       downBtn.className = 'rams-order-btn';
       downBtn.dataset.orderMove = '1';
       downBtn.dataset.orderIdx = String(idx);
-      downBtn.disabled = isLockedPhase || idx === app.orderingIDs.length - 1;
-      downBtn.setAttribute('aria-label', 'Move item down');
+      downBtn.disabled = isLockedPhase || idx === order.length - 1;
+      downBtn.setAttribute('aria-label', 'Move "' + itemName + '" down (position ' + (idx + 1) + ' of ' + order.length + ')');
       downBtn.textContent = '\u2193';
 
       controls.appendChild(upBtn);
@@ -1437,13 +1581,14 @@
       row.appendChild(rankCol);
       row.appendChild(textCol);
       row.appendChild(controls);
-      dom.orderingList.appendChild(row);
+      container.appendChild(row);
     });
+    restoreFocus(container, refocus);
   }
 
-  function moveOrderingItem(fromIdx, toIdx) {
+  function moveOrderingItem(fromIdx, toIdx, focusDir) {
     const q = getQuestion(app.roomState);
-    if (!q) return;
+    if (!q || app.lockedIn) return;
     if (fromIdx < 0 || toIdx < 0 || fromIdx >= app.orderingIDs.length || toIdx >= app.orderingIDs.length) return;
     if (fromIdx === toIdx) return;
 
@@ -1454,6 +1599,16 @@
     renderOrdering(q, phase);
     updateDraftStatusUI(q);
     saveDraft(q);
+
+    // Keep keyboard focus on the moved item's same-direction button (fall back to its other button at the edges).
+    if (focusDir) {
+      const sel = '.rams-order-btn[data-order-idx="' + toIdx + '"]';
+      let target = dom.orderingList.querySelector(sel + '[data-order-move="' + focusDir + '"]:not(:disabled)');
+      if (!target) target = dom.orderingList.querySelector(sel + ':not(:disabled)');
+      if (target) target.focus();
+    }
+    const movedItem = (q.items || []).find((it) => String(it.id) === String(moved));
+    announce(plainText(movedItem && movedItem.text, 50) + ' moved to position ' + (toIdx + 1) + ' of ' + app.orderingIDs.length);
   }
 
   function renderClarifyList(container, messages) {
@@ -1486,6 +1641,16 @@
       row.appendChild(body);
       container.appendChild(row);
     });
+  }
+
+  // "1. First item -> 2. Second item" (item texts, not the opaque re-ID'd letters).
+  function canonicalOrderText(q) {
+    const byId = new Map();
+    (Array.isArray(q.items) ? q.items : []).forEach((it) => byId.set(String(it.id), it));
+    return (q.correct_order || []).map((id, i) => {
+      const it = byId.get(String(id));
+      return (i + 1) + '. ' + (it && it.text ? plainText(it.text, 80) : String(id));
+    }).join(' \u2192 ');
   }
 
   function renderRevealPanel(state, q) {
@@ -1526,6 +1691,11 @@
     dom.revVerdict.className = 'rams-verdict-banner ' + verdictClass;
     dom.revLed.className = ledClass;
     dom.revVerdictText.textContent = verdictText;
+    const verdictKey = String(q.id) + ':' + verdictText.split(' // ')[0];
+    if (app.lastVerdictAnnounce !== verdictKey) {
+      app.lastVerdictAnnounce = verdictKey;
+      announce('Answer revealed: ' + verdictText.split(' // ')[0]);
+    }
 
     const qType = String(q.type || q.q_type || 'single').toLowerCase();
 
@@ -1542,7 +1712,7 @@
     if (Array.isArray(q.correct) && q.correct.length) {
       answerLine = 'CANONICAL KEY: ' + q.correct.join(' & ');
     } else if (Array.isArray(q.correct_order) && q.correct_order.length) {
-      answerLine = 'CANONICAL ORDER: ' + q.correct_order.join(' -> ');
+      answerLine = 'CANONICAL ORDER: ' + canonicalOrderText(q);
     } else if (q.answer && q.answer.value !== undefined && q.answer.value !== null) {
       const unit = q.answer.unit ? (' ' + q.answer.unit) : '';
       answerLine = 'CANONICAL ANSWER: ' + q.answer.value + unit;
@@ -1725,8 +1895,7 @@
 
         const label = document.createElement('span');
         label.className = 'rams-log-title';
-        const seq = item.seq_num ? ('Q' + item.seq_num + ' · ') : '';
-        label.textContent = seq + (item.title || item.skill || 'Question');
+        label.textContent = qLabel(item.seq_num) + ' · ' + (item.title || item.skill || 'Question');
 
         const sc = item.my_score !== undefined ? item.my_score : item.score;
         const scNum = sc !== null && sc !== undefined ? Number(sc) : null;
@@ -1806,6 +1975,7 @@
 
     renderTopStrip(state, q);
     renderRail(state);
+    applyCapabilities();
 
     // Show Join Gate if no identity cookie / user yet
     if (!me) {
@@ -1877,8 +2047,9 @@
       app.numericDraft = getSubmissionValue(mySub);
       app.shortDraft = getSubmissionValue(mySub);
       app.lockedIn = Boolean(mySub && mySub.is_locked_in);
+      app.lastVerdictAnnounce = '';
     } else if (mySub) {
-      if (mySub.is_locked_in) app.lockedIn = true;
+      app.lockedIn = Boolean(mySub.is_locked_in);
       if (phase === 'REVEALED') {
         const srvSel = getSubmissionSelected(mySub);
         if (srvSel.length) app.selectedKeys = srvSel;
@@ -1888,9 +2059,10 @@
     }
 
     // Question header & prose
-    const seqLabel = q.seq_num ? ('Q' + String(q.seq_num).padStart(3, '0')) : ('Q#' + q.id);
+    const seqLabel = qLabel(q.seq_num);
     const qType = String(q.type || q.q_type || 'single').toLowerCase();
-    dom.qKicker.textContent = seqLabel + ' · ' + qType.toUpperCase() + (q.skill ? (' · ' + String(q.skill).toUpperCase()) : '');
+    const answerLocked = phase === 'REVEALED' || phase === 'GRADING' || app.lockedIn;
+    dom.qKicker.textContent = seqLabel + ' · ' + qType.toUpperCase() + (q.skill ? (' · ' + humanizeSkill(q).toUpperCase()) : '');
     dom.qSpacedTag.hidden = !q.is_spaced_replay;
     dom.qGradingTag.hidden = phase !== 'GRADING';
     dom.qTitle.textContent = q.title || '';
@@ -1909,8 +2081,8 @@
       if (isNewQuestion) {
         dom.numericInput.value = app.numericDraft;
       }
-      dom.numericInput.disabled = phase === 'REVEALED' || phase === 'GRADING';
-      dom.numericLockBtn.disabled = phase === 'REVEALED' || phase === 'GRADING';
+      dom.numericInput.disabled = answerLocked;
+      dom.numericLockBtn.disabled = answerLocked;
 
       const unit = (q.numeric_hint && q.numeric_hint.unit) || (q.answer && q.answer.unit) || q.unit || '';
       if (unit) {
@@ -1933,7 +2105,7 @@
       if (isNewQuestion) {
         dom.shortInput.value = app.shortDraft;
       }
-      dom.shortInput.disabled = phase === 'REVEALED' || phase === 'GRADING';
+      dom.shortInput.disabled = answerLocked;
     } else if (qType === 'ordering') {
       dom.optionsList.hidden = true;
       dom.numericScope.hidden = true;
@@ -1974,7 +2146,8 @@
       dom.revealPanel.hidden = true;
       dom.actionsRevealed.hidden = true;
       dom.actionsActive.hidden = false;
-      dom.btnLockin.disabled = phase === 'GRADING';
+      dom.btnLockin.disabled = phase === 'GRADING' || app.lockedIn;
+      dom.btnChangeAnswer.hidden = !app.lockedIn || phase === 'GRADING';
       dom.btnReveal.disabled = phase === 'GRADING';
     }
   }
@@ -1982,7 +2155,7 @@
   // --------------------------------------------------------------------------
   // Modals / Drawers (Pair, Agent Prompt, Sources, History)
   // --------------------------------------------------------------------------
-  function closeAllPanels() {
+  function hidePanels() {
     dom.panelBackdrop.hidden = true;
     dom.panelPair.hidden = true;
     dom.panelAgent.hidden = true;
@@ -1990,10 +2163,60 @@
     dom.panelHistory.hidden = true;
   }
 
+  function isFocusable(el) {
+    return el && el.isConnected && !el.disabled && !el.hidden && el.offsetParent !== null;
+  }
+
+  // Close modal(s) and return focus to whatever opened them.
+  function closeAllPanels() {
+    const wasOpen = !dom.panelBackdrop.hidden;
+    const opener = app.panelOpener;
+    app.panelOpener = null;
+    hidePanels();
+    if (!wasOpen) return;
+    if (isFocusable(opener)) {
+      opener.focus();
+    } else if (opener) {
+      // Opener was re-rendered away (e.g. a recent-log row); fall back to its toolbar button.
+      const fb = [dom.btnOpenHistory, dom.btnOpenSources, dom.btnOpenPair, dom.btnOpenAgent, dom.mobHistoryBtn]
+        .find((b) => isFocusable(b));
+      if (fb) fb.focus();
+    }
+  }
+
   function openPanel(panelEl) {
-    closeAllPanels();
+    const alreadyOpen = !dom.panelBackdrop.hidden && !panelEl.hidden;
+    if (dom.panelBackdrop.hidden) app.panelOpener = document.activeElement;
+    hidePanels();
     dom.panelBackdrop.hidden = false;
     panelEl.hidden = false;
+    if (!alreadyOpen) panelEl.focus();
+  }
+
+  function trapTab(e) {
+    const panel = [dom.panelPair, dom.panelAgent, dom.panelSources, dom.panelHistory].find((p) => !p.hidden);
+    if (!panel) return;
+    const focusables = Array.from(panel.querySelectorAll(
+      'button, a[href], input, select, textarea, [tabindex]:not([tabindex="-1"])'
+    )).filter((el) => !el.disabled && el.offsetParent !== null);
+    if (focusables.length === 0) {
+      e.preventDefault();
+      panel.focus();
+      return;
+    }
+    const first = focusables[0];
+    const last = focusables[focusables.length - 1];
+    const cur = document.activeElement;
+    if (!panel.contains(cur) || cur === panel) {
+      e.preventDefault();
+      (e.shiftKey ? last : first).focus();
+    } else if (e.shiftKey && cur === first) {
+      e.preventDefault();
+      last.focus();
+    } else if (!e.shiftKey && cur === last) {
+      e.preventDefault();
+      first.focus();
+    }
   }
 
   function buildAgentPromptText() {
@@ -2061,16 +2284,8 @@
     const pct = Math.min(100, Math.max(0, quotaBytes > 0 ? (usedBytes / quotaBytes) * 100 : 0));
     dom.sourcesQuotaFill.style.width = pct.toFixed(1) + '%';
 
-    const me = getMe();
-    const allowGuestUploads = app.roomState && typeof app.roomState.allow_guest_uploads === 'boolean'
-      ? app.roomState.allow_guest_uploads
-      : false;
-    const isGuestBlocked = Boolean(me && String(me.role || '').toLowerCase() === 'guest' && !allowGuestUploads);
-    dom.sourcesGuestNote.hidden = !isGuestBlocked;
-    // Guests may steer only when the host allows guest contributions (server enforces the same).
-    dom.directiveInput.disabled = isGuestBlocked;
-    document.querySelectorAll('[data-directive-chip]').forEach((chip) => { chip.disabled = isGuestBlocked; });
-    dom.sourcesUploadWrap.hidden = isGuestBlocked;
+    // Upload/steer gating comes from state.can_upload / can_steer via applyCapabilities().
+    applyCapabilities();
 
     dom.sourcesList.textContent = '';
     if (items.length === 0) {
@@ -2297,12 +2512,15 @@
       btn.dataset.openHistoryId = String(item.id);
 
       const left = document.createElement('span');
-      left.textContent = (item.seq_num ? ('Q' + item.seq_num + ' · ') : '') + (item.title || item.skill || 'Question');
+      left.textContent = qLabel(item.seq_num) + ' · ' + (item.title || item.skill || 'Question');
 
       const sc = item.my_score !== undefined ? item.my_score : item.score;
       const right = document.createElement('span');
       right.className = 'micro tabnum';
-      right.textContent = sc !== null && sc !== undefined ? ('SCORE ' + formatScore(sc)) : 'OPEN';
+      // An ungraded short answer can still be self-graded from the detail view.
+      right.textContent = sc !== null && sc !== undefined
+        ? ('SCORE ' + formatScore(sc))
+        : (String(item.type || '') === 'short_answer' ? 'UNGRADED' : 'OPEN');
 
       btn.appendChild(left);
       btn.appendChild(right);
@@ -2344,7 +2562,8 @@
   }
 
   async function showHistoryDetail(id) {
-    dom.historyPanelTitle.textContent = 'SESSION HISTORY // QUESTION #' + id;
+    app.histDetailId = id;
+    dom.historyPanelTitle.textContent = 'SESSION HISTORY // QUESTION';
     dom.btnHistoryBack.hidden = false;
     dom.historyListView.hidden = true;
     dom.historyDetailView.hidden = false;
@@ -2353,15 +2572,23 @@
     dom.histDetailExplanation.textContent = '';
     dom.histDetailClarify.textContent = '';
     dom.histDetailRevisions.hidden = true;
+    dom.histDetailOptions.hidden = true;
+    dom.histDetailOrdering.hidden = true;
+    dom.histDetailMine.hidden = true;
+    dom.histDetailAnswer.hidden = true;
+    dom.histSelfGradeBar.hidden = true;
 
     try {
       const data = await apiRequest('/history/' + encodeURIComponent(id));
       const q = (data && data.question) || data || {};
       const clarify = (data && (data.clarify || data.clarify_messages)) || q.clarify || [];
       const revisions = (data && data.revisions) || [];
+      const mySub = (data && data.my_submission) || null;
+      const qType = String(q.type || q.q_type || 'single').toLowerCase();
 
-      dom.histDetailKicker.textContent = (q.seq_num ? ('Q' + pad2(q.seq_num)) : ('Q#' + id)) +
-        (q.skill ? (' · ' + String(q.skill).toUpperCase()) : '');
+      const label = qLabel(q.seq_num);
+      dom.historyPanelTitle.textContent = 'SESSION HISTORY // ' + label;
+      dom.histDetailKicker.textContent = label + (q.skill ? (' · ' + humanizeSkill(q).toUpperCase()) : '');
       const sc = data.my_score !== undefined ? data.my_score : q.my_score;
       dom.histDetailScore.textContent = sc !== undefined && sc !== null ? ('YOUR SCORE: ' + formatScore(sc)) : '';
       dom.histDetailTitle.textContent = q.title || 'Archived Question';
@@ -2370,23 +2597,75 @@
       app.historyVisual = q.visual || null;
       renderVisual(dom.histDetailVisual, q.visual);
 
+      // Options / items rendered like the live REVEALED view: correct key + your pick.
+      if (qType === 'single' || qType === 'multiple') {
+        dom.histDetailOptions.hidden = false;
+        renderOptions(null, q, 'REVEALED', {
+          container: dom.histDetailOptions,
+          selected: getSubmissionSelected(mySub),
+          subs: (data && data.submissions) || []
+        });
+      } else if (qType === 'ordering') {
+        const mine = getSubmissionOrder(mySub);
+        if (mine.length) {
+          dom.histDetailOrdering.hidden = false;
+          renderOrdering(q, 'REVEALED', { container: dom.histDetailOrdering, order: mine });
+        }
+      }
+
+      // Your answer for typed questions (choice/ordering answers are shown on the rows above).
+      if (qType === 'numeric' || qType === 'short_answer') {
+        dom.histDetailMine.hidden = false;
+        dom.histDetailMine.textContent = '';
+        const mineLine = document.createElement('div');
+        const val = getSubmissionValue(mySub);
+        mineLine.textContent = 'YOUR ANSWER: ' + (val ? val : (mySub ? '(EMPTY)' : 'NONE'));
+        dom.histDetailMine.appendChild(mineLine);
+        if (mySub && mySub.feedback) {
+          const fb = document.createElement('div');
+          fb.className = 'rams-rev-conv';
+          renderMathAndText(fb, '**Grader Feedback:** ' + mySub.feedback);
+          dom.histDetailMine.appendChild(fb);
+        }
+      } else if (!mySub) {
+        dom.histDetailMine.hidden = false;
+        dom.histDetailMine.textContent = 'YOU DID NOT ANSWER THIS QUESTION.';
+      }
+
       let ansText = '';
       if (Array.isArray(q.correct) && q.correct.length) {
         ansText = 'CANONICAL KEY: ' + q.correct.join(' & ');
       } else if (Array.isArray(q.correct_order) && q.correct_order.length) {
-        ansText = 'CANONICAL ORDER: ' + q.correct_order.join(' -> ');
+        ansText = 'CANONICAL ORDER: ' + canonicalOrderText(q);
       } else if (q.answer && q.answer.value !== undefined) {
         ansText = 'CANONICAL ANSWER: ' + q.answer.value + (q.answer.unit ? (' ' + q.answer.unit) : '');
       } else if (q.sample_answer) {
         ansText = 'SAMPLE ANSWER: ' + q.sample_answer;
       }
 
-      if (ansText) {
+      const rubric = Array.isArray(q.rubric) ? q.rubric : [];
+      if (ansText || rubric.length) {
         dom.histDetailAnswer.hidden = false;
-        dom.histDetailAnswer.textContent = ansText;
-      } else {
-        dom.histDetailAnswer.hidden = true;
+        dom.histDetailAnswer.textContent = '';
+        const line = document.createElement('div');
+        line.textContent = ansText;
+        dom.histDetailAnswer.appendChild(line);
+        if (rubric.length) {
+          const ul = document.createElement('ul');
+          ul.className = 'rams-rubric-list';
+          rubric.forEach((item) => {
+            const li = document.createElement('li');
+            renderMathAndText(li, item);
+            ul.appendChild(li);
+          });
+          dom.histDetailAnswer.appendChild(ul);
+        }
       }
+
+      // Self-grade stays available here after the room has advanced (below the rubric/sample answer).
+      const needsSelfGrade = qType === 'short_answer' && mySub && (mySub.score === null || mySub.score === undefined);
+      dom.histSelfGradeBar.hidden = !needsSelfGrade;
+      dom.histSelfGradeGroup.querySelectorAll('button').forEach((b) => { b.disabled = false; });
 
       renderMathAndText(dom.histDetailExplanation, q.explanation || 'No explanation recorded.');
       if (q.source_ref) {
@@ -2401,6 +2680,25 @@
     } catch (err) {
       dom.histDetailTitle.textContent = 'UNABLE TO LOAD HISTORY ITEM';
       dom.histDetailPrompt.textContent = err.message;
+    }
+  }
+
+  async function submitHistorySelfGrade(scoreVal) {
+    const id = app.histDetailId;
+    if (!id) return;
+    const btns = dom.histSelfGradeGroup.querySelectorAll('button');
+    btns.forEach((b) => { b.disabled = true; });
+    try {
+      await apiRequest('/self-grade', {
+        method: 'POST',
+        body: { question_id: Number(id), score: Number(scoreVal) }
+      });
+      showToast('SELF-GRADE RECORDED (' + formatScore(scoreVal) + ')', 'ok');
+      await showHistoryDetail(id);
+      await bootstrapRoomState();
+    } catch (err) {
+      btns.forEach((b) => { b.disabled = false; });
+      showToast('SELF-GRADE FAILED: ' + err.message, 'err');
     }
   }
 
@@ -2455,7 +2753,7 @@
   // Actions & API Mutations
   // --------------------------------------------------------------------------
   async function saveDraft(q) {
-    if (!q || !getMe()) return;
+    if (!q || !getMe() || app.lockedIn) return; // server rejects drafts after lock-in (409)
     try {
       await apiRequest('/draft', {
         method: 'POST',
@@ -2466,9 +2764,19 @@
     }
   }
 
+  function focusFirstAnswerControl(q) {
+    const qType = String(q.type || q.q_type || 'single').toLowerCase();
+    let el = null;
+    if (qType === 'numeric') el = dom.numericInput;
+    else if (qType === 'short_answer') el = dom.shortInput;
+    else if (qType === 'ordering') el = dom.orderingList.querySelector('button:not(:disabled)');
+    else el = dom.optionsList.querySelector('.rams-opt:not(:disabled)');
+    if (el && isFocusable(el)) el.focus();
+  }
+
   async function lockInCurrent() {
     const q = getQuestion(app.roomState);
-    if (!q) return;
+    if (!q || app.lockedIn) return;
     if (app.numericDebounceId) {
       clearTimeout(app.numericDebounceId);
       app.numericDebounceId = null;
@@ -2483,10 +2791,28 @@
         body: currentDraftPayload(q)
       });
       app.lockedIn = true;
-      updateDraftStatusUI(q);
       showToast('ANSWER LOCKED IN', 'ok');
+      await bootstrapRoomState();
+      if (isFocusable(dom.btnChangeAnswer)) dom.btnChangeAnswer.focus();
     } catch (err) {
       showToast('LOCK IN FAILED: ' + err.message, 'err');
+    }
+  }
+
+  async function unlockCurrent() {
+    const q = getQuestion(app.roomState);
+    if (!q || !app.lockedIn) return;
+    try {
+      await apiRequest('/unlock', {
+        method: 'POST',
+        body: { question_id: q.id }
+      });
+      app.lockedIn = false;
+      showToast('ANSWER UNLOCKED // EDIT AND LOCK IN AGAIN', 'warn');
+      await bootstrapRoomState();
+      focusFirstAnswerControl(q);
+    } catch (err) {
+      showToast('CHANGE ANSWER FAILED: ' + err.message, 'err');
     }
   }
 
@@ -2571,6 +2897,15 @@
       btns.forEach((b) => { b.disabled = false; });
       showToast('SELF-GRADE FAILED: ' + err.message, 'err');
     }
+  }
+
+  // Strip backend prefixes ("auth: ... validation failed: ") and map generic failures to actionable hints.
+  function friendlyAuthError(err) {
+    const raw = String((err && err.message) || err || '');
+    const detail = raw.replace(/^auth:\s*/i, '').replace(/^username or password validation failed:?\s*/i, '').trim();
+    if (err && err.status === 429) return 'TOO MANY ATTEMPTS, TRY AGAIN SHORTLY';
+    if (!detail) return 'USERNAME: 3-32 CHARS (A-Z 0-9 _ . -); PASSWORD: AT LEAST 8 CHARS';
+    return detail.charAt(0).toUpperCase() + detail.slice(1);
   }
 
   async function addDirective(text, remaining) {
@@ -2912,6 +3247,11 @@
 
     dom.registerForm.addEventListener('submit', async (e) => {
       e.preventDefault();
+      if (dom.regPassword.value.length < 8) {
+        showToast('PASSWORD MUST BE AT LEAST 8 CHARACTERS', 'warn');
+        dom.regPassword.focus();
+        return;
+      }
       const body = {
         username: dom.regUsername.value.trim(),
         password: dom.regPassword.value
@@ -2932,7 +3272,7 @@
         renderHostedView();
         showToast('ACCOUNT CREATED', 'ok');
       } catch (err) {
-        showToast('REGISTER FAILED: ' + err.message, 'err');
+        showToast('REGISTER FAILED: ' + friendlyAuthError(err), 'err');
       }
     });
 
@@ -3006,7 +3346,10 @@
     dom.closeAgentBtn.addEventListener('click', closeAllPanels);
     dom.closeSourcesBtn.addEventListener('click', closeAllPanels);
     dom.closeHistoryBtn.addEventListener('click', closeAllPanels);
-    dom.btnHistoryBack.addEventListener('click', showHistoryList);
+    dom.btnHistoryBack.addEventListener('click', async () => {
+      await showHistoryList();
+      dom.panelHistory.focus();
+    });
 
     dom.panelBackdrop.addEventListener('click', (e) => {
       if (e.target === dom.panelBackdrop) closeAllPanels();
@@ -3180,7 +3523,7 @@
     // Option switches (delegated)
     dom.optionsList.addEventListener('click', (e) => {
       const btn = e.target.closest('.rams-opt');
-      if (!btn || btn.disabled) return;
+      if (!btn || btn.disabled || app.lockedIn) return;
       const q = getQuestion(app.roomState);
       if (!q) return;
       const key = String(btn.dataset.key);
@@ -3212,7 +3555,7 @@
       if (!btn || btn.disabled) return;
       const idx = Number(btn.dataset.orderIdx);
       const delta = Number(btn.dataset.orderMove);
-      moveOrderingItem(idx, idx + delta);
+      moveOrderingItem(idx, idx + delta, String(delta));
     });
 
     dom.orderingList.addEventListener('dragstart', (e) => {
@@ -3263,6 +3606,12 @@
       submitSelfGrade(btn.dataset.selfGrade);
     });
 
+    dom.histSelfGradeGroup.addEventListener('click', (e) => {
+      const btn = e.target.closest('[data-hist-self-grade]');
+      if (!btn || btn.disabled) return;
+      submitHistorySelfGrade(btn.dataset.histSelfGrade);
+    });
+
     // Numeric input (350ms debounced draft + Enter lockin)
     dom.numericInput.addEventListener('input', () => {
       const q = getQuestion(app.roomState);
@@ -3296,6 +3645,7 @@
     dom.btnLockin.addEventListener('click', lockInCurrent);
     dom.btnReveal.addEventListener('click', submitAndReveal);
     dom.btnSkip.addEventListener('click', skipQuestion);
+    dom.btnChangeAnswer.addEventListener('click', unlockCurrent);
     dom.btnVoteNext.addEventListener('click', () => advanceNext(false));
     dom.btnForceNext.addEventListener('click', () => advanceNext(true));
     dom.btnPlaySpacedRep.addEventListener('click', playSpacedRep);
@@ -3364,7 +3714,10 @@
 
     dom.historyItemsList.addEventListener('click', (e) => {
       const btn = e.target.closest('[data-open-history-id]');
-      if (btn) showHistoryDetail(btn.dataset.openHistoryId);
+      if (btn) {
+        showHistoryDetail(btn.dataset.openHistoryId);
+        dom.btnHistoryBack.focus();
+      }
     });
 
     // Focus/Blur Presence
@@ -3377,19 +3730,29 @@
 
     // Keyboard shortcuts
     document.addEventListener('keydown', (e) => {
-      if (e.key === 'Escape' && !dom.panelBackdrop.hidden) {
-        closeAllPanels();
+      if (!dom.panelBackdrop.hidden) {
+        if (e.key === 'Escape') {
+          e.preventDefault();
+          closeAllPanels();
+        } else if (e.key === 'Tab') {
+          trapTab(e);
+        }
         return;
       }
 
+      // Never hijack browser/OS chords (Ctrl+P, Cmd+R, Alt+1, ...).
+      if (e.ctrlKey || e.metaKey || e.altKey || e.defaultPrevented) return;
+
       const activeEl = document.activeElement;
-      const inInput = activeEl && (
-        activeEl.tagName === 'INPUT' ||
-        activeEl.tagName === 'TEXTAREA' ||
-        activeEl.tagName === 'SELECT' ||
-        activeEl.isContentEditable
+      const tag = activeEl ? activeEl.tagName : '';
+      const inField = activeEl && (
+        tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || activeEl.isContentEditable
       );
-      if (inInput || !dom.panelBackdrop.hidden) return;
+      // A focused button/link owns Enter/Space (HISTORY, SKIP, an option...); shortcuts must not steal it.
+      const onControl = activeEl && (
+        tag === 'BUTTON' || tag === 'A' || tag === 'SUMMARY' || activeEl.getAttribute('role') === 'button'
+      );
+      if (inField) return;
       if (isHostedMode() && !IS_ROOM_ROUTE) {
         if (e.key === 'p' || e.key === 'P') cyclePolarity();
         return;
@@ -3400,13 +3763,14 @@
       const q = getQuestion(app.roomState);
 
       if (e.key >= '1' && e.key <= '5' && phase === 'ACTIVE' && q && Array.isArray(q.options)) {
-        const idx = Number(e.key) - 1;
-        const optBtn = dom.optionsList.children[idx];
-        if (optBtn) optBtn.click();
+        const optBtn = dom.optionsList.children[Number(e.key) - 1];
+        if (optBtn && !optBtn.disabled && !app.lockedIn) optBtn.click();
       } else if (e.key === 'Enter' && phase === 'ACTIVE') {
+        if (onControl || e.repeat) return;
         e.preventDefault();
         lockInCurrent();
       } else if ((e.key === 'n' || e.key === 'N') && phase === 'REVEALED') {
+        if (onControl) return;
         e.preventDefault();
         advanceNext(false);
       } else if (e.key === 'p' || e.key === 'P') {

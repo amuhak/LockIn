@@ -328,6 +328,7 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("POST /api/r/{id}/presence", s.handlePresence)
 	s.mux.HandleFunc("POST /api/r/{id}/draft", s.handleDraft)
 	s.mux.HandleFunc("POST /api/r/{id}/lockin", s.handleLockIn)
+	s.mux.HandleFunc("POST /api/r/{id}/unlock", s.handleUnlock)
 	s.mux.HandleFunc("POST /api/r/{id}/submit", s.handleSubmitOrReveal)
 	s.mux.HandleFunc("POST /api/r/{id}/reveal", s.handleSubmitOrReveal)
 	s.mux.HandleFunc("POST /api/r/{id}/skip", s.handleSkip)
@@ -1466,6 +1467,30 @@ func (s *Server) handleDraft(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err := hub.SaveDraft(user.ID, in); err != nil {
+		writeRoomErrJSON(w, r, err)
+		return
+	}
+	writeJSON(w, r, http.StatusOK, map[string]any{"ok": true})
+}
+
+// handleUnlock reopens the caller's locked-in answer for editing (CHANGE ANSWER).
+func (s *Server) handleUnlock(w http.ResponseWriter, r *http.Request) {
+	_, hub, ok := s.resolveHub(w, r)
+	if !ok {
+		return
+	}
+	user, _, ok := s.requireRoomMemberOrOwner(w, r, hub)
+	if !ok {
+		return
+	}
+	var req struct {
+		QuestionID int64 `json:"question_id"`
+	}
+	if err := decodeJSONBody(r, &req, maxAPIBodyBytes); err != nil {
+		writeErrorJSON(w, r, http.StatusBadRequest, err.Error())
+		return
+	}
+	if err := hub.Unlock(user.ID, req.QuestionID); err != nil {
 		writeRoomErrJSON(w, r, err)
 		return
 	}
