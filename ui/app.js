@@ -276,6 +276,8 @@
 
     actionsActive: $('actions-active'),
     btnLockin: $('btn-lockin'),
+    lockinLabel: $('lockin-label'),
+    lockinKbd: $('lockin-kbd'),
     btnReveal: $('btn-reveal'),
     btnSkip: $('btn-skip'),
     btnChangeAnswer: $('btn-change-answer'),
@@ -432,6 +434,11 @@
     setTimeout(() => { dom.srLive.textContent = String(msg); }, 60);
   }
 
+  // Enum-ish values (short_answer, WAITING_FOR_Q) as display text.
+  function enumLabel(v) {
+    return String(v).replace(/_/g, ' ').toUpperCase();
+  }
+
   function sourcesLabel(n) {
     return n + (Number(n) === 1 ? ' SOURCE' : ' SOURCES');
   }
@@ -492,17 +499,21 @@
     return escapeHtml(segment).replace(/\r?\n/g, '<br>');
   }
 
-  // Display math cannot wrap: shrink it to fit a narrow scope (floor 55%; below that it scrolls).
+  // Display math cannot wrap: shrink it to fit a narrow scope (floor 75% so it stays
+  // readable; below that it scrolls sideways and a visible hint says so).
   function fitLatexScope(div) {
     div.style.fontSize = '';
+    const hint = div.parentNode && div.parentNode.querySelector('.rams-latex-hint');
+    if (hint) hint.hidden = true;
     const avail = div.clientWidth;
     if (!avail || div.scrollWidth <= avail) return;
     const base = parseFloat(getComputedStyle(div).fontSize) || 16;
     let size = base;
-    for (let i = 0; i < 3 && div.scrollWidth > avail && size > base * 0.55; i++) {
-      size = Math.max(base * 0.55, size * (avail / div.scrollWidth) * 0.98);
+    for (let i = 0; i < 3 && div.scrollWidth > avail && size > base * 0.75; i++) {
+      size = Math.max(base * 0.75, size * (avail / div.scrollWidth) * 0.98);
       div.style.fontSize = size.toFixed(2) + 'px';
     }
+    if (hint && div.scrollWidth > avail + 1) hint.hidden = false;
   }
 
   window.addEventListener('resize', () => {
@@ -829,6 +840,11 @@
         div.appendChild(pre);
       }
       container.appendChild(div);
+      const latexHint = document.createElement('div');
+      latexHint.className = 'rams-latex-hint micro';
+      latexHint.textContent = 'WIDE FORMULA // SCROLL SIDEWAYS ->';
+      latexHint.hidden = true;
+      container.appendChild(latexHint);
       requestAnimationFrame(() => fitLatexScope(div));
     } else if (vType === 'mermaid') {
       const slot = document.createElement('div');
@@ -952,7 +968,9 @@
     const me = getMe();
     dom.sourcesGuestNote.textContent = me && String(me.role || '').toLowerCase() === 'guest'
       ? 'GUEST UPLOADS ARE DISABLED IN THIS ROOM.'
-      : 'UPLOADS ARE LIMITED TO THE HOST AND SIGNED-IN ACCOUNTS IN THIS ROOM.';
+      : (isHostedMode()
+        ? 'UPLOADS ARE LIMITED TO THE HOST AND SIGNED-IN ACCOUNTS IN THIS ROOM.'
+        : 'UPLOADS ARE LIMITED TO THE HOST IN THIS ROOM.');
     dom.btnImportPack.hidden = !host;
     dom.directiveInput.disabled = !steer;
     dom.directivePinBtn.disabled = !steer;
@@ -1036,7 +1054,7 @@
     }
     if (qType === 'short_answer') return 'SHORT ANSWER';
     if (qType === 'ordering') return 'ORDERING';
-    return qType.toUpperCase();
+    return enumLabel(qType);
   }
 
   function currentDraftPayload(q) {
@@ -1078,6 +1096,8 @@
   function syncLockInEnabled(q) {
     const phase = app.roomState && app.roomState.state ? String(app.roomState.state).toUpperCase() : '';
     dom.btnLockin.disabled = phase === 'GRADING' || app.lockedIn || !hasLockableDraft(q);
+    dom.lockinLabel.textContent = app.lockedIn ? 'LOCKED IN' : 'LOCK IN';
+    dom.lockinKbd.hidden = app.lockedIn;
   }
 
   function updateDraftStatusUI(q) {
@@ -1217,7 +1237,7 @@
         'POLICY: ' + String(rm.target_policy || 'weakest_active').toUpperCase(),
         rm.allow_guests === false ? 'AUTH ONLY' : 'GUESTS OK'
       ];
-      if (rm.state) parts.push('STATE: ' + String(rm.state).toUpperCase());
+      if (rm.state) parts.push('STATE: ' + enumLabel(rm.state));
       meta.textContent = parts.join(' // ');
 
       info.appendChild(title);
@@ -1427,12 +1447,12 @@
 
     if (q) {
       const seqLabel = qLabel(q.seq_num);
-      const qType = String(q.type || q.q_type || 'single').toUpperCase();
+      const qType = enumLabel(q.type || q.q_type || 'single');
       dom.stripSession.textContent = title.toUpperCase() + ' // ' + seqLabel + ' · ' + qType;
       const diffText = q.difficulty ? ('L' + q.difficulty) : '';
       dom.stripTopic.textContent = humanizeSkill(q) + (diffText ? ' · ' + diffText : '');
     } else {
-      dom.stripSession.textContent = title.toUpperCase() + ' // ' + phase;
+      dom.stripSession.textContent = title.toUpperCase() + ' // ' + enumLabel(phase);
       dom.stripTopic.textContent = roomName + ' // CONTROL SURFACE';
     }
 
@@ -1892,6 +1912,7 @@
     if (!Array.isArray(players) || players.length === 0) {
       dom.squadLockedCount.textContent = '0/0 LOCKED';
       dom.mobSquadCount.textContent = '0/0';
+      dom.mobSquadCount.hidden = !me;
       const note = document.createElement('div');
       note.className = 'rams-empty-note';
       note.textContent = 'NO ACTIVE PLAYERS';
@@ -1902,6 +1923,7 @@
       const countText = lockedPlayers.length + '/' + activePlayers.length;
       dom.squadLockedCount.textContent = countText + ' LOCKED';
       dom.mobSquadCount.textContent = countText;
+      dom.mobSquadCount.hidden = !me; // no squad count on the join gate
 
       players.forEach((p) => {
         const isIdle = Boolean(p.is_idle || p.idle);
@@ -1944,7 +1966,7 @@
     // Recent Log
     const history = (state && (state.history || state.recent_log)) || [];
     dom.recentList.textContent = '';
-    dom.recentCount.textContent = history.length + ' ITEMS';
+    dom.recentCount.textContent = history.length + (history.length === 1 ? ' ITEM' : ' ITEMS');
     if (!Array.isArray(history) || history.length === 0) {
       const note = document.createElement('div');
       note.className = 'rams-empty-note';
@@ -2126,7 +2148,7 @@
     const seqLabel = qLabel(q.seq_num);
     const qType = String(q.type || q.q_type || 'single').toLowerCase();
     const answerLocked = phase === 'REVEALED' || phase === 'GRADING' || app.lockedIn;
-    dom.qKicker.textContent = seqLabel + ' · ' + qType.toUpperCase() + (q.skill ? (' · ' + humanizeSkill(q).toUpperCase()) : '');
+    dom.qKicker.textContent = seqLabel + ' · ' + enumLabel(qType) + (q.skill ? (' · ' + humanizeSkill(q).toUpperCase()) : '');
     dom.qSpacedTag.hidden = !q.is_spaced_replay;
     dom.qGradingTag.hidden = phase !== 'GRADING';
     dom.qTitle.textContent = q.title || '';
@@ -2212,7 +2234,11 @@
       dom.actionsActive.hidden = false;
       syncLockInEnabled(q);
       dom.btnChangeAnswer.hidden = !app.lockedIn || phase === 'GRADING';
-      dom.btnReveal.disabled = phase === 'GRADING';
+      const roomPlayers = (state && (state.players || state.members || state.squad)) || [];
+      const roomActive = Array.isArray(roomPlayers) ? roomPlayers.filter((p) => !(p.is_idle || p.idle)) : [];
+      // Everyone locked: the room is about to auto-reveal, so a manual reveal would 409.
+      const everyoneLocked = roomActive.length > 0 && roomActive.every((p) => Boolean(p.is_locked_in || p.locked_in));
+      dom.btnReveal.disabled = phase === 'GRADING' || everyoneLocked;
     }
   }
 
@@ -2886,7 +2912,7 @@
 
   async function submitAndReveal() {
     const q = getQuestion(app.roomState);
-    if (!q) return;
+    if (!q || dom.btnReveal.disabled) return;
     try {
       await saveDraft(q);
       await apiRequest('/reveal', {
@@ -2894,6 +2920,8 @@
         body: { question_id: q.id }
       });
     } catch (err) {
+      // 409: the room already left ACTIVE (auto-reveal race); the next snapshot shows it.
+      if (err && err.status === 409) return;
       showToast('REVEAL FAILED: ' + err.message, 'err');
     }
   }
