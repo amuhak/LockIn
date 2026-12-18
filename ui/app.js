@@ -1026,7 +1026,23 @@
     return { question_id: q.id, selected: app.selectedKeys.slice() };
   }
 
+  // True when the current question has something lockable (the server rejects empty lock-ins).
+  function hasLockableDraft(q) {
+    if (!q) return false;
+    const qType = String(q.type || q.q_type || 'single').toLowerCase();
+    if (qType === 'numeric') return dom.numericInput.value.trim() !== '';
+    if (qType === 'short_answer') return dom.shortInput.value.trim() !== '';
+    if (qType === 'ordering') return app.orderingIDs.length > 0;
+    return app.selectedKeys.length > 0;
+  }
+
+  function syncLockInEnabled(q) {
+    const phase = app.roomState && app.roomState.state ? String(app.roomState.state).toUpperCase() : '';
+    dom.btnLockin.disabled = phase === 'GRADING' || app.lockedIn || !hasLockableDraft(q);
+  }
+
   function updateDraftStatusUI(q) {
+    syncLockInEnabled(q);
     if (!q) {
       dom.actDraftMeta.textContent = 'DRAFT: NONE';
       return;
@@ -2146,7 +2162,7 @@
       dom.revealPanel.hidden = true;
       dom.actionsRevealed.hidden = true;
       dom.actionsActive.hidden = false;
-      dom.btnLockin.disabled = phase === 'GRADING' || app.lockedIn;
+      syncLockInEnabled(q);
       dom.btnChangeAnswer.hidden = !app.lockedIn || phase === 'GRADING';
       dom.btnReveal.disabled = phase === 'GRADING';
     }
@@ -2777,6 +2793,10 @@
   async function lockInCurrent() {
     const q = getQuestion(app.roomState);
     if (!q || app.lockedIn) return;
+    if (!hasLockableDraft(q)) {
+      showToast('PICK OR ENTER AN ANSWER FIRST', 'warn');
+      return;
+    }
     if (app.numericDebounceId) {
       clearTimeout(app.numericDebounceId);
       app.numericDebounceId = null;

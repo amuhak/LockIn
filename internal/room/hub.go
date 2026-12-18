@@ -1429,6 +1429,11 @@ func (h *Hub) LockIn(userID string, in AnswerInput) error {
 		}
 		return nil
 	}
+	if !hasAnswerContent(sub) {
+		// Nothing selected or typed (and no saved draft): locking would grade a blank answer as 0.
+		h.mu.Unlock()
+		return fmt.Errorf("%w: choose or enter an answer before locking in", ErrBadInput)
+	}
 	rawAns, err := json.Marshal(sub)
 	if err != nil {
 		h.mu.Unlock()
