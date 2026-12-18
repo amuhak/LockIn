@@ -8,6 +8,7 @@ import (
 	"math/rand/v2"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -235,6 +236,19 @@ type fuzzExecState struct {
 	dirIDs     []int64
 	qSeq       int
 	simNow     time.Time
+	clockMu    sync.Mutex // the hub's timer goroutines read simNow concurrently
+}
+
+func (st *fuzzExecState) now() time.Time {
+	st.clockMu.Lock()
+	defer st.clockMu.Unlock()
+	return st.simNow
+}
+
+func (st *fuzzExecState) advance(d time.Duration) {
+	st.clockMu.Lock()
+	st.simNow = st.simNow.Add(d)
+	st.clockMu.Unlock()
 }
 
 func executeFuzzStep(t *testing.T, h *Hub, st *fuzzExecState, step int, b byte) {
@@ -371,9 +385,9 @@ func executeFuzzStep(t *testing.T, h *Hub, st *fuzzExecState, step int, b byte) 
 	case fuzzOpTick:
 		if alt == 3 {
 			// Advance beyond BrainOfflineAfter (90s) to exercise brain offline decay.
-			st.simNow = st.simNow.Add(95 * time.Second)
+			st.advance(95 * time.Second)
 		} else {
-			st.simNow = st.simNow.Add(time.Second)
+			st.advance(time.Second)
 		}
 		h.onTick()
 		if alt == 2 {
@@ -588,7 +602,7 @@ func FuzzRoomStateMachine(f *testing.F) {
 			TickInterval:        24 * time.Hour,
 			RNG:                 rand.New(rand.NewPCG(7, 13)),
 			NowFunc: func() time.Time {
-				return st.simNow
+				return st.now()
 			},
 		})
 		if err != nil {
@@ -661,7 +675,7 @@ func TestStateMachineRandomizedRestartRecovery(t *testing.T) {
 			TickInterval:        24 * time.Hour,
 			RNG:                 rand.New(rand.NewPCG(7, 13)),
 			NowFunc: func() time.Time {
-				return st.simNow
+				return st.now()
 			},
 		})
 		if err != nil {
