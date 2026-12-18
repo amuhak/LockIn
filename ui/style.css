@@ -483,6 +483,11 @@ code, pre {
   overflow-x: auto;
 }
 
+.rams-latex-hint {
+  margin-top: 4px;
+  color: var(--accent);
+}
+
 .rams-mermaid-scope {
   padding: 4px 0;
 }

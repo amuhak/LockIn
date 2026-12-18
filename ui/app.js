@@ -492,17 +492,21 @@
     return escapeHtml(segment).replace(/\r?\n/g, '<br>');
   }
 
-  // Display math cannot wrap: shrink it to fit a narrow scope (floor 55%; below that it scrolls).
+  // Display math cannot wrap: shrink it to fit a narrow scope (floor 75% so it stays
+  // readable; below that it scrolls sideways and a visible hint says so).
   function fitLatexScope(div) {
     div.style.fontSize = '';
+    const hint = div.parentNode && div.parentNode.querySelector('.rams-latex-hint');
+    if (hint) hint.hidden = true;
     const avail = div.clientWidth;
     if (!avail || div.scrollWidth <= avail) return;
     const base = parseFloat(getComputedStyle(div).fontSize) || 16;
     let size = base;
-    for (let i = 0; i < 3 && div.scrollWidth > avail && size > base * 0.55; i++) {
-      size = Math.max(base * 0.55, size * (avail / div.scrollWidth) * 0.98);
+    for (let i = 0; i < 3 && div.scrollWidth > avail && size > base * 0.75; i++) {
+      size = Math.max(base * 0.75, size * (avail / div.scrollWidth) * 0.98);
       div.style.fontSize = size.toFixed(2) + 'px';
     }
+    if (hint && div.scrollWidth > avail + 1) hint.hidden = false;
   }
 
   window.addEventListener('resize', () => {
@@ -829,6 +833,11 @@
         div.appendChild(pre);
       }
       container.appendChild(div);
+      const latexHint = document.createElement('div');
+      latexHint.className = 'rams-latex-hint micro';
+      latexHint.textContent = 'WIDE FORMULA // SCROLL SIDEWAYS ->';
+      latexHint.hidden = true;
+      container.appendChild(latexHint);
       requestAnimationFrame(() => fitLatexScope(div));
     } else if (vType === 'mermaid') {
       const slot = document.createElement('div');
