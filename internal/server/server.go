@@ -49,6 +49,7 @@ const (
 	maxImportBytes    = 2 << 20 // 2 MiB
 	sseKeepalive      = 15 * time.Second
 	loginRateLimit    = 10 // attempts per minute, per client IP and per username
+	joinRateLimit     = 60 // new-member joins per minute, per client IP
 	defaultAppVersion = "0.4.0"
 )
 
@@ -69,6 +70,7 @@ type Options struct {
 	ExtractorCmd       string
 	AutoApproveUploads bool
 	Version            string
+	JoinRateLimit      int // new-member joins per minute per client IP (0 = default 60, <0 unlimited)
 }
 
 type cachedAsset struct {
@@ -1226,11 +1228,38 @@ func (s *Server) handleJoin(w http.ResponseWriter, r *http.Request) {
 	if s.opts.Hosted {
 		joinRole = "guest"
 	}
+	// A device that already belongs to this room rejoins as the same user (no new member, so
+	// it neither counts against the room cap nor the per-IP join rate limit).
+	if cookieUser != nil && hub.HasPlayer(cookieUser.ID) {
+		userView, err := hub.JoinAccount(cookieUser, "")
+		if err != nil {
+			writeRoomErrJSON(w, r, err)
+			return
+		}
+		writeJSON(w, r, http.StatusOK, map[string]any{
+			"me":         userView,
+			"room_state": hub.Snapshot(userView.ID),
+		})
+		return
+	}
+	if limit := s.opts.JoinRateLimit; limit >= 0 {
+		if limit == 0 {
+			limit = joinRateLimit
+		}
+		if !s.auth.AllowRate("join:ip:"+remoteIP(r), limit, time.Minute) {
+			w.Header().Set("Retry-After", "60")
+			writeErrorJSON(w, r, http.StatusTooManyRequests, "too many joins from your network; try again in a minute")
+			return
+		}
+	}
 	userView, err := hub.JoinWithRole(req.DisplayName, joinRole, s.isTrustedLocalOperator(r))
 	if err != nil {
 		status := http.StatusInternalServerError
-		if errors.Is(err, room.ErrBadInput) {
+		switch {
+		case errors.Is(err, room.ErrBadInput):
 			status = http.StatusBadRequest
+		case errors.Is(err, room.ErrRoomFull):
+			status = http.StatusConflict
 		}
 		writeErrorJSON(w, r, status, err.Error())
 		return
@@ -2617,7 +2646,7 @@ func writeRoomErrJSON(w http.ResponseWriter, r *http.Request, err error) {
 	switch {
 	case errors.Is(err, room.ErrRateLimited):
 		writeErrorJSON(w, r, http.StatusTooManyRequests, err.Error())
-	case errors.Is(err, room.ErrInvalidState):
+	case errors.Is(err, room.ErrInvalidState), errors.Is(err, room.ErrRoomFull):
 		writeErrorJSON(w, r, http.StatusConflict, err.Error())
 	case errors.Is(err, room.ErrNoSpacedRep), errors.Is(err, room.ErrNotFound):
 		writeErrorJSON(w, r, http.StatusNotFound, err.Error())

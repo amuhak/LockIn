@@ -39,6 +39,7 @@ const (
 	defaultClarifyTimeout      = 60 * time.Second
 	defaultDisconnectGrace     = 15 * time.Second
 	defaultBroadcastInterval   = 150 * time.Millisecond
+	defaultMaxPlayers          = 100
 	defaultLongQuestionGrace   = 60 * time.Second
 	maxDirectiveRemaining      = 100
 	directiveRateWindow        = 1 * time.Minute
@@ -51,6 +52,7 @@ var (
 	ErrNoSpacedRep  = errors.New("room: no spaced-repetition questions due")
 	ErrBadInput     = errors.New("room: invalid request payload")
 	ErrNotFound     = errors.New("room: resource not found")
+	ErrRoomFull     = errors.New("room: player limit reached")
 )
 
 // ValidationRejectedError carries structured 422 validation errors on /push.
@@ -76,6 +78,7 @@ type Config struct {
 	ClarifyTimeout      time.Duration // how long an unanswered Ask Why blocks vote-to-next (default 60s)
 	DisconnectGrace     time.Duration // dropped SSE stream counts as idle only after this (default 15s; <0 disables)
 	LongQuestionGrace   time.Duration // extra blur grace on numeric/short_answer while ACTIVE (default 60s; <0 disables)
+	MaxPlayers          int           // max members per room (default 100; <0 unlimited); existing members may always rejoin
 	BroadcastInterval   time.Duration // min gap between coalesced SSE state broadcasts (default 150ms; <0 broadcasts every change immediately)
 	RNG                 *rand.Rand
 	NowFunc             func() time.Time
@@ -516,6 +519,9 @@ func NewHub(database *db.DB, cfg Config) (*Hub, error) {
 	}
 	if cfg.ClarifyTimeout <= 0 {
 		cfg.ClarifyTimeout = defaultClarifyTimeout
+	}
+	if cfg.MaxPlayers == 0 {
+		cfg.MaxPlayers = defaultMaxPlayers
 	}
 	if cfg.BroadcastInterval == 0 {
 		cfg.BroadcastInterval = defaultBroadcastInterval
@@ -988,6 +994,13 @@ func (h *Hub) JoinWithRole(displayName, role string, claimHostIfVacant bool) (*U
 		}
 	}
 
+	if !(claimHostIfVacant && !h.hasHostLocked()) { // a vacant host seat can always be claimed
+		if err := h.checkCapacityLocked(user); err != nil {
+			h.mu.Unlock()
+			return nil, err
+		}
+	}
+
 	if user == nil {
 		if claimHostIfVacant && !h.hasHostLocked() {
 			role = "host"
@@ -1016,6 +1029,23 @@ func (h *Hub) JoinWithRole(displayName, role string, claimHostIfVacant bool) (*U
 	deliverSSE(msgs)
 	h.emitUserActivity()
 	return &UserView{ID: user.ID, DisplayName: user.DisplayName, Role: role}, nil
+}
+
+// checkCapacityLocked rejects a join that would add a new member beyond MaxPlayers.
+// user is nil for a brand-new account; existing members may always rejoin.
+func (h *Hub) checkCapacityLocked(user *db.User) error {
+	if h.cfg.MaxPlayers < 0 {
+		return nil
+	}
+	if user != nil {
+		if _, ok := h.players[user.ID]; ok {
+			return nil
+		}
+	}
+	if len(h.players) >= h.cfg.MaxPlayers {
+		return fmt.Errorf("%w: this room already has %d players", ErrRoomFull, h.cfg.MaxPlayers)
+	}
+	return nil
 }
 
 func (h *Hub) hasHostLocked() bool {
@@ -1060,6 +1090,12 @@ func (h *Hub) JoinAccount(user *db.User, role string) (*UserView, error) {
 	if cleanRole != "host" && cleanRole != "player" && cleanRole != "guest" {
 		h.mu.Unlock()
 		return nil, fmt.Errorf("%w: invalid role %q", ErrBadInput, cleanRole)
+	}
+	if cleanRole != "host" {
+		if err := h.checkCapacityLocked(user); err != nil {
+			h.mu.Unlock()
+			return nil, err
+		}
 	}
 
 	if err := h.db.UpsertRoomMember(h.cfg.RoomID, user.ID, cleanRole); err != nil {
