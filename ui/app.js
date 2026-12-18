@@ -125,6 +125,12 @@
     histDetailId: null,
     disputePending: false,
     directiveRemaining: 5,
+    setupPending: 0,
+    setupQueue: Promise.resolve(),
+    setupSourcesEmbedded: false,
+    setupSourcesHome: null,
+    waitingIsSetup: false,
+    waitingDefaults: { kicker: '', title: '' },
     tokenRevealed: false,
     agentToken: '', // raw token from the last rotate; the server keeps only its hash
     rotatingToken: false,
@@ -207,15 +213,9 @@
     dashUserBadge: $('dash-user-badge'),
     createRoomForm: $('create-room-form'),
     createRoomTitle: $('create-room-title'),
-    createRoomBrain: $('create-room-brain'),
-    createRoomPolicy: $('create-room-policy'),
     landingPanel: $('landing-panel'),
     landingSignupBtn: $('landing-signup-btn'),
     landingLoginBtn: $('landing-login-btn'),
-    createRoomBrainHint: $('create-room-brain-hint'),
-    createRoomPolicyHint: $('create-room-policy-hint'),
-    createRoomAllowGuests: $('create-room-allow-guests'),
-    createRoomAllowGuestUploads: $('create-room-allow-guest-uploads'),
     createRoomError: $('create-room-error'),
     btnRefreshRooms: $('btn-refresh-rooms'),
     roomsList: $('rooms-list'),
@@ -353,6 +353,34 @@
     btnCopyToken: $('btn-copy-token'),
     agentPromptPreview: $('agent-prompt-preview'),
     btnCopyAgentPrompt: $('btn-copy-agent-prompt'),
+
+    setupStage: $('setup-stage'),
+    setupFormSlot: $('setup-form-slot'),
+    setupForm: $('setup-form'),
+    setupBrain: $('setup-brain'),
+    setupBrainHint: $('setup-brain-hint'),
+    setupPolicy: $('setup-policy'),
+    setupPolicyHint: $('setup-policy-hint'),
+    setupAllowGuests: $('setup-allow-guests'),
+    setupAllowGuestUploads: $('setup-allow-guest-uploads'),
+    setupTypes: $('setup-types'),
+    setupTypesCount: $('setup-types-count'),
+    setupDifficulty: $('setup-difficulty'),
+    setupDifficultyHint: $('setup-difficulty-hint'),
+    setupTimer: $('setup-timer'),
+    setupTimerHint: $('setup-timer-hint'),
+    setupDirectiveForm: $('setup-directive-form'),
+    setupDirectiveInput: $('setup-directive-input'),
+    setupDirectiveList: $('setup-directive-list'),
+    setupSourcesSlot: $('setup-sources-slot'),
+    setupError: $('setup-error'),
+    setupStartHint: $('setup-start-hint'),
+    btnStartRoom: $('btn-start-room'),
+    mobSettingsBtn: $('mob-settings-btn'),
+    btnRailSettings: $('btn-rail-settings'),
+    panelSettings: $('panel-settings'),
+    settingsPanelBody: $('settings-panel-body'),
+    closeSettingsBtn: $('close-settings-btn'),
 
     panelSources: $('panel-sources'),
     closeSourcesBtn: $('close-sources-btn'),
@@ -1354,6 +1382,12 @@
     const utilityCell = dom.btnOpenDashboard.closest('.rams-cell');
     if (utilityCell) utilityCell.hidden = onDashboard || prejoin;
     dom.appGrid.classList.toggle('is-prejoin', prejoin);
+    // Setup: only the setup screen is shown (no live rail, no sources/log drawers).
+    const inSetup = !onDashboard && !prejoin && Boolean(app.roomState && app.roomState.setup);
+    dom.appGrid.classList.toggle('is-setup', inSetup);
+    const showSettings = !onDashboard && !prejoin && !inSetup && isRoomHost();
+    [dom.mobSettingsBtn, dom.btnRailSettings].forEach((b) => { b.hidden = !showSettings; });
+    if (!showSettings && !dom.panelSettings.hidden) closeAllPanels();
 
     if (hosted && user) {
       dom.stripAccountCell.hidden = false;
@@ -1366,15 +1400,15 @@
     const onHostedHome = hosted && !IS_ROOM_ROUTE;
     dom.appGrid.classList.toggle('is-hosted-home', onHostedHome);
     const noPanels = onHostedHome || prejoin;
-    dom.btnOpenSources.hidden = noPanels;
+    dom.btnOpenSources.hidden = noPanels || inSetup;
     dom.btnOpenPair.hidden = noPanels;
     dom.btnOpenAgent.hidden = noPanels;
-    dom.btnOpenHistory.hidden = noPanels;
-    dom.mobSourcesBtn.hidden = noPanels;
-    dom.mobHistoryBtn.hidden = noPanels;
+    dom.btnOpenHistory.hidden = noPanels || inSetup;
+    dom.mobSourcesBtn.hidden = noPanels || inSetup;
+    dom.mobHistoryBtn.hidden = noPanels || inSetup;
     dom.mobPairBtn.hidden = noPanels;
     dom.mobAgentBtn.hidden = noPanels;
-    dom.mobRailToggle.hidden = noPanels;
+    dom.mobRailToggle.hidden = noPanels || inSetup;
     if (prejoin) {
       dom.ramsRail.classList.remove('mob-open');
       dom.mobRailToggle.classList.remove('open');
@@ -1424,7 +1458,8 @@
         'NEXT: ' + choiceLabel(TARGET_POLICIES, rm.target_policy || 'weakest_active').toUpperCase(),
         rm.allow_guests === false ? 'AUTH ONLY' : 'GUESTS OK'
       ];
-      if (rm.state) parts.push('STATE: ' + enumLabel(rm.state));
+      if (rm.setup) parts.push('NOT STARTED (SETUP)');
+      else if (rm.state) parts.push('STATE: ' + enumLabel(rm.state));
       meta.textContent = parts.join(' // ');
 
       info.appendChild(title);
@@ -1548,34 +1583,8 @@
     });
   }
 
-  // Guest uploads need guests: while ALLOW GUESTS is off, uploads are unticked and disabled.
-  function syncCreateRoomGuests() {
-    const guests = dom.createRoomAllowGuests.checked;
-    dom.createRoomAllowGuestUploads.disabled = !guests;
-    if (!guests) dom.createRoomAllowGuestUploads.checked = false;
-  }
-
-  // Explains the create-room choices and makes the default one that works on this server:
-  // without a server AI, only the coding-agent mode can produce questions.
-  function syncCreateRoomChoices() {
-    const hasAI = Boolean(app.globalMeta && app.globalMeta.has_fallback_llm);
-    Array.from(dom.createRoomBrain.options).forEach((opt) => {
-      const needsAI = opt.value !== 'agent';
-      opt.disabled = needsAI && !hasAI;
-      opt.textContent = choiceLabel(BRAIN_MODES, opt.value) + (opt.disabled ? ' (server has no AI configured)' : '');
-    });
-    if (dom.createRoomBrain.selectedOptions[0] && dom.createRoomBrain.selectedOptions[0].disabled) {
-      dom.createRoomBrain.value = 'agent';
-    }
-    const brain = BRAIN_MODES[dom.createRoomBrain.value];
-    dom.createRoomBrainHint.textContent = brain ? brain.hint : '';
-    const policy = TARGET_POLICIES[dom.createRoomPolicy.value];
-    dom.createRoomPolicyHint.textContent = policy ? policy.hint : '';
-  }
-
   async function loadHostedDashboard() {
     if (!app.globalMeta || !app.globalMeta.user) return;
-    syncCreateRoomChoices();
     try {
       const res = await apiGlobal('/rooms');
       const rooms = Array.isArray(res) ? res : ((res && (res.rooms || res.items)) || []);
@@ -1673,7 +1682,7 @@
     const meta = app.meta || {};
     const title = (state && state.title) || meta.title || ('ROOM ' + ROOM_ID.toUpperCase());
     const roomName = (state && state.title) || meta.title || ROOM_ID;
-    const phase = (state && state.state) ? String(state.state).toUpperCase() : 'CONNECTING';
+    const phase = (state && state.setup) ? 'SETUP' : ((state && state.state) ? String(state.state).toUpperCase() : 'CONNECTING');
     const me = getMe();
 
     if (!me) {
@@ -2146,7 +2155,8 @@
     const hasFallback = Boolean((meta && meta.has_fallback_llm) || (state && state.has_fallback_llm));
     const canFallback = hasFallback && isRoomHost();
     // the replay action needs a joined device cookie (#48)
-    if (!brainOnline && getMe() && (!neverConnected || spacedDue > 0 || canFallback)) {
+    const inSetup = Boolean(state && state.setup);
+    if (!inSetup && !brainOnline && getMe() && (!neverConnected || spacedDue > 0 || canFallback)) {
       dom.brainOfflineWarn.hidden = false;
       dom.brainOfflineWarn.classList.toggle('is-waiting', neverConnected);
       const due = spacedDue > 0 ? (spacedDue + ' SPACED-REP ITEM(S) DUE FOR ZERO-COST REPLAY.') : '';
@@ -2268,14 +2278,20 @@
     }
   }
 
+  // The rail list and the setup screen's custom-instructions list show the same directives.
   function renderDirectives(directives) {
-    dom.directiveList.textContent = '';
+    renderDirectiveList(dom.directiveList, directives);
+    renderDirectiveList(dom.setupDirectiveList, directives);
+  }
+
+  function renderDirectiveList(target, directives) {
+    target.textContent = '';
     const activeDirs = (Array.isArray(directives) ? directives : []).filter((d) => d.active !== false);
     if (activeDirs.length === 0) {
       const note = document.createElement('div');
       note.className = 'rams-empty-note';
       note.textContent = 'NO ACTIVE STEERING DIRECTIVES';
-      dom.directiveList.appendChild(note);
+      target.appendChild(note);
       return;
     }
 
@@ -2305,7 +2321,7 @@
       meta.appendChild(delBtn);
       item.appendChild(textSpan);
       item.appendChild(meta);
-      dom.directiveList.appendChild(item);
+      target.appendChild(item);
     });
   }
 
@@ -2361,6 +2377,7 @@
       }
 
       dom.waitingStage.hidden = true;
+      hideSetupStage();
       dom.questionStage.hidden = true;
       dom.optionsList.hidden = true;
       dom.numericScope.hidden = true;
@@ -2373,6 +2390,13 @@
       return;
     }
     dom.joinGate.hidden = true;
+
+    // Setup phase: the host configures the room, everyone else waits. No question exists yet.
+    if (state && state.setup) {
+      renderSetupState(state);
+      return;
+    }
+    leaveSetupState();
 
     // Waiting state when no active question
     if (!q || phase === 'WAITING_FOR_Q') {
@@ -2541,6 +2565,10 @@
     dom.panelAgent.hidden = true;
     dom.panelSources.hidden = true;
     dom.panelHistory.hidden = true;
+    if (!dom.panelSettings.hidden) {
+      dom.panelSettings.hidden = true;
+      placeSetupForm('stage'); // the form's home between visits
+    }
   }
 
   function isFocusable(el) {
@@ -2574,7 +2602,7 @@
   }
 
   function trapTab(e) {
-    const panel = [dom.panelPair, dom.panelAgent, dom.panelSources, dom.panelHistory].find((p) => !p.hidden);
+    const panel = [dom.panelPair, dom.panelAgent, dom.panelSources, dom.panelHistory, dom.panelSettings].find((p) => !p.hidden);
     if (!panel) return;
     const focusables = Array.from(panel.querySelectorAll(
       'button, a[href], input, select, textarea, [tabindex]:not([tabindex="-1"])'
@@ -2726,9 +2754,10 @@
 
     clearTimeout(sourcesPollTimer);
     sourcesPollTimer = null;
-    if (processing > 0 && !dom.panelSources.hidden) {
+    const listVisible = () => !dom.panelSources.hidden || Boolean(app.setupSourcesEmbedded);
+    if (processing > 0 && listVisible()) {
       sourcesPollTimer = setTimeout(() => {
-        if (!dom.panelSources.hidden && !document.hidden) refreshSourcesList();
+        if (listVisible() && !document.hidden) refreshSourcesList();
         else renderSourcesSummary(items); // re-arm without fetching while hidden
       }, 4000);
     }
@@ -3702,6 +3731,308 @@
     }
   }
 
+
+  // --------------------------------------------------------------------------
+  // Room setup & settings (host)
+  // One form: inline on the setup screen until START, then reopened in a panel.
+  // Every control saves as it changes (PATCH /api/rooms/{id}/settings).
+  // --------------------------------------------------------------------------
+  const Q_TYPE_KEYS = ['single', 'multiple', 'numeric', 'short_answer', 'ordering'];
+  const DIFFICULTY_HINTS = {
+    easy: 'Recall and direct use of one idea.',
+    medium: 'Multi-step problems with a few edge cases.',
+    hard: 'Tricky edge cases and several ideas combined.',
+    adaptive: 'Follows each player: harder when they keep getting it right, easier when they struggle.'
+  };
+  const START_HINTS = {
+    api: 'The built-in AI writes question 1 as soon as you press START.',
+    agent: 'Question 1 appears once your coding agent sends it. After START, use COPY AGENT PROMPT to connect one.',
+    hybrid: 'The built-in AI writes question 1 as soon as you press START; your coding agent can grade and answer Ask Why.'
+  };
+
+  function timerHintText(sec) {
+    return Number(sec) > 0
+      ? 'Every question gets ' + sec + ' seconds, whatever the question writer asks for. +30S still extends a running clock.'
+      : 'The question writer picks 30 to 120 seconds per question, based on how long it takes.';
+  }
+
+  function setSetupError(msg) {
+    dom.setupError.textContent = msg || '';
+    dom.setupError.hidden = !msg;
+  }
+
+  function hasServerAI() {
+    return Boolean((app.meta && app.meta.has_fallback_llm) || (app.globalMeta && app.globalMeta.has_fallback_llm) ||
+      (app.roomState && app.roomState.has_fallback_llm));
+  }
+
+  // Mirrors the room's settings into the form. Skipped while a save is in flight so a
+  // late state broadcast never undoes what the host just clicked.
+  function syncSetupForm(state) {
+    if (!state || app.setupPending > 0) return;
+    const hasAI = hasServerAI();
+    const brain = String(state.brain_mode || 'agent');
+    Array.from(dom.setupBrain.options).forEach((opt) => {
+      const needsAI = opt.value !== 'agent';
+      opt.disabled = needsAI && !hasAI && opt.value !== brain;
+      opt.textContent = choiceLabel(BRAIN_MODES, opt.value) + (needsAI && !hasAI ? ' (server has no AI configured)' : '');
+    });
+    dom.setupBrain.value = brain;
+    dom.setupBrainHint.textContent = (BRAIN_MODES[brain] && BRAIN_MODES[brain].hint) || '';
+    const policy = String(state.target_policy || 'weakest_active');
+    dom.setupPolicy.value = policy;
+    dom.setupPolicyHint.textContent = (TARGET_POLICIES[policy] && TARGET_POLICIES[policy].hint) || '';
+    const guests = state.allow_guests !== false;
+    dom.setupAllowGuests.checked = guests;
+    dom.setupAllowGuestUploads.checked = guests && Boolean(state.allow_guest_uploads);
+    dom.setupAllowGuestUploads.disabled = !guests;
+
+    const types = Array.isArray(state.question_types) && state.question_types.length ? state.question_types : Q_TYPE_KEYS;
+    let on = 0;
+    dom.setupTypes.querySelectorAll('[data-q-type]').forEach((cb) => {
+      cb.checked = types.indexOf(cb.dataset.qType) !== -1;
+      if (cb.checked) on += 1;
+    });
+    dom.setupTypesCount.textContent = '// ' + on + ' OF ' + Q_TYPE_KEYS.length + ' ON';
+
+    const diff = String(state.difficulty || 'adaptive');
+    dom.setupDifficulty.querySelectorAll('[data-difficulty]').forEach((b) => {
+      const active = b.dataset.difficulty === diff;
+      b.classList.toggle('active', active);
+      b.setAttribute('aria-pressed', active ? 'true' : 'false');
+    });
+    dom.setupDifficultyHint.textContent = DIFFICULTY_HINTS[diff] || '';
+
+    const timer = Number(state.timer_sec || 0);
+    dom.setupTimer.querySelectorAll('[data-timer]').forEach((b) => {
+      const active = Number(b.dataset.timer) === timer;
+      b.classList.toggle('active', active);
+      b.setAttribute('aria-pressed', active ? 'true' : 'false');
+    });
+    dom.setupTimerHint.textContent = timerHintText(timer);
+    dom.setupStartHint.textContent = START_HINTS[brain] || '';
+  }
+
+  function saveRoomSettings(body) {
+    app.setupPending += 1;
+    setSetupError('');
+    const run = () => apiGlobal('/rooms/' + encodeURIComponent(ROOM_ID) + '/settings', { method: 'PATCH', body: body });
+    app.setupQueue = app.setupQueue.then(run).then((res) => {
+      app.setupPending -= 1;
+      app.setupSaveFailed = false;
+      // Seed local state from the saved room so the form does not flash back before SSE catches up.
+      if (res && app.roomState) {
+        const keys = ['brain_mode', 'target_policy', 'allow_guests', 'allow_guest_uploads', 'question_types', 'difficulty', 'timer_sec'];
+        const next = Object.assign({}, app.roomState);
+        keys.forEach((k) => { if (res[k] !== undefined) next[k] = res[k]; });
+        app.roomState = next;
+      }
+    }, (err) => {
+      app.setupPending -= 1;
+      app.setupSaveFailed = true;
+      setSetupError(err.message);
+      showToast('SETTINGS NOT SAVED: ' + err.message, 'err');
+    }).then(() => {
+      if (app.setupPending === 0 && app.roomState) syncSetupForm(app.roomState);
+    });
+    return app.setupQueue;
+  }
+
+  // The upload control and sources list live in the Sources panel; during setup the same
+  // DOM nodes (and so the same upload code) are shown inline instead.
+  function embedSetupSources() {
+    if (app.setupSourcesEmbedded) return;
+    const upload = $('sources-upload-section');
+    const list = dom.sourcesList.closest('.rams-panel-section');
+    if (!upload || !list) return;
+    app.setupSourcesHome = [upload, list].map((node) => {
+      const ph = document.createComment('sources-home');
+      node.parentNode.insertBefore(ph, node);
+      return { node: node, ph: ph };
+    });
+    app.setupSourcesHome.forEach((h) => dom.setupSourcesSlot.appendChild(h.node));
+    app.setupSourcesEmbedded = true;
+    refreshSourcesList();
+  }
+
+  function restoreSetupSources() {
+    if (!app.setupSourcesEmbedded) return;
+    (app.setupSourcesHome || []).forEach((h) => {
+      h.ph.parentNode.insertBefore(h.node, h.ph);
+      h.ph.remove();
+    });
+    app.setupSourcesHome = null;
+    app.setupSourcesEmbedded = false;
+  }
+
+  function placeSetupForm(where) {
+    const panel = where === 'panel';
+    (panel ? dom.settingsPanelBody : dom.setupFormSlot).appendChild(dom.setupForm);
+    dom.setupForm.classList.toggle('is-panel', panel);
+  }
+
+  function openSettingsPanel() {
+    openPanel(dom.panelSettings); // first: opening hides every panel, which re-homes the form
+    placeSetupForm('panel');
+    setSetupError('');
+    syncSetupForm(app.roomState);
+  }
+
+  function hideSetupStage() {
+    dom.setupStage.hidden = true;
+    restoreSetupSources();
+  }
+
+  // Shown instead of the live room while state.setup is true. Hosts get the form;
+  // everyone else a calm "host is setting up" screen (they can already be joined).
+  function renderSetupState(state) {
+    dom.questionStage.hidden = true;
+    dom.optionsList.hidden = true;
+    dom.numericScope.hidden = true;
+    dom.shortScope.hidden = true;
+    dom.orderingScope.hidden = true;
+    dom.gradingBanner.hidden = true;
+    dom.revealPanel.hidden = true;
+    dom.actionsActive.hidden = true;
+    dom.actionsRevealed.hidden = true;
+    app.activeQuestionId = null;
+    app.activeVisual = null;
+
+    // Settings and START are account endpoints: a phone paired into this room (room-scoped
+    // session, no global user) is host here but cannot call them.
+    const pairedOnly = isHostedMode() && !(app.globalMeta && app.globalMeta.user);
+    if (isRoomHost() && !pairedOnly) {
+      dom.waitingStage.hidden = true;
+      dom.setupStage.hidden = false;
+      placeSetupForm('stage');
+      embedSetupSources();
+      syncSetupForm(state);
+      return;
+    }
+    hideSetupStage();
+    dom.waitingStage.hidden = false;
+    dom.waitingKicker.textContent = 'ROOM SETUP // HOST IS BUSY';
+    if (isRoomHost()) {
+      dom.waitingTitle.textContent = 'Finish setup on your signed-in device';
+      dom.waitingSub.textContent = 'This device is paired into the room only, so it cannot change settings or press START. It switches to the first question by itself.';
+    } else {
+      dom.waitingTitle.textContent = 'The host is setting up this room';
+      dom.waitingSub.textContent = 'Questions begin when the host presses START. You are already in: this page switches to the first question by itself.';
+    }
+    dom.waitingSpacedBtn.hidden = true;
+    app.waitingIsSetup = true;
+  }
+
+  function leaveSetupState() {
+    hideSetupStage();
+    if (app.waitingIsSetup) {
+      dom.waitingKicker.textContent = app.waitingDefaults.kicker;
+      dom.waitingTitle.textContent = app.waitingDefaults.title;
+      app.waitingIsSetup = false;
+    }
+  }
+
+  async function startRoom() {
+    dom.btnStartRoom.disabled = true;
+    try {
+      await app.setupQueue; // let any pending save land first
+      if (app.setupSaveFailed) {
+        showToast('FIX THE SETTINGS ERROR BEFORE STARTING', 'err');
+        return;
+      }
+      setSetupError('');
+      await apiGlobal('/rooms/' + encodeURIComponent(ROOM_ID) + '/start', { method: 'POST' });
+      showToast('ROOM STARTED', 'ok');
+      const st = await apiRequest('/snapshot');
+      if (st) renderState(st);
+    } catch (err) {
+      setSetupError(err.message);
+      showToast('START FAILED: ' + err.message, 'err');
+    } finally {
+      dom.btnStartRoom.disabled = false;
+    }
+  }
+
+  // The SSE push normally refreshes the lists; fetch once as well so an add/remove shows at once.
+  async function refreshDirectivesNow() {
+    try {
+      const st = await apiRequest('/snapshot');
+      if (st && Array.isArray(st.directives)) {
+        if (app.roomState) app.roomState.directives = st.directives;
+        renderDirectives(st.directives);
+      }
+    } catch (_) {
+      // the next state broadcast will catch up
+    }
+  }
+
+  function bindSetupEvents() {
+    dom.setupBrain.addEventListener('change', () => saveRoomSettings({ brain_mode: dom.setupBrain.value }));
+    dom.setupPolicy.addEventListener('change', () => saveRoomSettings({ target_policy: dom.setupPolicy.value }));
+    dom.setupAllowGuests.addEventListener('change', () => {
+      const guests = dom.setupAllowGuests.checked;
+      // Guest uploads need guests: turning guests off turns uploads off with it.
+      if (!guests) dom.setupAllowGuestUploads.checked = false;
+      dom.setupAllowGuestUploads.disabled = !guests;
+      saveRoomSettings({ allow_guests: guests, allow_guest_uploads: guests && dom.setupAllowGuestUploads.checked });
+    });
+    dom.setupAllowGuestUploads.addEventListener('change', () => {
+      saveRoomSettings({ allow_guest_uploads: dom.setupAllowGuestUploads.checked });
+    });
+    dom.setupTypes.addEventListener('change', (e) => {
+      const boxes = Array.from(dom.setupTypes.querySelectorAll('[data-q-type]'));
+      const on = boxes.filter((b) => b.checked).map((b) => b.dataset.qType);
+      if (on.length === 0) {
+        e.target.checked = true; // a room needs at least one question type
+        setSetupError('Keep at least one question type on.');
+        return;
+      }
+      dom.setupTypesCount.textContent = '// ' + on.length + ' OF ' + Q_TYPE_KEYS.length + ' ON';
+      saveRoomSettings({ question_types: on });
+    });
+    dom.setupDifficulty.addEventListener('click', (e) => {
+      const b = e.target.closest('[data-difficulty]');
+      if (!b) return;
+      dom.setupDifficulty.querySelectorAll('[data-difficulty]').forEach((x) => {
+        x.classList.toggle('active', x === b);
+        x.setAttribute('aria-pressed', x === b ? 'true' : 'false');
+      });
+      dom.setupDifficultyHint.textContent = DIFFICULTY_HINTS[b.dataset.difficulty] || '';
+      saveRoomSettings({ difficulty: b.dataset.difficulty });
+    });
+    dom.setupTimer.addEventListener('click', (e) => {
+      const b = e.target.closest('[data-timer]');
+      if (!b) return;
+      dom.setupTimer.querySelectorAll('[data-timer]').forEach((x) => {
+        x.classList.toggle('active', x === b);
+        x.setAttribute('aria-pressed', x === b ? 'true' : 'false');
+      });
+      dom.setupTimerHint.textContent = timerHintText(Number(b.dataset.timer));
+      saveRoomSettings({ timer_sec: Number(b.dataset.timer) });
+    });
+    dom.setupDirectiveForm.addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const text = dom.setupDirectiveInput.value.trim();
+      if (!text) return;
+      try {
+        await apiRequest('/directives', { method: 'POST', body: { text: text, remaining: null } });
+        dom.setupDirectiveInput.value = '';
+        refreshDirectivesNow();
+      } catch (err) {
+        showToast('INSTRUCTION NOT ADDED: ' + err.message, 'err');
+      }
+    });
+    dom.setupDirectiveList.addEventListener('click', (e) => {
+      const btn = e.target.closest('[data-delete-directive-id]');
+      if (btn) removeDirective(btn.dataset.deleteDirectiveId).then(refreshDirectivesNow);
+    });
+    dom.btnStartRoom.addEventListener('click', startRoom);
+    [dom.mobSettingsBtn, dom.btnRailSettings].forEach((b) => {
+      if (b) b.addEventListener('click', openSettingsPanel);
+    });
+    dom.closeSettingsBtn.addEventListener('click', closeAllPanels);
+  }
+
   // --------------------------------------------------------------------------
   // BroadcastChannel Leader Election & SSE Client
   // --------------------------------------------------------------------------
@@ -3745,7 +4076,7 @@
       if (app.roomState) app.roomState.directives = list;
       renderDirectives(list);
     } else if (eventName === 'sources') {
-      if (!dom.panelSources.hidden) refreshSourcesList();
+      if (!dom.panelSources.hidden || app.setupSourcesEmbedded) refreshSourcesList();
       else refreshRailSourcesCount();
     } else if (eventName === 'toast' && payload) {
       showToast(payload.message || payload.text || String(rawData), payload.kind || payload.level || '');
@@ -3944,6 +4275,7 @@
   // Event Binding
   // --------------------------------------------------------------------------
   function bindEvents() {
+    bindSetupEvents();
     // Polarity toggle (desktop + mobile)
     dom.polarityGroup.addEventListener('click', (e) => {
       const btn = e.target.closest('[data-polarity]');
@@ -4093,8 +4425,6 @@
       return true;
     };
     dom.createRoomTitle.addEventListener('input', checkCreateRoomTitle);
-    dom.createRoomAllowGuests.addEventListener('change', syncCreateRoomGuests);
-    syncCreateRoomGuests();
 
     dom.createRoomForm.addEventListener('submit', async (e) => {
       e.preventDefault();
@@ -4111,17 +4441,25 @@
       try {
         const res = await apiGlobal('/rooms', {
           method: 'POST',
+          // Only the title is asked here; everything else is chosen on the room's setup screen.
+          // The default brain is the built-in AI when this server has one, else your coding agent.
           body: {
             title: title,
-            brain_mode: dom.createRoomBrain.value,
-            target_policy: dom.createRoomPolicy.value,
-            allow_guests: dom.createRoomAllowGuests.checked,
-            allow_guest_uploads: dom.createRoomAllowGuestUploads.checked
+            brain_mode: app.globalMeta && app.globalMeta.has_fallback_llm ? 'api' : 'agent'
           }
         });
         dom.createRoomTitle.value = '';
         setCreateRoomError('');
-        showToast('ROOM CREATED: ' + ((res && (res.id || (res.room && res.room.id))) || title), 'ok');
+        const newId = res && (res.id || (res.room && res.room.id));
+        if (newId) {
+          try {
+            window.sessionStorage.setItem('lockin_flash', 'ROOM CREATED. SET IT UP, THEN PRESS START.');
+          } catch (_) {
+            // sessionStorage unavailable
+          }
+          window.location.href = ROOT_PREFIX + '/r/' + encodeURIComponent(newId);
+          return;
+        }
         await loadHostedDashboard();
       } catch (err) {
         showToast('CREATE ROOM FAILED: ' + err.message, 'err');
@@ -4129,8 +4467,6 @@
     });
 
     dom.btnRefreshRooms.addEventListener('click', loadHostedDashboard);
-    dom.createRoomBrain.addEventListener('change', syncCreateRoomChoices);
-    dom.createRoomPolicy.addEventListener('change', syncCreateRoomChoices);
 
     dom.roomsList.addEventListener('click', async (e) => {
       const openBtn = e.target.closest('[data-open-room-id]');
@@ -4667,6 +5003,7 @@
   }
 
   function hideRoomStages() {
+    hideSetupStage();
     dom.waitingStage.hidden = true;
     dom.questionStage.hidden = true;
     dom.optionsList.hidden = true;
@@ -4782,6 +5119,7 @@
   }
 
   async function init() {
+    app.waitingDefaults = { kicker: dom.waitingKicker.textContent, title: dom.waitingTitle.textContent };
     initPolarity();
     bindEvents();
     setInterval(renderClock, 1000);

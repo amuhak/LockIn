@@ -29,6 +29,16 @@ type Room struct {
 	CurrentQID        *int64
 	TimerRemaining    *int
 	CreatedAt         int64
+
+	// Setup is true until the host presses START: nothing is generated or served meanwhile.
+	// The zero value (false) is "already started", so legacy rows and local mode need no flag.
+	Setup bool
+	// QuestionTypes is the allowed-type allow-list; empty means all five types.
+	QuestionTypes []string
+	// Difficulty is easy|medium|hard|adaptive ("" is treated as adaptive).
+	Difficulty string
+	// TimerSec overrides every question's timer when non-zero; 0 lets the brain decide.
+	TimerSec int
 }
 
 // User represents a participant or registered account row.
@@ -410,13 +420,15 @@ func (d *DB) EnsureDefaultRoom(id, title, brainMode, agentTokenHash string) (*Ro
 func scanRoom(s rowScanner) (*Room, error) {
 	var r Room
 	var ownerID, agentTokenHash, llmConfig sql.NullString
-	var allowGuests, allowGuestUploads int
+	var allowGuests, allowGuestUploads, setupPending int
 	var currentQID, timerRemaining sql.NullInt64
+	var questionTypes string
 
 	err := s.Scan(
 		&r.ID, &ownerID, &r.Title, &r.BrainMode, &r.TargetPolicy, &allowGuests,
 		&allowGuestUploads, &agentTokenHash, &llmConfig, &r.State,
 		&currentQID, &timerRemaining, &r.CreatedAt,
+		&setupPending, &questionTypes, &r.Difficulty, &r.TimerSec,
 	)
 	if err != nil {
 		return nil, err
@@ -429,7 +441,22 @@ func scanRoom(s rowScanner) (*Room, error) {
 	r.LLMConfigJSON = strPtr(llmConfig)
 	r.CurrentQID = int64Ptr(currentQID)
 	r.TimerRemaining = intPtr(timerRemaining)
+	r.Setup = setupPending != 0
+	r.QuestionTypes = splitTypes(questionTypes)
+	if r.Difficulty == "" {
+		r.Difficulty = "adaptive"
+	}
 	return &r, nil
+}
+
+func splitTypes(csv string) []string {
+	var out []string
+	for _, t := range strings.Split(csv, ",") {
+		if t = strings.TrimSpace(t); t != "" {
+			out = append(out, t)
+		}
+	}
+	return out
 }
 
 func scanRooms(rows *sql.Rows, op string) ([]Room, error) {
@@ -452,7 +479,8 @@ func (d *DB) GetRoom(id string) (*Room, error) {
 	row := d.sql.QueryRow(`
 		SELECT id, owner_id, title, brain_mode, target_policy, allow_guests,
 		       allow_guest_uploads, agent_token_hash, llm_config_json, state,
-		       current_q_id, timer_remaining, created_at
+		       current_q_id, timer_remaining, created_at,
+		       setup_pending, question_types, difficulty, timer_sec
 		FROM rooms
 		WHERE id = ?`, id,
 	)
@@ -488,6 +516,10 @@ func (d *DB) CreateRoom(r *Room) (*Room, error) {
 	if state == "" {
 		state = "WAITING_FOR_Q"
 	}
+	difficulty := strings.TrimSpace(r.Difficulty)
+	if difficulty == "" {
+		difficulty = "adaptive"
+	}
 	createdAt := r.CreatedAt
 	if createdAt == 0 {
 		createdAt = time.Now().Unix()
@@ -497,12 +529,14 @@ func (d *DB) CreateRoom(r *Room) (*Room, error) {
 		INSERT INTO rooms (
 			id, owner_id, title, brain_mode, target_policy, allow_guests,
 			allow_guest_uploads, agent_token_hash, llm_config_json, state,
-			current_q_id, timer_remaining, created_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			current_q_id, timer_remaining, created_at,
+			setup_pending, question_types, difficulty, timer_sec
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		id, nullStrPtr(r.OwnerID), r.Title, brainMode, targetPolicy,
 		boolToInt(r.AllowGuests), boolToInt(r.AllowGuestUploads),
 		nullStrPtr(r.AgentTokenHash), nullStrPtr(r.LLMConfigJSON),
 		state, nullInt64Ptr(r.CurrentQID), nullIntPtr(r.TimerRemaining), createdAt,
+		boolToInt(r.Setup), strings.Join(r.QuestionTypes, ","), difficulty, r.TimerSec,
 	)
 	if err != nil {
 		if isUniqueConstraintErr(err) {
@@ -518,7 +552,8 @@ func (d *DB) ListRooms() ([]Room, error) {
 	rows, err := d.sql.Query(`
 		SELECT id, owner_id, title, brain_mode, target_policy, allow_guests,
 		       allow_guest_uploads, agent_token_hash, llm_config_json, state,
-		       current_q_id, timer_remaining, created_at
+		       current_q_id, timer_remaining, created_at,
+		       setup_pending, question_types, difficulty, timer_sec
 		FROM rooms
 		ORDER BY created_at DESC, rowid DESC`,
 	)
@@ -534,7 +569,8 @@ func (d *DB) ListRoomsForUser(userID string) ([]Room, error) {
 	rows, err := d.sql.Query(`
 		SELECT r.id, r.owner_id, r.title, r.brain_mode, r.target_policy, r.allow_guests,
 		       r.allow_guest_uploads, r.agent_token_hash, r.llm_config_json, r.state,
-		       r.current_q_id, r.timer_remaining, r.created_at
+		       r.current_q_id, r.timer_remaining, r.created_at,
+		       r.setup_pending, r.question_types, r.difficulty, r.timer_sec
 		FROM rooms r
 		WHERE r.owner_id = ?
 		   OR EXISTS (
@@ -606,6 +642,45 @@ func (d *DB) UpdateRoomSettings(
 	}
 
 	return d.GetRoom(roomID)
+}
+
+// UpdateRoomQuestionSettings applies partial question-setting updates (allowed types,
+// difficulty, per-question timer) to roomID and returns the updated Room. Callers validate.
+func (d *DB) UpdateRoomQuestionSettings(roomID string, types *[]string, difficulty *string, timerSec *int) (*Room, error) {
+	var sets []string
+	var args []any
+	if types != nil {
+		sets = append(sets, "question_types = ?")
+		args = append(args, strings.Join(*types, ","))
+	}
+	if difficulty != nil {
+		sets = append(sets, "difficulty = ?")
+		args = append(args, *difficulty)
+	}
+	if timerSec != nil {
+		sets = append(sets, "timer_sec = ?")
+		args = append(args, *timerSec)
+	}
+	if len(sets) > 0 {
+		args = append(args, roomID)
+		res, err := d.sql.Exec("UPDATE rooms SET "+strings.Join(sets, ", ")+" WHERE id = ?", args...)
+		if err != nil {
+			return nil, fmt.Errorf("db.UpdateRoomQuestionSettings: %w", err)
+		}
+		if err := checkRowsAffected(res, "db.UpdateRoomQuestionSettings"); err != nil {
+			return nil, err
+		}
+	}
+	return d.GetRoom(roomID)
+}
+
+// SetRoomSetup sets or clears the room's setup flag (START clears it).
+func (d *DB) SetRoomSetup(roomID string, setup bool) error {
+	res, err := d.sql.Exec(`UPDATE rooms SET setup_pending = ? WHERE id = ?`, boolToInt(setup), roomID)
+	if err != nil {
+		return fmt.Errorf("db.SetRoomSetup: %w", err)
+	}
+	return checkRowsAffected(res, "db.SetRoomSetup")
 }
 
 // DeleteRoom deletes a room by ID (cascading to questions, sources, and members).

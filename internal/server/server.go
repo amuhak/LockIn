@@ -108,6 +108,11 @@ type roomDTO struct {
 	AllowGuestUploads bool    `json:"allow_guest_uploads"`
 	State             string  `json:"state"`
 	CreatedAt         int64   `json:"created_at"`
+	// Setup is true until the host presses START; the question settings follow.
+	Setup         bool     `json:"setup"`
+	QuestionTypes []string `json:"question_types"`
+	Difficulty    string   `json:"difficulty"`
+	TimerSec      int      `json:"timer_sec"`
 }
 
 type sourceDTO struct {
@@ -322,6 +327,7 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("GET /api/rooms", s.handleListRooms)
 	s.mux.HandleFunc("POST /api/rooms", s.handleCreateRoom)
 	s.mux.HandleFunc("PATCH /api/rooms/{id}/settings", s.handleUpdateRoomSettings)
+	s.mux.HandleFunc("POST /api/rooms/{id}/start", s.handleStartRoom)
 	s.mux.HandleFunc("DELETE /api/rooms/{id}", s.handleDeleteRoom)
 
 	// Per-room HTML SPA shell
@@ -554,7 +560,12 @@ func toUserDTO(u *db.User) *userDTO {
 
 func toRoomDTO(r db.Room, viewerID string) roomDTO {
 	isOwner := viewerID != "" && r.OwnerID != nil && *r.OwnerID == viewerID
+	qs := room.QuestionSettingsOf(r)
 	return roomDTO{
+		Setup:             r.Setup,
+		QuestionTypes:     qs.QuestionTypes,
+		Difficulty:        qs.Difficulty,
+		TimerSec:          qs.TimerSec,
 		ID:                r.ID,
 		Title:             r.Title,
 		OwnerID:           r.OwnerID,
@@ -589,7 +600,13 @@ func (s *Server) handleAgentMD(w http.ResponseWriter, r *http.Request) {
 		roomID = s.defaultRoomID()
 	}
 	baseURL := requestBaseURL(r)
-	md := agent.RenderAgentMD(baseURL, roomID)
+	var settings *agent.RoomSettings
+	// Read the row directly: this endpoint is unauthenticated and must not load Hubs.
+	if meta, err := s.db.GetRoom(roomID); err == nil {
+		qs := room.QuestionSettingsOf(*meta)
+		settings = &agent.RoomSettings{Setup: meta.Setup, QuestionTypes: qs.QuestionTypes, Difficulty: qs.Difficulty, TimerSec: qs.TimerSec}
+	}
+	md := agent.RenderAgentMDWithSettings(baseURL, roomID, settings)
 	raw := []byte(md)
 
 	w.Header().Set("Content-Type", "text/markdown; charset=utf-8")
@@ -813,14 +830,43 @@ func (s *Server) handleCreateRoom(w http.ResponseWriter, r *http.Request) {
 	}
 
 	var req struct {
-		Title             string `json:"title"`
-		BrainMode         string `json:"brain_mode"`
-		TargetPolicy      string `json:"target_policy"`
-		AllowGuests       *bool  `json:"allow_guests"`
-		AllowGuestUploads *bool  `json:"allow_guest_uploads"`
+		Title             string   `json:"title"`
+		BrainMode         string   `json:"brain_mode"`
+		TargetPolicy      string   `json:"target_policy"`
+		AllowGuests       *bool    `json:"allow_guests"`
+		AllowGuestUploads *bool    `json:"allow_guest_uploads"`
+		QuestionTypes     []string `json:"question_types"`
+		Difficulty        string   `json:"difficulty"`
+		TimerSec          *int     `json:"timer_sec"`
 	}
 	if err := decodeJSONBody(r, &req, maxAPIBodyBytes); err != nil {
 		writeErrorJSON(w, r, http.StatusBadRequest, err.Error())
+		return
+	}
+
+	// Optional question settings (the UI sets them on the setup screen instead).
+	var qTypes []string
+	if req.QuestionTypes != nil {
+		var terr error
+		if qTypes, terr = question.NormalizeTypes(req.QuestionTypes); terr != nil {
+			writeErrorJSON(w, r, http.StatusBadRequest, terr.Error())
+			return
+		}
+	}
+	difficulty := strings.TrimSpace(req.Difficulty)
+	if difficulty == "" {
+		difficulty = question.DifficultyAdaptive
+	}
+	if !question.ValidDifficultySetting(difficulty) {
+		writeErrorJSON(w, r, http.StatusBadRequest, "difficulty must be easy, medium, hard, or adaptive")
+		return
+	}
+	timerSec := 0
+	if req.TimerSec != nil {
+		timerSec = *req.TimerSec
+	}
+	if !question.ValidTimerSetting(timerSec) {
+		writeErrorJSON(w, r, http.StatusBadRequest, "timer_sec must be 0 (AI decides), 30, 60, 90, or 120")
 		return
 	}
 
@@ -878,6 +924,12 @@ func (s *Server) handleCreateRoom(w http.ResponseWriter, r *http.Request) {
 			AllowGuests:       allowGuests,
 			AllowGuestUploads: allowGuestUploads,
 			AgentTokenHash:    &tokHash,
+			// Hosted rooms open on the host's setup screen; nothing is generated until START.
+			// Local mode has no setup step and starts immediately.
+			Setup:         s.opts.Hosted,
+			QuestionTypes: qTypes,
+			Difficulty:    difficulty,
+			TimerSec:      timerSec,
 		})
 		if createErr == nil {
 			hub = h
@@ -929,14 +981,40 @@ func (s *Server) handleUpdateRoomSettings(w http.ResponseWriter, r *http.Request
 	}
 
 	var req struct {
-		Title             *string `json:"title"`
-		BrainMode         *string `json:"brain_mode"`
-		TargetPolicy      *string `json:"target_policy"`
-		AllowGuests       *bool   `json:"allow_guests"`
-		AllowGuestUploads *bool   `json:"allow_guest_uploads"`
+		Title             *string   `json:"title"`
+		BrainMode         *string   `json:"brain_mode"`
+		TargetPolicy      *string   `json:"target_policy"`
+		AllowGuests       *bool     `json:"allow_guests"`
+		AllowGuestUploads *bool     `json:"allow_guest_uploads"`
+		QuestionTypes     *[]string `json:"question_types"`
+		Difficulty        *string   `json:"difficulty"`
+		TimerSec          *int      `json:"timer_sec"`
 	}
 	if err := decodeJSONBody(r, &req, maxAPIBodyBytes); err != nil {
 		writeErrorJSON(w, r, http.StatusBadRequest, err.Error())
+		return
+	}
+
+	var cleanTypes *[]string
+	if req.QuestionTypes != nil {
+		t, terr := question.NormalizeTypes(*req.QuestionTypes)
+		if terr != nil {
+			writeErrorJSON(w, r, http.StatusBadRequest, terr.Error())
+			return
+		}
+		cleanTypes = &t
+	}
+	var cleanDifficulty *string
+	if req.Difficulty != nil {
+		d := strings.TrimSpace(*req.Difficulty)
+		if !question.ValidDifficultySetting(d) {
+			writeErrorJSON(w, r, http.StatusBadRequest, "difficulty must be easy, medium, hard, or adaptive")
+			return
+		}
+		cleanDifficulty = &d
+	}
+	if req.TimerSec != nil && !question.ValidTimerSetting(*req.TimerSec) {
+		writeErrorJSON(w, r, http.StatusBadRequest, "timer_sec must be 0 (AI decides), 30, 60, 90, or 120")
 		return
 	}
 
@@ -982,11 +1060,40 @@ func (s *Server) handleUpdateRoomSettings(w http.ResponseWriter, r *http.Request
 		writeRoomErrJSON(w, r, err)
 		return
 	}
+	if cleanTypes != nil || cleanDifficulty != nil || req.TimerSec != nil {
+		updated, err = s.mgr.UpdateQuestionSettings(roomID, cleanTypes, cleanDifficulty, req.TimerSec)
+		if err != nil {
+			writeRoomErrJSON(w, r, err)
+			return
+		}
+	}
 
 	if s.opts.LLM != nil {
 		s.opts.LLM.RefreshRoom(hub)
 	}
 	writeJSON(w, r, http.StatusOK, toRoomDTO(*updated, user.ID))
+}
+
+// handleStartRoom ends the setup phase (host only, idempotent): the brain may now generate
+// and the room serves its first question.
+func (s *Server) handleStartRoom(w http.ResponseWriter, r *http.Request) {
+	_, hub, ok := s.resolveHub(w, r)
+	if !ok {
+		return
+	}
+	user, _, ok := s.requireUser(w, r)
+	if !ok {
+		return
+	}
+	if !s.isRoomManageAuthorized(user, hub) {
+		writeErrorJSON(w, r, http.StatusForbidden, "only the room owner/host may start the room")
+		return
+	}
+	if err := hub.Start(); err != nil {
+		writeRoomErrJSON(w, r, err)
+		return
+	}
+	writeJSON(w, r, http.StatusOK, toRoomDTO(hub.RoomMetaSnapshot(), user.ID))
 }
 
 func (s *Server) handleDeleteRoom(w http.ResponseWriter, r *http.Request) {
@@ -1125,6 +1232,10 @@ func (s *Server) handleMeta(w http.ResponseWriter, r *http.Request) {
 		"target_policy":         roomMeta.TargetPolicy,
 		"allow_guests":          roomMeta.AllowGuests,
 		"allow_guest_uploads":   roomMeta.AllowGuestUploads,
+		"setup":                 roomMeta.Setup,
+		"question_types":        snap.QuestionTypes,
+		"difficulty":            snap.Difficulty,
+		"timer_sec":             snap.TimerSec,
 		"hosted":                s.opts.Hosted,
 		"has_fallback_llm":      s.hasFallbackLLM(),
 		"trust_names":           s.opts.TrustNames,

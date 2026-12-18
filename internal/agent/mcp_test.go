@@ -374,3 +374,21 @@ func TestServeMCPTransportErrorAndParseError(t *testing.T) {
 		t.Fatalf("expected isError=true with transport error, got %+v", toolRes)
 	}
 }
+
+func TestAgentMDDocumentsRoomSettings(t *testing.T) {
+	md := RenderAgentMDWithSettings("https://grind.example.com", "cs3251", &RoomSettings{
+		Setup: true, QuestionTypes: []string{"single", "numeric"}, Difficulty: "hard", TimerSec: 90,
+	})
+	for _, want := range []string{"still setting up this room", "single, numeric", "difficulty 4-5", "90 s", "type_not_allowed"} {
+		if !strings.Contains(md, want) {
+			t.Errorf("agent.md missing %q", want)
+		}
+	}
+	if strings.Contains(RenderAgentMD("https://grind.example.com", "cs3251"), "Host Settings") {
+		t.Error("settings section must only render when settings are supplied")
+	}
+	adaptive := RenderAgentMDWithSettings("https://grind.example.com", "cs3251", &RoomSettings{})
+	if !strings.Contains(adaptive, "AI decides") || !strings.Contains(adaptive, "adaptive") {
+		t.Error("zero settings should render adaptive + AI-decided timer")
+	}
+}

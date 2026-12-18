@@ -347,6 +347,7 @@ func (e *Engine) generateAndPushQuestion(
 	roomID string,
 	res *room.WaitResult,
 ) error {
+	settings := room.QuestionSettingsOf(h.RoomMetaSnapshot())
 	target := h.TargetRecommendation()
 	if target.SkillKey == "" {
 		target.SkillKey = res.SuggestedSkill
@@ -360,6 +361,7 @@ func (e *Engine) generateAndPushQuestion(
 	if target.Difficulty < 1 || target.Difficulty > 5 {
 		target.Difficulty = 2
 	}
+	target.Difficulty = question.ClampDifficulty(settings.Difficulty, target.Difficulty)
 
 	lastMissNote := findLastMissNote(res.Mastery, target.SkillKey, target.TargetUserID)
 	if lastMissNote == "" && e.db != nil {
@@ -377,6 +379,7 @@ func (e *Engine) generateAndPushQuestion(
 		Directives:   res.Directives,
 		RecentTitles: recentTitles,
 		SourceChunks: chunksPrompt,
+		Settings:     settings,
 	})
 
 	// genErr records a transport/API failure (after the client's own retries); like exhausted
@@ -565,6 +568,39 @@ type generationPromptInput struct {
 	Directives   []room.UntrustedText
 	RecentTitles []string
 	SourceChunks string
+	// Settings are the host's binding question policy (types, difficulty, timer). The zero
+	// value (no types) means unconstrained, matching legacy callers.
+	Settings room.QuestionSettings
+}
+
+// systemPromptFor drops the schema lines of question types the host disabled so the model is
+// not shown formats it must not use. "single" stays when "multiple" is allowed because the
+// multiple line is defined relative to it.
+func systemPromptFor(allowed []string) string {
+	if len(allowed) == 0 {
+		return generationSystemPrompt
+	}
+	keep := func(t string) bool {
+		if question.TypeAllowed(allowed, t) {
+			return true
+		}
+		return t == "single" && question.TypeAllowed(allowed, "multiple")
+	}
+	lines := strings.Split(generationSystemPrompt, "\n")
+	out := lines[:0:0]
+	for _, ln := range lines {
+		drop := false
+		trimmed := strings.TrimSpace(ln)
+		for _, t := range question.AllTypes {
+			if strings.HasPrefix(trimmed, `- "`+t+`":`) && !keep(t) {
+				drop = true
+			}
+		}
+		if !drop {
+			out = append(out, ln)
+		}
+	}
+	return strings.Join(out, "\n")
 }
 
 const generationSystemPrompt = `You are LockIn's adaptive question generator. Output ONLY a single valid JSON object (no surrounding prose or markdown).
@@ -622,10 +658,26 @@ func buildGenerationMessages(in generationPromptInput) []ChatMessage {
 		u.WriteString(in.SourceChunks)
 		u.WriteByte('\n')
 	}
+	if len(in.Settings.QuestionTypes) > 0 {
+		u.WriteString("HOST SETTINGS (binding, override everything above):\n")
+		fmt.Fprintf(&u, "- Allowed question types: %s. Use ONLY these; any other type is rejected.\n", strings.Join(in.Settings.QuestionTypes, ", "))
+		switch in.Settings.Difficulty {
+		case question.DifficultyEasy, question.DifficultyMedium, question.DifficultyHard:
+			lo, hi, _ := question.DifficultyBand(in.Settings.Difficulty)
+			fmt.Fprintf(&u, "- Difficulty: %s, so set \"difficulty\" to %d-%d.\n", in.Settings.Difficulty, lo, hi)
+		default:
+			u.WriteString("- Difficulty: adaptive (follow the target difficulty above).\n")
+		}
+		if in.Settings.TimerSec > 0 {
+			fmt.Fprintf(&u, "- Time per question is fixed at %d seconds: set \"timer_sec\": %d.\n", in.Settings.TimerSec, in.Settings.TimerSec)
+		} else {
+			u.WriteString("- Time per question: you decide. Set \"timer_sec\" between 30 and 120 by how long the question realistically takes.\n")
+		}
+	}
 	u.WriteString("Generate one fresh, non-duplicate question targeting the skill and difficulty above.")
 
 	return []ChatMessage{
-		{Role: "system", Content: generationSystemPrompt},
+		{Role: "system", Content: systemPromptFor(in.Settings.QuestionTypes)},
 		{Role: "user", Content: u.String()},
 	}
 }
