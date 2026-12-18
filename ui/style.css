@@ -596,8 +596,19 @@ code, pre {
   box-shadow: inset 3px 0 0 0 var(--ok);
 }
 
+/* Text on the tinted reveal rows needs >= 4.5:1: muted ink -> --fg-dim, keys -> *-ink (#50) */
+.rams-opt.rev-ok .rams-opt-who,
+.rams-opt.rev-err .rams-opt-who,
+.rams-order-row.rev-ok .micro,
+.rams-order-row.rev-err .micro,
+.rams-order-row.rev-ok .rams-opt-who,
+.rams-order-row.rev-err .rams-opt-who {
+  color: var(--fg-dim);
+}
+
 .rams-opt.rev-ok .rams-opt-key {
-  color: var(--ok);
+  background: transparent; /* drop the picked-row accent wash so the ink is measured on the row tint only */
+  color: var(--ok-ink);
 }
 
 .rams-opt.rev-ok .led {
@@ -610,7 +621,8 @@ code, pre {
 }
 
 .rams-opt.rev-err .rams-opt-key {
-  color: var(--err);
+  background: transparent;
+  color: var(--err-ink);
 }
 
 .rams-opt.rev-err .led {
@@ -1528,7 +1540,7 @@ code, pre {
 }
 
 .rams-order-row.rev-ok .rams-opt-key {
-  color: var(--ok);
+  color: var(--ok-ink);
 }
 
 .rams-order-row.rev-err {
@@ -1537,7 +1549,7 @@ code, pre {
 }
 
 .rams-order-row.rev-err .rams-opt-key {
-  color: var(--err);
+  color: var(--err-ink);
 }
 
 .rams-order-controls {
