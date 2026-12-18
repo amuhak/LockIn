@@ -2721,7 +2721,12 @@ func (h *Hub) disallowedTypeErrLocked(raw []byte) *ValidationRejectedError {
 	var probe struct {
 		Type string `json:"type"`
 	}
-	if json.Unmarshal(raw, &probe) != nil || !slices.Contains(question.AllTypes, probe.Type) {
+	if json.Unmarshal(raw, &probe) != nil {
+		return nil
+	}
+	// Normalize exactly as the validator does, so "Short_Answer" or " numeric " cannot slip past.
+	probe.Type = strings.ToLower(strings.TrimSpace(probe.Type))
+	if !slices.Contains(question.AllTypes, probe.Type) {
 		return nil
 	}
 	if question.TypeAllowed(h.room.QuestionTypes, probe.Type) {

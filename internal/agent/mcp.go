@@ -485,7 +485,7 @@ func mcpToolsList() []mcpTool {
 	return []mcpTool{
 		{
 			Name:        "grind_state",
-			Description: "Fetch a compact snapshot of the study room (phase, buffer count, players, EMA mastery, directives, approved sources) plus the host's binding settings: setup (true = host has not pressed START; do not generate), question_types, difficulty, timer_sec.",
+			Description: "Fetch a compact snapshot of the study room (phase, buffer count, players, EMA mastery, directives, approved sources) plus the host's settings (types and timer are enforced; difficulty is a target): setup (true = host has not pressed START; do not generate), question_types, difficulty, timer_sec.",
 			InputSchema: map[string]any{
 				"type":                 "object",
 				"properties":           map[string]any{},

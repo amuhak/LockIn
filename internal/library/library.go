@@ -784,6 +784,14 @@ func ExtractAutoResult(ctx context.Context, filename, tag string, raw []byte, cl
 	}
 }
 
+// ImagePlaceholderPrefix starts the stand-in text stored for an image no vision model has read.
+const ImagePlaceholderPrefix = "[IMAGE SOURCE:"
+
+// IsPlaceholderText reports whether chunk text is only an unread-image placeholder.
+func IsPlaceholderText(s string) bool {
+	return strings.HasPrefix(strings.TrimSpace(s), ImagePlaceholderPrefix)
+}
+
 func extractImage(ctx context.Context, filename, mime string, raw []byte, cfg ExtractionConfig) (*ExtractionResult, error) {
 	if len(raw) == 0 {
 		return nil, errors.New("empty image file")
@@ -806,7 +814,7 @@ func extractImage(ctx context.Context, filename, mime string, raw []byte, cfg Ex
 		}
 	}
 	if text == "" {
-		text = fmt.Sprintf("[IMAGE SOURCE: %s — visual/OCR pending]", safeName)
+		text = fmt.Sprintf("%s %s — visual/OCR pending]", ImagePlaceholderPrefix, safeName)
 	}
 
 	res.Pages = []ExtractedPage{{

@@ -59,7 +59,7 @@ type RoomSettings struct {
 func renderSettingsSection(s *RoomSettings) string {
 	const bt = "`"
 	var b strings.Builder
-	b.WriteString("## 0. This Room's Host Settings (binding)\n\n")
+	b.WriteString("## 0. This Room's Host Settings\n\n")
 	if s.Setup {
 		b.WriteString("**The host is still setting up this room.** " + bt + "GET /wait" + bt + " will not return " + bt + "need_question" + bt + " and " + bt + "POST /push" + bt + " is refused with 409 until the host presses START. Do not generate questions yet.\n\n")
 	}
@@ -88,7 +88,7 @@ func renderSettingsSection(s *RoomSettings) string {
 	} else {
 		fmt.Fprintf(&b, "| Time per question | AI decides: set %stimer_sec%s (30-120) by question complexity |\n", bt, bt)
 	}
-	fmt.Fprintf(&b, "\n%sPOST /push%s of a disabled type returns 422 (%stype_not_allowed%s). The same keys (%squestion_types%s, %sdifficulty%s, %stimer_sec%s, %ssetup%s) appear in %sGET /state%s and in %sneed_question%s / %sdirectives_changed%s events; the host can change them at any time, so re-read them.\n\n---\n\n", bt, bt, bt, bt, bt, bt, bt, bt, bt, bt, bt, bt, bt, bt, bt, bt, bt, bt)
+	fmt.Fprintf(&b, "\nThe server enforces question types and the timer: %sPOST /push%s of a disabled type returns 422 (%stype_not_allowed%s). Difficulty is the host's target and is not checked by the server, so follow it yourself. The same keys (%squestion_types%s, %sdifficulty%s, %stimer_sec%s, %ssetup%s) appear in %sGET /state%s and in %sneed_question%s / %sdirectives_changed%s events; the host can change them at any time, so re-read them.\n\n---\n\n", bt, bt, bt, bt, bt, bt, bt, bt, bt, bt, bt, bt, bt, bt, bt, bt, bt, bt)
 	return b.String()
 }
 

@@ -385,6 +385,7 @@
     panelSources: $('panel-sources'),
     closeSourcesBtn: $('close-sources-btn'),
     sourcesQuotaText: $('sources-quota-text'),
+    sourcesSummary: $('sources-summary'),
     sourcesQuotaFill: $('sources-quota-fill'),
     sourcesGuestNote: $('sources-guest-note'),
     sourcesUploadWrap: $('sources-upload-wrap'),
@@ -2726,8 +2727,45 @@
   // --------------------------------------------------------------------------
   // Room Library (Sources) Panel
   // --------------------------------------------------------------------------
+  // Per-source processing status from the server (index_status).
+  const SOURCE_INDEX_LABELS = {
+    processing: { label: 'PROCESSING…', cls: 'warn is-busy', hint: 'The AI is reading this file and tagging its topics. Questions can use it once it is ready.' },
+    ready: { label: 'READY', cls: 'ok', hint: 'Read and indexed. Questions can use this file.' },
+    failed: { label: 'FAILED', cls: 'err', hint: 'The AI could not index this file. Questions can still search its text.' },
+    unread: { label: 'IMAGE NOT READ', cls: 'err', hint: 'Images are not read by the AI yet, so questions cannot use this file. Upload the text or a PDF instead.' }
+  };
+
+  // Summary line plus auto-refresh while anything is still processing.
+  let sourcesPollTimer = null;
+  function renderSourcesSummary(items) {
+    const count = (st) => items.filter((s) => s.approved !== false && s.index_status === st).length;
+    const processing = count('processing');
+    const ready = count('ready');
+    const failed = count('failed');
+    const unread = count('unread');
+    const parts = [];
+    if (processing) parts.push(processing + ' STILL PROCESSING');
+    if (ready) parts.push(ready + ' READY');
+    if (failed) parts.push(failed + ' FAILED');
+    if (unread) parts.push(unread + ' IMAGES NOT READ');
+    dom.sourcesSummary.hidden = parts.length === 0;
+    dom.sourcesSummary.textContent = parts.join(' · ');
+    dom.sourcesSummary.classList.toggle('is-busy', processing > 0);
+
+    clearTimeout(sourcesPollTimer);
+    sourcesPollTimer = null;
+    const listVisible = () => !dom.panelSources.hidden || Boolean(app.setupSourcesEmbedded);
+    if (processing > 0 && listVisible()) {
+      sourcesPollTimer = setTimeout(() => {
+        if (listVisible() && !document.hidden) refreshSourcesList();
+        else renderSourcesSummary(items); // re-arm without fetching while hidden
+      }, 4000);
+    }
+  }
+
   function renderSourcesList(res) {
     const items = Array.isArray(res) ? res : ((res && (res.sources || res.items)) || []);
+    renderSourcesSummary(items);
     const usedBytes = (res && res.used_bytes !== undefined)
       ? Number(res.used_bytes)
       : items.reduce((acc, s) => acc + Number(s.byte_size || 0), 0);
@@ -2789,10 +2827,22 @@
         sub.appendChild(szSpan);
       }
 
-      const enabledTag = document.createElement('span');
-      enabledTag.className = 'rams-status-tag ' + (src.enabled === false ? 'err' : 'ok');
-      enabledTag.textContent = src.enabled === false ? 'DISABLED' : 'ENABLED';
-      sub.appendChild(enabledTag);
+      const stInfo = SOURCE_INDEX_LABELS[src.index_status];
+      if (stInfo && src.approved !== false) {
+        const stTag = document.createElement('span');
+        stTag.className = 'rams-status-tag ' + stInfo.cls;
+        stTag.textContent = stInfo.label;
+        stTag.title = src.index_status === 'failed' && src.index_error ? stInfo.hint + ' (' + src.index_error + ')' : stInfo.hint;
+        sub.appendChild(stTag);
+      }
+
+      if (src.enabled === false) {
+        const enabledTag = document.createElement('span');
+        enabledTag.className = 'rams-status-tag err';
+        enabledTag.textContent = 'DISABLED';
+        enabledTag.title = 'Questions will not use this source until it is enabled again.';
+        sub.appendChild(enabledTag);
+      }
 
       if (src.approved === false) {
         const appTag = document.createElement('span');
@@ -3767,10 +3817,19 @@
     app.setupPending += 1;
     setSetupError('');
     const run = () => apiGlobal('/rooms/' + encodeURIComponent(ROOM_ID) + '/settings', { method: 'PATCH', body: body });
-    app.setupQueue = app.setupQueue.then(run).then(() => {
+    app.setupQueue = app.setupQueue.then(run).then((res) => {
       app.setupPending -= 1;
+      app.setupSaveFailed = false;
+      // Seed local state from the saved room so the form does not flash back before SSE catches up.
+      if (res && app.roomState) {
+        const keys = ['brain_mode', 'target_policy', 'allow_guests', 'allow_guest_uploads', 'question_types', 'difficulty', 'timer_sec'];
+        const next = Object.assign({}, app.roomState);
+        keys.forEach((k) => { if (res[k] !== undefined) next[k] = res[k]; });
+        app.roomState = next;
+      }
     }, (err) => {
       app.setupPending -= 1;
+      app.setupSaveFailed = true;
       setSetupError(err.message);
       showToast('SETTINGS NOT SAVED: ' + err.message, 'err');
     }).then(() => {
@@ -3839,7 +3898,10 @@
     app.activeQuestionId = null;
     app.activeVisual = null;
 
-    if (isRoomHost()) {
+    // Settings and START are account endpoints: a phone paired into this room (room-scoped
+    // session, no global user) is host here but cannot call them.
+    const pairedOnly = isHostedMode() && !(app.globalMeta && app.globalMeta.user);
+    if (isRoomHost() && !pairedOnly) {
       dom.waitingStage.hidden = true;
       dom.setupStage.hidden = false;
       placeSetupForm('stage');
@@ -3850,8 +3912,13 @@
     hideSetupStage();
     dom.waitingStage.hidden = false;
     dom.waitingKicker.textContent = 'ROOM SETUP // HOST IS BUSY';
-    dom.waitingTitle.textContent = 'The host is setting up this room';
-    dom.waitingSub.textContent = 'Questions begin when the host presses START. You are already in: this page switches to the first question by itself.';
+    if (isRoomHost()) {
+      dom.waitingTitle.textContent = 'Finish setup on your signed-in device';
+      dom.waitingSub.textContent = 'This device is paired into the room only, so it cannot change settings or press START. It switches to the first question by itself.';
+    } else {
+      dom.waitingTitle.textContent = 'The host is setting up this room';
+      dom.waitingSub.textContent = 'Questions begin when the host presses START. You are already in: this page switches to the first question by itself.';
+    }
     dom.waitingSpacedBtn.hidden = true;
     app.waitingIsSetup = true;
   }
@@ -3867,9 +3934,13 @@
 
   async function startRoom() {
     dom.btnStartRoom.disabled = true;
-    setSetupError('');
     try {
       await app.setupQueue; // let any pending save land first
+      if (app.setupSaveFailed) {
+        showToast('FIX THE SETTINGS ERROR BEFORE STARTING', 'err');
+        return;
+      }
+      setSetupError('');
       await apiGlobal('/rooms/' + encodeURIComponent(ROOM_ID) + '/start', { method: 'POST' });
       showToast('ROOM STARTED', 'ok');
       const st = await apiRequest('/snapshot');

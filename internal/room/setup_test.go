@@ -161,6 +161,13 @@ func TestDisallowedTypeAndTimerOverride(t *testing.T) {
 	if want := "single, numeric"; !strings.Contains(rej.Error(), want) {
 		t.Fatalf("error should list allowed types %q: %s", want, rej.Error())
 	}
+	// Case and whitespace variants normalize to the same type and are rejected too.
+	for _, variant := range []string{`"Short_Answer"`, `" short_answer "`, `"SHORT_ANSWER"`} {
+		_, err := hub.PushQuestion([]byte(strings.Replace(string(short), `"short_answer"`, variant, 1)))
+		if !errors.As(err, &rej) || rej.Errors[0].Code != "type_not_allowed" {
+			t.Fatalf("type %s: want type_not_allowed, got %v", variant, err)
+		}
+	}
 
 	// Allowed type is accepted and its timer is forced to the room setting.
 	if _, err := hub.PushQuestion(sampleMCQ("Timer", "tcp", "Which property holds under steady state conditions in this model?")); err != nil {

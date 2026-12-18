@@ -1259,13 +1259,20 @@ code, pre {
 .rams-panel {
   width: 100%;
   max-width: 680px;
-  min-height: 100%;
+  /* The drawer scrolls itself (header pinned), so long lists never spill past its background. */
+  height: 100%;
+  max-height: 100dvh;
+  overflow-y: auto;
+  overscroll-behavior: contain;
   background: var(--bg);
   border: none;
   border-left: 1px solid var(--rule-heavy);
 }
 
 .rams-panel-head {
+  position: sticky;
+  top: 0;
+  z-index: 2;
   display: flex;
   justify-content: space-between;
   align-items: center;
@@ -1313,6 +1320,27 @@ code, pre {
 
 .rams-panel-body {
   padding: 20px 18px;
+}
+
+.rams-source-summary {
+  margin: 0 0 10px;
+  padding: 8px 10px;
+  border: 1px solid var(--rule);
+  color: var(--fg-dim);
+}
+
+.rams-source-summary.is-busy,
+.rams-status-tag.is-busy {
+  animation: rams-busy-pulse 1.4s ease-in-out infinite;
+}
+
+@keyframes rams-busy-pulse {
+  50% { opacity: 0.55; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .rams-source-summary.is-busy,
+  .rams-status-tag.is-busy { animation: none; }
 }
 
 .rams-panel-section {

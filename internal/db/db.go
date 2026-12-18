@@ -118,6 +118,27 @@ func migrate(sqlDB *sql.DB) error {
 			}
 		}
 	}
+	for _, col := range []string{"index_status", "index_error"} {
+		if err := sqlDB.QueryRow(`SELECT COUNT(*) FROM pragma_table_info('sources') WHERE name = ?`, col).Scan(&n); err != nil {
+			return fmt.Errorf("db.Open: inspect sources: %w", err)
+		}
+		if n == 0 {
+			if _, err := sqlDB.Exec(`ALTER TABLE sources ADD COLUMN ` + col + ` TEXT NOT NULL DEFAULT ''`); err != nil {
+				return fmt.Errorf("db.Open: add sources.%s: %w", col, err)
+			}
+		}
+	}
+	// Image uploads stored only as a placeholder were once skill-indexed into a junk
+	// "image_pending_ocr" skill; drop it so question targeting ignores it.
+	for _, q := range []string{
+		`UPDATE source_chunks SET skill_key = NULL WHERE skill_key = 'image_pending_ocr'`,
+		`DELETE FROM room_skills WHERE skill_key = 'image_pending_ocr'`,
+		`DELETE FROM user_skill_mastery WHERE skill_key = 'image_pending_ocr'`,
+	} {
+		if _, err := sqlDB.Exec(q); err != nil {
+			return fmt.Errorf("db.Open: drop placeholder skill: %w", err)
+		}
+	}
 	return nil
 }
 

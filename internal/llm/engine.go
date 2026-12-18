@@ -16,6 +16,7 @@ import (
 
 	"github.com/amuhak/grind/internal/agent"
 	"github.com/amuhak/grind/internal/db"
+	"github.com/amuhak/grind/internal/library"
 	"github.com/amuhak/grind/internal/mastery"
 	"github.com/amuhak/grind/internal/question"
 	"github.com/amuhak/grind/internal/room"
@@ -944,6 +945,9 @@ func (e *Engine) handleGrade(
 // persists chunk-to-skill assignments. Chunks are classified in batches of
 // indexSourceBatchSize; each batch sees the skills created by earlier batches.
 // A failed batch does not stop later batches; all failures are returned joined.
+// IndexSourceTimeout bounds skill indexing of one source once it starts (many LLM calls for large documents).
+const IndexSourceTimeout = 10 * time.Minute
+
 func (e *Engine) IndexSource(ctx context.Context, roomID, sourceID string) error {
 	if e.db == nil {
 		return errors.New("llm: database is nil")
@@ -954,10 +958,21 @@ func (e *Engine) IndexSource(ctx context.Context, roomID, sourceID string) error
 
 	e.indexMu.Lock()
 	defer e.indexMu.Unlock()
+	// Sources index one at a time; the time budget starts when this one's turn comes, so a long
+	// bulk-upload queue does not expire before it runs.
+	ctx, cancel := context.WithTimeout(ctx, IndexSourceTimeout)
+	defer cancel()
 
-	chunks, err := e.db.GetSourceChunks(sourceID)
+	all, err := e.db.GetSourceChunks(sourceID)
 	if err != nil {
 		return err
+	}
+	// Unread-image placeholders carry no content to tag.
+	chunks := all[:0:0]
+	for _, c := range all {
+		if !library.IsPlaceholderText(c.Content) {
+			chunks = append(chunks, c)
+		}
 	}
 
 	var errs []error

@@ -486,6 +486,9 @@ func runServe(args []string) error {
 
 	printServeBanner(cfg, rawToken, llmEng.HasLLM())
 
+	// Re-queue source indexing a restart interrupted, and give older uploads a status.
+	go srv.ResumeSourceIndexing()
+
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
