@@ -144,6 +144,7 @@
     historyVisual: null,
     mermaidSeq: 0,
     selectedSourceFile: null,
+    selectedSourceFiles: [],
     sourcesData: null
   };
 
@@ -362,6 +363,7 @@
     sourcesDropzone: $('sources-dropzone'),
     sourcesFileInput: $('sources-file-input'),
     sourcesSelectedFile: $('sources-selected-file'),
+    sourcesUploadList: $('sources-upload-list'),
     btnSourcesBrowse: $('btn-sources-browse'),
     sourcesTagSelect: $('sources-tag-select'),
     btnSourceUpload: $('btn-source-upload'),
@@ -2841,18 +2843,189 @@
     await refreshSourcesList();
   }
 
-  function setSelectedSourceFile(file) {
-    app.selectedSourceFile = file || null;
-    if (file) {
-      dom.sourcesSelectedFile.textContent = file.name + ' (' + formatBytes(file.size) + ')';
+  // --------------------------------------------------------------------------
+  // Sources upload: multi-file, folder drop and .zip, with a per-file status list
+  // --------------------------------------------------------------------------
+  const SOURCE_NO_FILE_TEXT = 'NO FILE SELECTED (.PDF, .PPTX, .DOCX, .MD, .TXT, CODE, .ZIP)';
+  const SOURCE_MAX_FILE_BYTES = 25 * 1024 * 1024; // mirrors library.MaxUploadBytes
+  const SOURCE_MAX_QUEUE = 500;                   // files accepted per batch (mirrors the server's zip entry cap)
+  const SOURCE_UPLOAD_CONCURRENCY = 2;
+  const SOURCE_WALK_SKIP_DIRS = new Set(['node_modules', '.git', '__macosx']);
+
+  // The file input's accept attribute is the single allow-list; the server enforces the same types.
+  function sourceExt(name) {
+    const i = String(name || '').lastIndexOf('.');
+    return i < 0 ? '' : String(name).slice(i).toLowerCase();
+  }
+
+  const sourceAcceptedExts = (function () {
+    const set = new Set();
+    String(dom.sourcesFileInput.getAttribute('accept') || '').split(',').forEach((e) => {
+      e = e.trim().toLowerCase();
+      if (e) set.add(e);
+    });
+    return set;
+  })();
+
+  function sourceDisplayName(file) {
+    return file.__relPath || file.webkitRelativePath || file.name;
+  }
+
+  function setSelectedSourceFiles(files) {
+    const list = Array.from(files || []).filter(Boolean);
+    app.selectedSourceFiles = list;
+    app.selectedSourceFile = list[0] || null; // legacy single-file handle
+    if (list.length === 0) {
+      dom.sourcesSelectedFile.textContent = SOURCE_NO_FILE_TEXT;
+    } else if (list.length === 1) {
+      dom.sourcesSelectedFile.textContent = sourceDisplayName(list[0]) + ' (' + formatBytes(list[0].size) + ')';
     } else {
-      dom.sourcesSelectedFile.textContent = 'NO FILE SELECTED (.PDF, .PPTX, .DOCX, .MD, .TXT, CODE)';
+      const total = list.reduce((n, f) => n + f.size, 0);
+      dom.sourcesSelectedFile.textContent = list.length + ' FILES SELECTED (' + formatBytes(total) + ')';
+    }
+    // A new selection replaces the previous run's result list.
+    dom.sourcesUploadList.textContent = '';
+    dom.sourcesUploadList.hidden = true;
+    dom.sourcesUploadStatus.hidden = true;
+  }
+
+  // Single-file entry point kept for existing callers (e.g. room setup embedding the control).
+  function setSelectedSourceFile(file) {
+    setSelectedSourceFiles(file ? [file] : []);
+  }
+
+  // Read a FileSystemDirectoryReader to exhaustion (it returns batches of <=100).
+  function readAllEntries(reader) {
+    return new Promise((resolve, reject) => {
+      const all = [];
+      const next = () => reader.readEntries((batch) => {
+        if (!batch.length) { resolve(all); return; }
+        all.push.apply(all, batch);
+        next();
+      }, reject);
+      next();
+    });
+  }
+
+  function entryToFile(entry) {
+    return new Promise((resolve, reject) => entry.file(resolve, reject));
+  }
+
+  async function walkDroppedEntry(entry, out, budget) {
+    if (out.length >= budget.max) { budget.truncated = true; return; }
+    if (entry.isFile) {
+      try {
+        const f = await entryToFile(entry);
+        f.__relPath = String(entry.fullPath || entry.name).replace(/^\/+/, '');
+        out.push(f);
+      } catch (_) { /* unreadable entry: ignore */ }
+    } else if (entry.isDirectory) {
+      if (SOURCE_WALK_SKIP_DIRS.has(String(entry.name).toLowerCase())) return;
+      let children = [];
+      try { children = await readAllEntries(entry.createReader()); } catch (_) { return; }
+      for (const c of children) await walkDroppedEntry(c, out, budget);
     }
   }
 
+  // Collect dropped files, recursing into dropped folders. Entries must be grabbed synchronously
+  // from the DataTransfer inside the drop event, before the first await.
+  async function collectDroppedFiles(dt) {
+    const items = dt && dt.items ? Array.from(dt.items) : [];
+    const entries = items
+      .filter((it) => it.kind === 'file' && typeof it.webkitGetAsEntry === 'function')
+      .map((it) => it.webkitGetAsEntry())
+      .filter(Boolean);
+    const plain = dt && dt.files ? Array.from(dt.files) : [];
+    if (!entries.length) return { files: plain, truncated: false };
+    const out = [];
+    const budget = { max: SOURCE_MAX_QUEUE + 1, truncated: false };
+    for (const e of entries) await walkDroppedEntry(e, out, budget);
+    return { files: out.length ? out : plain, truncated: budget.truncated };
+  }
+
+  // Map a server rejection to a short skip reason, or '' when it is a real failure.
+  function classifySourceError(err) {
+    const msg = String((err && err.message) || '');
+    const status = err && err.status;
+    if (/nothing from this zip/i.test(msg)) return ''; // zip aborted and rolled back: a failure, shown verbatim
+    if (status === 409 || /duplicate/i.test(msg)) return 'DUPLICATE';
+    if (/quota/i.test(msg)) return 'OVER QUOTA';
+    if (status === 413 || /exceeds 25 MiB|too large/i.test(msg)) return 'TOO LARGE';
+    if (/unsupported file type/i.test(msg)) return 'UNSUPPORTED TYPE';
+    return '';
+  }
+
+  const ZIP_SKIP_LABELS = {
+    unsupported_type: 'UNSUPPORTED TYPE',
+    duplicate: 'DUPLICATE',
+    over_quota: 'OVER QUOTA',
+    too_large: 'TOO LARGE',
+    unsafe_path: 'UNSAFE PATH',
+    nested_archive: 'NESTED ARCHIVE',
+    encrypted: 'ENCRYPTED',
+    system_file: 'OS METADATA FILE',
+    symlink: 'SYMLINK',
+    empty: 'EMPTY FILE'
+  };
+
+  function renderUploadList(rows) {
+    const list = dom.sourcesUploadList;
+    list.hidden = false;
+    list.textContent = '';
+    rows.forEach((row) => {
+      const el = document.createElement('div');
+      el.className = 'rams-upload-row' + (row.child ? ' child' : '') + ' st-' + row.status;
+      const name = document.createElement('span');
+      name.className = 'rams-upload-name';
+      name.textContent = row.name;
+      name.title = row.name;
+      const st = document.createElement('span');
+      st.className = 'rams-upload-state micro';
+      const label = { queued: 'QUEUED', uploading: 'UPLOADING', done: 'DONE', skipped: 'SKIPPED', failed: 'FAILED' }[row.status];
+      st.textContent = label + (row.note ? ' \u2014 ' + row.note : '');
+      el.appendChild(name);
+      el.appendChild(st);
+      list.appendChild(el);
+    });
+  }
+
+  async function uploadOneSourceFile(item, tag) {
+    const file = item.file;
+    const fd = new FormData();
+    fd.append('file', file, file.name);
+    fd.append('tag', tag);
+    const warnings = [];
+    const lower = file.name.toLowerCase();
+
+    if (lower.endsWith('.pdf')) {
+      const pdf = await extractPdfPages(file, (p, total) => {
+        item.note = 'EXTRACTING PAGE ' + p + ' / ' + total;
+        item.onChange();
+      });
+      if (pdf.pages.length === 0) {
+        throw new Error('NONE OF THE ' + pdf.totalPages + ' PDF PAGES HAS EXTRACTABLE TEXT (SCANNED?). UPLOAD A TEXT-LAYER PDF.');
+      }
+      if (pdf.emptyPages * 2 > pdf.totalPages) {
+        warnings.push(pdf.emptyPages + ' OF ' + pdf.totalPages + ' PDF PAGES HAD NO EXTRACTABLE TEXT (SCANNED?) AND WERE SKIPPED');
+      }
+      fd.append('extracted_pages', JSON.stringify(pdf.pages));
+    }
+    item.note = lower.endsWith('.zip') ? 'UNPACKING' : 'UPLOADING & INDEXING';
+    item.onChange();
+    const created = await apiRequest('/sources', { method: 'POST', body: fd });
+    if (created && Array.isArray(created.warnings)) {
+      created.warnings.forEach((w) => warnings.push(String(w).toUpperCase()));
+    }
+    return { created, warnings };
+  }
+
+  // Upload the current selection (one or many files, .zip included). Same entry point and
+  // signature as the original single-file control; callers set the selection first.
   async function uploadSelectedSource() {
-    const file = app.selectedSourceFile;
-    if (!file) {
+    const files = (app.selectedSourceFiles && app.selectedSourceFiles.length)
+      ? app.selectedSourceFiles
+      : (app.selectedSourceFile ? [app.selectedSourceFile] : []);
+    if (!files.length) {
       showToast('SELECT A FILE FIRST', 'warn');
       return;
     }
@@ -2861,48 +3034,96 @@
     dom.btnSourceUpload.disabled = true;
     dom.sourcesUploadStatus.hidden = false;
 
-    try {
-      const fd = new FormData();
-      fd.append('file', file);
-      fd.append('tag', tag);
-      const warnings = [];
-
-      if (file.name.toLowerCase().endsWith('.pdf')) {
-        dom.sourcesUploadStatus.textContent = 'LOADING PDF.JS EXTRACTOR...';
-        const pdf = await extractPdfPages(file, (p, total) => {
-          dom.sourcesUploadStatus.textContent = 'EXTRACTING PDF PAGE ' + p + ' / ' + total + '...';
-        });
-        if (pdf.pages.length === 0) {
-          throw new Error('NONE OF THE ' + pdf.totalPages + ' PDF PAGES HAS EXTRACTABLE TEXT (SCANNED?). UPLOAD A TEXT-LAYER PDF.');
-        }
-        if (pdf.emptyPages * 2 > pdf.totalPages) {
-          warnings.push(pdf.emptyPages + ' OF ' + pdf.totalPages + ' PDF PAGES HAD NO EXTRACTABLE TEXT (SCANNED?) AND WERE SKIPPED');
-        }
-        fd.append('extracted_pages', JSON.stringify(pdf.pages));
+    // Build the queue; types the server would reject are filtered here, before any upload.
+    const items = files.map((file, i) => {
+      const item = { file, name: sourceDisplayName(file), status: 'queued', note: '', children: [], onChange: null };
+      const ext = sourceExt(file.name);
+      if (i >= SOURCE_MAX_QUEUE) {
+        item.status = 'skipped'; item.note = 'TOO MANY FILES (MAX ' + SOURCE_MAX_QUEUE + ')';
+      } else if (!sourceAcceptedExts.has(ext) && ext !== '.zip') {
+        item.status = 'skipped'; item.note = 'UNSUPPORTED TYPE';
+      } else if (file.size > SOURCE_MAX_FILE_BYTES) {
+        item.status = 'skipped'; item.note = 'TOO LARGE (' + formatBytes(file.size) + ' > 25 MB)';
+      } else if (file.size === 0) {
+        item.status = 'skipped'; item.note = 'EMPTY FILE';
       }
+      return item;
+    });
 
-      dom.sourcesUploadStatus.textContent = 'UPLOADING & INDEXING IN FTS5...';
-      const created = await apiRequest('/sources', {
-        method: 'POST',
-        body: fd
+    const counts = { uploaded: 0, skipped: 0, failed: 0 };
+    const rerender = () => {
+      const rows = [];
+      items.forEach((it) => {
+        rows.push({ name: it.name, status: it.status, note: it.note });
+        it.children.forEach((c) => rows.push(Object.assign({ child: true }, c)));
       });
-      if (created && Array.isArray(created.warnings)) {
-        created.warnings.forEach((w) => warnings.push(String(w).toUpperCase()));
-      }
+      renderUploadList(rows);
+      const doneN = items.filter((it) => it.status !== 'queued' && it.status !== 'uploading').length;
+      dom.sourcesUploadStatus.textContent = 'UPLOADING ' + doneN + ' / ' + items.length + '...';
+    };
+    items.forEach((it) => { it.onChange = rerender; });
+    rerender();
 
-      setSelectedSourceFile(null);
-      dom.sourcesFileInput.value = '';
-      if (warnings.length) {
-        dom.sourcesUploadStatus.textContent = 'UPLOADED WITH WARNINGS: ' + warnings.join('; ');
-        showToast('SOURCE UPLOADED — ' + warnings[0], 'warn');
-      } else {
-        dom.sourcesUploadStatus.textContent = 'UPLOADED';
-        showToast('SOURCE UPLOADED & INDEXED', 'ok');
+    let cursor = 0;
+    async function worker() {
+      while (cursor < items.length) {
+        const item = items[cursor++];
+        if (item.status !== 'queued') continue;
+        item.status = 'uploading';
+        item.note = '';
+        rerender();
+        try {
+          const { created, warnings } = await uploadOneSourceFile(item, tag);
+          item.status = 'done';
+          item.note = '';
+          if (created && created.archive) {
+            const added = Array.isArray(created.added) ? created.added : [];
+            const skipped = Array.isArray(created.skipped) ? created.skipped : [];
+            item.note = added.length + ' ADDED, ' + skipped.length + ' SKIPPED';
+            added.forEach((a) => item.children.push({ name: a.entry || a.filename, status: 'done', note: '' }));
+            skipped.forEach((s) => item.children.push({
+              name: s.name, status: 'skipped', note: ZIP_SKIP_LABELS[s.code] || String(s.reason || s.code || '').toUpperCase()
+            }));
+            counts.uploaded += added.length;
+            counts.skipped += skipped.length;
+          } else {
+            counts.uploaded++;
+            if (warnings.length) item.note = warnings.join('; ');
+          }
+        } catch (err) {
+          const reason = classifySourceError(err);
+          if (reason) {
+            item.status = 'skipped'; item.note = reason; counts.skipped++;
+          } else {
+            item.status = 'failed'; item.note = String((err && err.message) || 'UPLOAD FAILED').toUpperCase(); counts.failed++;
+          }
+        }
+        rerender();
       }
+    }
+
+    try {
+      items.forEach((it) => { if (it.status === 'skipped') counts.skipped++; });
+      const workers = [];
+      for (let i = 0; i < SOURCE_UPLOAD_CONCURRENCY; i++) workers.push(worker());
+      await Promise.all(workers);
+
+      let summary = counts.uploaded + ' UPLOADED, ' + counts.skipped + ' SKIPPED';
+      if (counts.failed) summary += ', ' + counts.failed + ' FAILED';
+      dom.sourcesUploadStatus.textContent = summary;
+      showToast(summary, counts.failed ? 'err' : (counts.uploaded ? 'ok' : 'warn'));
+
+      setSelectedSourceFiles([]);
+      // setSelectedSourceFiles clears the result list; draw the final state again.
+      const rows = [];
+      items.forEach((it) => {
+        rows.push({ name: it.name, status: it.status, note: it.note });
+        it.children.forEach((c) => rows.push(Object.assign({ child: true }, c)));
+      });
+      renderUploadList(rows);
+      dom.sourcesUploadStatus.hidden = false;
+      dom.sourcesFileInput.value = '';
       await refreshSourcesList();
-    } catch (err) {
-      dom.sourcesUploadStatus.textContent = 'UPLOAD FAILED: ' + err.message;
-      showToast('SOURCE UPLOAD FAILED: ' + err.message, 'err');
     } finally {
       dom.btnSourceUpload.disabled = false;
     }
@@ -3920,8 +4141,7 @@
     // Sources dropzone & upload
     dom.btnSourcesBrowse.addEventListener('click', () => dom.sourcesFileInput.click());
     dom.sourcesFileInput.addEventListener('change', () => {
-      const f = dom.sourcesFileInput.files && dom.sourcesFileInput.files[0];
-      setSelectedSourceFile(f || null);
+      setSelectedSourceFiles(dom.sourcesFileInput.files);
     });
     dom.sourcesDropzone.addEventListener('dragover', (e) => {
       e.preventDefault();
@@ -3930,11 +4150,13 @@
     dom.sourcesDropzone.addEventListener('dragleave', () => {
       dom.sourcesDropzone.classList.remove('drag-over');
     });
-    dom.sourcesDropzone.addEventListener('drop', (e) => {
+    dom.sourcesDropzone.addEventListener('drop', async (e) => {
       e.preventDefault();
       dom.sourcesDropzone.classList.remove('drag-over');
-      const f = e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files[0];
-      if (f) setSelectedSourceFile(f);
+      const { files, truncated } = await collectDroppedFiles(e.dataTransfer);
+      if (!files.length) return;
+      setSelectedSourceFiles(files);
+      if (truncated) showToast('FOLDER HAS MORE THAN ' + SOURCE_MAX_QUEUE + ' FILES; EXTRA FILES WILL BE SKIPPED', 'warn');
     });
     dom.btnSourceUpload.addEventListener('click', uploadSelectedSource);
     dom.btnRefreshSources.addEventListener('click', refreshSourcesList);

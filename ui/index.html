@@ -586,10 +586,10 @@
           <div class="micro" id="sources-guest-note" hidden>GUEST UPLOADS ARE DISABLED IN THIS ROOM.</div>
           <div id="sources-upload-wrap">
             <div class="rams-dropzone" id="sources-dropzone">
-              <input type="file" id="sources-file-input" accept=".pdf,.pptx,.docx,.png,.jpg,.jpeg,.webp,.txt,.md,.mdx,.tex,.csv,.json,.yml,.yaml,.toml,.xml,.html,.css,.go,.py,.js,.jsx,.ts,.tsx,.c,.h,.cpp,.hpp,.java,.kt,.rs,.rb,.sh,.sql" hidden />
-              <div class="micro">DROP DOCUMENT HERE OR SELECT FILE</div>
-              <div class="rams-dropzone-name" id="sources-selected-file">NO FILE SELECTED (.PDF, .PPTX, .DOCX, .MD, .TXT, CODE)</div>
-              <button type="button" class="rams-mini-btn" id="btn-sources-browse">CHOOSE FILE</button>
+              <input type="file" id="sources-file-input" accept=".pdf,.pptx,.docx,.png,.jpg,.jpeg,.webp,.txt,.md,.mdx,.tex,.csv,.json,.yml,.yaml,.toml,.xml,.html,.css,.go,.py,.js,.jsx,.ts,.tsx,.c,.h,.cpp,.hpp,.java,.kt,.rs,.rb,.sh,.sql,.zip" multiple hidden />
+              <div class="micro">DROP FILES, FOLDERS OR A .ZIP HERE</div>
+              <div class="rams-dropzone-name" id="sources-selected-file">NO FILE SELECTED (.PDF, .PPTX, .DOCX, .MD, .TXT, CODE, .ZIP)</div>
+              <button type="button" class="rams-mini-btn" id="btn-sources-browse">CHOOSE FILES</button>
             </div>
             <div class="rams-upload-controls">
               <select id="sources-tag-select">
@@ -597,9 +597,10 @@
                 <option value="practice_exam">PRACTICE EXAM</option>
                 <option value="reference">REFERENCE</option>
               </select>
-              <button type="button" class="rams-act primary" id="btn-source-upload">UPLOAD SOURCE</button>
+              <button type="button" class="rams-act primary" id="btn-source-upload">UPLOAD</button>
             </div>
             <div class="micro rams-upload-status" id="sources-upload-status" hidden></div>
+            <div class="rams-upload-list" id="sources-upload-list" hidden></div>
           </div>
         </div>
 
