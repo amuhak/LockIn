@@ -40,10 +40,11 @@ type Config struct {
 	BaseURL      string
 	APIKey       string
 	Model        string
-	PagesPerCall int           // pages per request; <=0 means DefaultPagesPerCall
-	Concurrency  int           // concurrent requests; <=0 means DefaultConcurrency
-	Timeout      time.Duration // per request; 0 means 15 minutes
-	RetryBase    time.Duration // base backoff between HTTP retries; 0 means 500ms
+	PagesPerCall int                              // pages per request; <=0 means DefaultPagesPerCall
+	Concurrency  int                              // concurrent requests; <=0 means DefaultConcurrency
+	Timeout      time.Duration                    // per request; 0 means 15 minutes
+	RetryBase    time.Duration                    // base backoff between HTTP retries; 0 means 500ms
+	Logf         func(format string, args ...any) // optional: notes when a batch falls back to one page per call
 }
 
 // Enabled reports whether a vision endpoint is configured.
@@ -229,8 +230,12 @@ func (c *Converter) convertBatch(ctx context.Context, batch []int, load PageLoad
 		if parts, ok := SplitPages(reply, labels(batch)); ok {
 			return parts, nil
 		}
+		c.logf("vision: pages %v came back without usable page markers (%d bytes, markers found: %v); retrying one page per call",
+			labels(batch), len(reply), markerNumbers(reply))
 	} else if !isBadRequest(err) {
 		return nil, err
+	} else {
+		c.logf("vision: pages %v rejected (%v); retrying one page per call", labels(batch), err)
 	}
 
 	// Markers missing/garbled (or the request was too big): one page per call.
@@ -243,6 +248,12 @@ func (c *Converter) convertBatch(ctx context.Context, batch []int, load PageLoad
 		out[i] = md
 	}
 	return out, nil
+}
+
+func (c *Converter) logf(format string, args ...any) {
+	if c.cfg.Logf != nil {
+		c.cfg.Logf(format, args...)
+	}
 }
 
 func (c *Converter) convertSingle(ctx context.Context, idx int, load PageLoader) (string, error) {

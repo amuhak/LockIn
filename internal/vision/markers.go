@@ -95,6 +95,17 @@ func SplitPages(reply string, want []int) (pages []string, ok bool) {
 	return pages, true
 }
 
+// markerNumbers lists the page numbers of the marker lines found in reply (for diagnostics).
+func markerNumbers(reply string) []string {
+	var out []string
+	for _, ln := range strings.Split(stripWrappers(reply), "\n") {
+		if m := markerRe.FindStringSubmatch(ln); m != nil {
+			out = append(out, m[1])
+		}
+	}
+	return out
+}
+
 // CleanSinglePage tidies a one-page reply: strips reasoning blocks, a wrapping code fence and a
 // leading page marker the model added anyway.
 func CleanSinglePage(reply string, pageNum int) string {

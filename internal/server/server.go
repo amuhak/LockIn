@@ -236,7 +236,11 @@ func newServer(database *db.DB, authMgr *auth.Manager, mgr *room.Manager, defaul
 	}
 
 	if opts.Vision.Enabled() {
-		s.visionConv = vision.NewConverter(opts.Vision, visionDBCache{db: database})
+		vcfg := opts.Vision
+		if vcfg.Logf == nil {
+			vcfg.Logf = log.Printf
+		}
+		s.visionConv = vision.NewConverter(vcfg, visionDBCache{db: database})
 		s.convQ = newConvertQueue(s.visionConv.Config().Concurrency, s.runConvertJob)
 	}
 

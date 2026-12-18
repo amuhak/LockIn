@@ -168,6 +168,22 @@ func (s *Store) PagesActivity(roomID, sourceID string) time.Time {
 	return info.ModTime()
 }
 
+// PruneRoomDir removes a room's upload directory if nothing is left in it (originals are deleted
+// after conversion, so most rooms end up empty).
+func (s *Store) PruneRoomDir(roomID string) {
+	absRoot, err := s.resolvedRoot()
+	if err != nil {
+		return
+	}
+	safeRoom, err := validateSafeSegment(roomID)
+	if err != nil {
+		return
+	}
+	if dir, err := s.resolveSafeTarget(absRoot, safeRoom); err == nil {
+		_ = os.Remove(dir) // fails (harmlessly) while the directory still holds files
+	}
+}
+
 // RemovePages deletes every stored page image of a source.
 func (s *Store) RemovePages(roomID, sourceID string) error {
 	dir, err := s.pagesDir(roomID, sourceID)

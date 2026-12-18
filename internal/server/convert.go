@@ -224,6 +224,7 @@ func (s *Server) deleteOriginals(src *db.SourceRow) {
 		}
 	}
 	_ = s.libStore.RemovePages(src.RoomID, src.ID)
+	s.libStore.PruneRoomDir(src.RoomID)
 }
 
 // failConversion records a conversion error; the original stays so a restart can retry.
