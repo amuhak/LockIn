@@ -596,8 +596,19 @@ code, pre {
   box-shadow: inset 3px 0 0 0 var(--ok);
 }
 
+/* Text on the tinted reveal rows needs >= 4.5:1: muted ink -> --fg-dim, keys -> *-ink (#50) */
+.rams-opt.rev-ok .rams-opt-who,
+.rams-opt.rev-err .rams-opt-who,
+.rams-order-row.rev-ok .micro,
+.rams-order-row.rev-err .micro,
+.rams-order-row.rev-ok .rams-opt-who,
+.rams-order-row.rev-err .rams-opt-who {
+  color: var(--fg-dim);
+}
+
 .rams-opt.rev-ok .rams-opt-key {
-  color: var(--ok);
+  background: transparent; /* drop the picked-row accent wash so the ink is measured on the row tint only */
+  color: var(--ok-ink);
 }
 
 .rams-opt.rev-ok .led {
@@ -610,7 +621,8 @@ code, pre {
 }
 
 .rams-opt.rev-err .rams-opt-key {
-  color: var(--err);
+  background: transparent;
+  color: var(--err-ink);
 }
 
 .rams-opt.rev-err .led {
@@ -878,11 +890,20 @@ code, pre {
   font-family: var(--font-mono);
   font-size: 11px;
   color: var(--fg-mute);
-  display: flex;
-  align-items: center;
+  display: block;
+  align-self: center;
   min-width: 0;
   overflow: hidden;
+  text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+/* Room beside the buttons (rail open) is ~93px at 820, ~273 at 1000; locked state
+   (CHANGE ANSWER) needs ~1100 for a multi-key draft, so hide the meta below that. */
+@media (min-width: 820px) and (max-width: 1099.98px) {
+  .rams-act-meta {
+    display: none;
+  }
 }
 
 /* ============================================================================
@@ -1519,7 +1540,7 @@ code, pre {
 }
 
 .rams-order-row.rev-ok .rams-opt-key {
-  color: var(--ok);
+  color: var(--ok-ink);
 }
 
 .rams-order-row.rev-err {
@@ -1528,7 +1549,7 @@ code, pre {
 }
 
 .rams-order-row.rev-err .rams-opt-key {
-  color: var(--err);
+  color: var(--err-ink);
 }
 
 .rams-order-controls {
@@ -1817,6 +1838,11 @@ code, pre {
     padding-bottom: calc(var(--act-h) + env(safe-area-inset-bottom, 0px));
   }
 
+  /* A visible toast overlays the page bottom: reserve its height so the last rows stay reachable (#51) */
+  .rams-grid:has(.rams-toast-bar:not([hidden])) {
+    padding-bottom: calc(var(--act-h) + var(--toast-h, 62px) + env(safe-area-inset-bottom, 0px));
+  }
+
   .rams-main {
     border-right: none;
   }
@@ -2054,6 +2080,17 @@ a:focus-visible,
 .rams-panel:focus,
 .rams-panel:focus-visible {
   outline: none;
+}
+
+/* Strip votes: the CONSTRAINT cell that normally shows them is hidden on mobile */
+.rams-strip-votes {
+  display: none;
+}
+
+@media (max-width: 819.98px) {
+  .rams-strip-votes {
+    display: inline;
+  }
 }
 
 .rams-opt-who.rams-rank-flag {

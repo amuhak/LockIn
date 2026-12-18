@@ -431,12 +431,17 @@
     setTimeout(() => { dom.srLive.textContent = String(msg); }, 60);
   }
 
+  function sourcesLabel(n) {
+    return n + (Number(n) === 1 ? ' SOURCE' : ' SOURCES');
+  }
+
   function showToast(msg, kind) {
     if (!msg) return;
     announce(msg);
     dom.toastMsg.textContent = String(msg);
     dom.toastBar.className = 'rams-toast-bar' + (kind ? ' ' + kind : '');
     dom.toastBar.hidden = false;
+    document.documentElement.style.setProperty('--toast-h', dom.toastBar.offsetHeight + 'px');
     if (app.toastTimeoutId) {
       clearTimeout(app.toastTimeoutId);
     }
@@ -485,6 +490,23 @@
   function formatPlainText(segment) {
     return escapeHtml(segment).replace(/\r?\n/g, '<br>');
   }
+
+  // Display math cannot wrap: shrink it to fit a narrow scope (floor 55%; below that it scrolls).
+  function fitLatexScope(div) {
+    div.style.fontSize = '';
+    const avail = div.clientWidth;
+    if (!avail || div.scrollWidth <= avail) return;
+    const base = parseFloat(getComputedStyle(div).fontSize) || 16;
+    let size = base;
+    for (let i = 0; i < 3 && div.scrollWidth > avail && size > base * 0.55; i++) {
+      size = Math.max(base * 0.55, size * (avail / div.scrollWidth) * 0.98);
+      div.style.fontSize = size.toFixed(2) + 'px';
+    }
+  }
+
+  window.addEventListener('resize', () => {
+    document.querySelectorAll('.rams-latex-scope').forEach(fitLatexScope);
+  });
 
   function renderMathSnippet(expr, displayMode) {
     if (window.katex && typeof window.katex.renderToString === 'function') {
@@ -806,6 +828,7 @@
         div.appendChild(pre);
       }
       container.appendChild(div);
+      requestAnimationFrame(() => fitLatexScope(div));
     } else if (vType === 'mermaid') {
       const slot = document.createElement('div');
       slot.className = 'rams-mermaid-slot';
@@ -925,6 +948,10 @@
     if (!host && dom.panelAgent && !dom.panelAgent.hidden) closeAllPanels();
     dom.sourcesUploadWrap.hidden = !upload;
     dom.sourcesGuestNote.hidden = upload;
+    const me = getMe();
+    dom.sourcesGuestNote.textContent = me && String(me.role || '').toLowerCase() === 'guest'
+      ? 'GUEST UPLOADS ARE DISABLED IN THIS ROOM.'
+      : 'UPLOADS ARE LIMITED TO THE HOST AND SIGNED-IN ACCOUNTS IN THIS ROOM.';
     dom.btnImportPack.hidden = !host;
     dom.directiveInput.disabled = !steer;
     dom.directivePinBtn.disabled = !steer;
@@ -1026,9 +1053,20 @@
     return { question_id: q.id, selected: app.selectedKeys.slice() };
   }
 
+  // Action-bar meta: main text plus an optional key hint (dropped once locked; CSS hides it on narrow bars).
+  function setActMeta(main, hint) {
+    dom.actDraftMeta.textContent = main;
+    if (hint && !app.lockedIn) {
+      const h = document.createElement('span');
+      h.className = 'rams-act-hint';
+      h.textContent = ' // ' + hint;
+      dom.actDraftMeta.appendChild(h);
+    }
+  }
+
   function updateDraftStatusUI(q) {
     if (!q) {
-      dom.actDraftMeta.textContent = 'DRAFT: NONE';
+      setActMeta('DRAFT: NONE');
       return;
     }
     const qType = String(q.type || q.q_type || 'single').toLowerCase();
@@ -1036,17 +1074,17 @@
     if (qType === 'numeric') {
       const v = dom.numericInput.value.trim();
       dom.numericDraftStatus.textContent = (v ? 'DRAFT: ' + v : 'DRAFT: EMPTY') + lockTag;
-      dom.actDraftMeta.textContent = (v ? 'DRAFT: ' + v : 'DRAFT: EMPTY') + lockTag + ' // ENTER TO LOCK';
+      setActMeta((v ? 'DRAFT: ' + v : 'DRAFT: EMPTY') + lockTag, 'ENTER TO LOCK');
     } else if (qType === 'short_answer') {
       const len = dom.shortInput.value.trim().length;
       dom.shortDraftStatus.textContent = (len ? 'DRAFT: ' + len + ' CHARS' : 'DRAFT: EMPTY') + lockTag;
-      dom.actDraftMeta.textContent = (len ? 'DRAFT: ' + len + ' CHARS' : 'DRAFT: EMPTY') + lockTag;
+      setActMeta((len ? 'DRAFT: ' + len + ' CHARS' : 'DRAFT: EMPTY') + lockTag);
     } else if (qType === 'ordering') {
       const joined = app.orderingIDs.length ? app.orderingIDs.join(' -> ') : '--';
-      dom.actDraftMeta.textContent = 'ORDER: ' + joined + lockTag;
+      setActMeta('ORDER: ' + joined + lockTag);
     } else {
       const joined = app.selectedKeys.length ? app.selectedKeys.join(', ') : 'NONE';
-      dom.actDraftMeta.textContent = 'DRAFT: ' + joined + lockTag + ' // KEYS 1-5';
+      setActMeta('DRAFT: ' + joined + lockTag, 'KEYS 1-5');
     }
   }
 
@@ -1381,15 +1419,24 @@
       dom.stripTopic.textContent = roomName + ' // CONTROL SURFACE';
     }
 
+    let votesText = '';
     if (phase === 'REVEALED' && q) {
       const roster = (state && (state.players || state.members || state.squad)) || [];
       const activeRoster = roster.filter((p) => !(p.is_idle || p.idle));
       const votedN = activeRoster.filter((p) => Boolean(p.voted_next)).length;
-      dom.stripConstraint.textContent = 'VOTES ' + votedN + '/' + Math.max(1, activeRoster.length);
+      votesText = votedN + '/' + Math.max(1, activeRoster.length);
+      dom.stripConstraint.textContent = 'VOTES ' + votesText;
     } else {
       dom.stripConstraint.textContent = getConstraintLabel(q, phase);
     }
     dom.stripTimerLabel.textContent = phase === 'PAUSED' ? 'FROZEN' : (phase === 'REVEALED' ? 'REVEALED' : 'REMAINING');
+    if (votesText) {
+      // Mobile hides the CONSTRAINT cell, so carry the vote count on the timer label (CSS shows it < 820px)
+      const v = document.createElement('span');
+      v.className = 'rams-strip-votes';
+      v.textContent = ' \u00b7 ' + votesText;
+      dom.stripTimerLabel.appendChild(v);
+    }
     renderClock();
   }
 
@@ -1816,9 +1863,9 @@
 
     // Room Library count in Rail
     if (state && state.source_count !== undefined) {
-      dom.railSourcesCount.textContent = state.source_count + ' SOURCES';
+      dom.railSourcesCount.textContent = sourcesLabel(state.source_count);
     } else if (Array.isArray(state && state.sources)) {
-      dom.railSourcesCount.textContent = state.sources.length + ' SOURCES';
+      dom.railSourcesCount.textContent = sourcesLabel(state.sources.length);
     }
 
     // Squad telemetry
@@ -2277,7 +2324,7 @@
       : items.reduce((acc, s) => acc + Number(s.byte_size || 0), 0);
     const quotaBytes = (res && res.quota_bytes) ? Number(res.quota_bytes) : (100 * 1024 * 1024);
 
-    dom.railSourcesCount.textContent = items.length + ' SOURCES';
+    dom.railSourcesCount.textContent = sourcesLabel(items.length);
     dom.btnImportPack.hidden = !isRoomHost();
 
     dom.sourcesQuotaText.textContent = 'USED ' + formatBytes(usedBytes) + ' / ' + formatBytes(quotaBytes);
@@ -3802,7 +3849,7 @@
     try {
       const res = await apiRequest('/sources');
       const items = Array.isArray(res) ? res : ((res && (res.sources || res.items)) || []);
-      dom.railSourcesCount.textContent = items.length + ' SOURCES';
+      dom.railSourcesCount.textContent = sourcesLabel(items.length);
     } catch (_) {
       // Not joined yet or unreachable; keep the previous label
     }
