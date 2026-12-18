@@ -200,6 +200,8 @@
     createRoomTitle: $('create-room-title'),
     createRoomBrain: $('create-room-brain'),
     createRoomPolicy: $('create-room-policy'),
+    createRoomBrainHint: $('create-room-brain-hint'),
+    createRoomPolicyHint: $('create-room-policy-hint'),
     createRoomAllowGuests: $('create-room-allow-guests'),
     createRoomAllowGuestUploads: $('create-room-allow-guest-uploads'),
     btnRefreshRooms: $('btn-refresh-rooms'),
@@ -439,6 +441,40 @@
   // Enum-ish values (short_answer, WAITING_FOR_Q) as display text.
   function enumLabel(v) {
     return String(v).replace(/_/g, ' ').toUpperCase();
+  }
+
+  const BRAIN_MODES = {
+    api: {
+      label: 'Built-in AI',
+      hint: 'The server\'s AI writes, grades and explains questions. Works on its own; upload notes to focus it.'
+    },
+    agent: {
+      label: 'Your coding agent',
+      hint: 'A coding agent you run (e.g. Claude Code) writes the questions. Nothing happens until you open the room and paste its COPY AGENT PROMPT into the agent.'
+    },
+    hybrid: {
+      label: 'Built-in AI + your coding agent',
+      hint: 'The server\'s AI writes questions; your coding agent grades short answers and answers Ask Why.'
+    }
+  };
+  const TARGET_POLICIES = {
+    weakest_active: {
+      label: 'Weakest skill in the room',
+      hint: 'Each question targets the skill the active players are weakest at.'
+    },
+    rotating_focus: {
+      label: 'Take turns',
+      hint: 'Players take turns: each question targets one player\'s weakest skill.'
+    },
+    group_average: {
+      label: 'Lowest group average',
+      hint: 'Targets the skill with the lowest average mastery across active players.'
+    }
+  };
+
+  function choiceLabel(table, key) {
+    const k = String(key || '');
+    return (table[k] && table[k].label) || enumLabel(k);
   }
 
   function sourcesLabel(n) {
@@ -1238,8 +1274,13 @@
     const hosted = isHostedMode();
     const user = hosted && app.globalMeta.user ? app.globalMeta.user : null;
 
-    dom.btnOpenDashboard.hidden = !hosted;
-    dom.mobDashboardBtn.hidden = !hosted;
+    // On the dashboard itself the button only reloads the page (a visible flash), and it is
+    // the UTILITY cell's only visible button there, so hide the whole cell.
+    const onDashboard = hosted && !IS_ROOM_ROUTE;
+    dom.btnOpenDashboard.hidden = !hosted || onDashboard;
+    dom.mobDashboardBtn.hidden = !hosted || onDashboard;
+    const utilityCell = dom.btnOpenDashboard.closest('.rams-cell');
+    if (utilityCell) utilityCell.hidden = onDashboard;
 
     if (hosted && user) {
       dom.stripAccountCell.hidden = false;
@@ -1301,8 +1342,8 @@
       meta.className = 'rams-room-meta';
       const parts = [
         'ID: ' + rm.id,
-        'BRAIN: ' + String(rm.brain_mode || 'agent').toUpperCase(),
-        'POLICY: ' + String(rm.target_policy || 'weakest_active').toUpperCase(),
+        'QUESTIONS: ' + choiceLabel(BRAIN_MODES, rm.brain_mode || 'agent').toUpperCase(),
+        'NEXT: ' + choiceLabel(TARGET_POLICIES, rm.target_policy || 'weakest_active').toUpperCase(),
         rm.allow_guests === false ? 'AUTH ONLY' : 'GUESTS OK'
       ];
       if (rm.state) parts.push('STATE: ' + enumLabel(rm.state));
@@ -1422,8 +1463,27 @@
     });
   }
 
+  // Explains the create-room choices and makes the default one that works on this server:
+  // without a server AI, only the coding-agent mode can produce questions.
+  function syncCreateRoomChoices() {
+    const hasAI = Boolean(app.globalMeta && app.globalMeta.has_fallback_llm);
+    Array.from(dom.createRoomBrain.options).forEach((opt) => {
+      const needsAI = opt.value !== 'agent';
+      opt.disabled = needsAI && !hasAI;
+      opt.textContent = choiceLabel(BRAIN_MODES, opt.value) + (opt.disabled ? ' (server has no AI configured)' : '');
+    });
+    if (dom.createRoomBrain.selectedOptions[0] && dom.createRoomBrain.selectedOptions[0].disabled) {
+      dom.createRoomBrain.value = 'agent';
+    }
+    const brain = BRAIN_MODES[dom.createRoomBrain.value];
+    dom.createRoomBrainHint.textContent = brain ? brain.hint : '';
+    const policy = TARGET_POLICIES[dom.createRoomPolicy.value];
+    dom.createRoomPolicyHint.textContent = policy ? policy.hint : '';
+  }
+
   async function loadHostedDashboard() {
     if (!app.globalMeta || !app.globalMeta.user) return;
+    syncCreateRoomChoices();
     try {
       const res = await apiGlobal('/rooms');
       const rooms = Array.isArray(res) ? res : ((res && (res.rooms || res.items)) || []);
@@ -1952,6 +2012,11 @@
     dom.brainStatusText.className = brainOnline ? 'rams-status-ok' : 'rams-status-err';
     dom.brainStatusText.textContent = (brainOnline ? 'ONLINE' : 'OFFLINE') + ' // BUF ' + pad2(bufCount);
     dom.brainMetaLine.textContent = 'MODE: ' + brainMode.toUpperCase() + ' · /r/' + ROOM_ID;
+    dom.waitingSub.textContent = brainMode === 'agent'
+      ? (isRoomHost()
+        ? 'This room\'s questions come from your coding agent. Use OPEN AGENT PROMPT and paste it into the agent to start.'
+        : 'Waiting for the host\'s coding agent to send the next question.')
+      : 'The built-in AI is writing the next question. Upload notes under SOURCES to focus it on your material.';
 
     const hasFallback = Boolean((meta && meta.has_fallback_llm) || (state && state.has_fallback_llm));
     if (!brainOnline && getMe()) { // the replay action needs a joined device cookie (#48)
@@ -3511,6 +3576,8 @@
     });
 
     dom.btnRefreshRooms.addEventListener('click', loadHostedDashboard);
+    dom.createRoomBrain.addEventListener('change', syncCreateRoomChoices);
+    dom.createRoomPolicy.addEventListener('change', syncCreateRoomChoices);
 
     dom.roomsList.addEventListener('click', async (e) => {
       const openBtn = e.target.closest('[data-open-room-id]');
@@ -4060,10 +4127,17 @@
     bindEvents();
     setInterval(renderClock, 1000);
 
-    await fetchGlobalMeta();
-    if (isHostedMode() && !IS_ROOM_ROUTE) {
-      renderHostedView();
-      return;
+    try {
+      await fetchGlobalMeta();
+      if (isHostedMode() && !IS_ROOM_ROUTE) {
+        renderHostedView();
+        initUiBuildWatch();
+        return;
+      }
+    } finally {
+      // The grid stays hidden (style.css) until we know whether / is the hosted dashboard or
+      // the room; otherwise the room layout flashes before the dashboard replaces it.
+      dom.appGrid.classList.add('is-ready');
     }
 
     await bootstrapRoomState();

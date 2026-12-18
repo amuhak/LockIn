@@ -304,6 +304,11 @@ code, pre {
   border-top-color: var(--warn);
 }
 
+/* Hidden until app.js has decided between the hosted dashboard and the room (no layout flash). */
+.rams-grid:not(.is-ready) {
+  visibility: hidden;
+}
+
 .rams-update-bar {
   position: fixed;
   top: 0;
@@ -1390,6 +1395,13 @@ code, pre {
   display: flex;
   flex-direction: column;
   gap: 5px;
+}
+
+.rams-field-hint {
+  font-size: 12px;
+  line-height: 1.45;
+  color: var(--fg-dim);
+  min-height: 2.9em;
 }
 
 .rams-field-wide {
