@@ -357,6 +357,7 @@
     panelSources: $('panel-sources'),
     closeSourcesBtn: $('close-sources-btn'),
     sourcesQuotaText: $('sources-quota-text'),
+    sourcesSummary: $('sources-summary'),
     sourcesQuotaFill: $('sources-quota-fill'),
     sourcesGuestNote: $('sources-guest-note'),
     sourcesUploadWrap: $('sources-upload-wrap'),
@@ -2698,8 +2699,44 @@
   // --------------------------------------------------------------------------
   // Room Library (Sources) Panel
   // --------------------------------------------------------------------------
+  // Per-source processing status from the server (index_status).
+  const SOURCE_INDEX_LABELS = {
+    processing: { label: 'PROCESSING…', cls: 'warn is-busy', hint: 'The AI is reading this file and tagging its topics. Questions can use it once it is ready.' },
+    ready: { label: 'READY', cls: 'ok', hint: 'Read and indexed. Questions can use this file.' },
+    failed: { label: 'FAILED', cls: 'err', hint: 'The AI could not index this file. Questions can still search its text.' },
+    unread: { label: 'IMAGE NOT READ', cls: 'err', hint: 'Images are not read by the AI yet, so questions cannot use this file. Upload the text or a PDF instead.' }
+  };
+
+  // Summary line plus auto-refresh while anything is still processing.
+  let sourcesPollTimer = null;
+  function renderSourcesSummary(items) {
+    const count = (st) => items.filter((s) => s.approved !== false && s.index_status === st).length;
+    const processing = count('processing');
+    const ready = count('ready');
+    const failed = count('failed');
+    const unread = count('unread');
+    const parts = [];
+    if (processing) parts.push(processing + ' STILL PROCESSING');
+    if (ready) parts.push(ready + ' READY');
+    if (failed) parts.push(failed + ' FAILED');
+    if (unread) parts.push(unread + ' IMAGES NOT READ');
+    dom.sourcesSummary.hidden = parts.length === 0;
+    dom.sourcesSummary.textContent = parts.join(' · ');
+    dom.sourcesSummary.classList.toggle('is-busy', processing > 0);
+
+    clearTimeout(sourcesPollTimer);
+    sourcesPollTimer = null;
+    if (processing > 0 && !dom.panelSources.hidden) {
+      sourcesPollTimer = setTimeout(() => {
+        if (!dom.panelSources.hidden && !document.hidden) refreshSourcesList();
+        else renderSourcesSummary(items); // re-arm without fetching while hidden
+      }, 4000);
+    }
+  }
+
   function renderSourcesList(res) {
     const items = Array.isArray(res) ? res : ((res && (res.sources || res.items)) || []);
+    renderSourcesSummary(items);
     const usedBytes = (res && res.used_bytes !== undefined)
       ? Number(res.used_bytes)
       : items.reduce((acc, s) => acc + Number(s.byte_size || 0), 0);
@@ -2761,10 +2798,22 @@
         sub.appendChild(szSpan);
       }
 
-      const enabledTag = document.createElement('span');
-      enabledTag.className = 'rams-status-tag ' + (src.enabled === false ? 'err' : 'ok');
-      enabledTag.textContent = src.enabled === false ? 'DISABLED' : 'ENABLED';
-      sub.appendChild(enabledTag);
+      const stInfo = SOURCE_INDEX_LABELS[src.index_status];
+      if (stInfo && src.approved !== false) {
+        const stTag = document.createElement('span');
+        stTag.className = 'rams-status-tag ' + stInfo.cls;
+        stTag.textContent = stInfo.label;
+        stTag.title = src.index_status === 'failed' && src.index_error ? stInfo.hint + ' (' + src.index_error + ')' : stInfo.hint;
+        sub.appendChild(stTag);
+      }
+
+      if (src.enabled === false) {
+        const enabledTag = document.createElement('span');
+        enabledTag.className = 'rams-status-tag err';
+        enabledTag.textContent = 'DISABLED';
+        enabledTag.title = 'Questions will not use this source until it is enabled again.';
+        sub.appendChild(enabledTag);
+      }
 
       if (src.approved === false) {
         const appTag = document.createElement('span');

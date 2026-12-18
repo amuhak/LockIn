@@ -2573,3 +2573,80 @@ func (d *DB) AssignChunkSkill(chunkID int64, skillKey string) error {
 	}
 	return checkRowsAffected(res, "db.AssignChunkSkill")
 }
+
+// Source index states shown per source in the UI.
+const (
+	SourceIndexProcessing = "processing" // queued for or undergoing built-in skill indexing
+	SourceIndexReady      = "ready"      // text extracted (and skill-indexed when a built-in AI runs)
+	SourceIndexFailed     = "failed"     // skill indexing failed; see index_error
+	SourceIndexUnread     = "unread"     // only a placeholder was stored (e.g. an image with no vision model)
+)
+
+// SourceIndexState is a source's processing status.
+type SourceIndexState struct {
+	Status string
+	Error  string
+}
+
+// SetSourceIndexStatus records a source's processing status (errMsg only for failures).
+func (d *DB) SetSourceIndexStatus(sourceID, status, errMsg string) error {
+	if len(errMsg) > 500 {
+		errMsg = errMsg[:500]
+	}
+	if _, err := d.sql.Exec(`UPDATE sources SET index_status = ?, index_error = ? WHERE id = ?`, status, errMsg, sourceID); err != nil {
+		return fmt.Errorf("db.SetSourceIndexStatus: %w", err)
+	}
+	return nil
+}
+
+// SourceIndexStates returns the processing status of every source in a room, keyed by source ID.
+func (d *DB) SourceIndexStates(roomID string) (map[string]SourceIndexState, error) {
+	rows, err := d.sql.Query(`SELECT id, index_status, index_error FROM sources WHERE room_id = ?`, roomID)
+	if err != nil {
+		return nil, fmt.Errorf("db.SourceIndexStates: %w", err)
+	}
+	defer rows.Close()
+	out := map[string]SourceIndexState{}
+	for rows.Next() {
+		var id string
+		var st SourceIndexState
+		if err := rows.Scan(&id, &st.Status, &st.Error); err != nil {
+			return nil, fmt.Errorf("db.SourceIndexStates: %w", err)
+		}
+		out[id] = st
+	}
+	return out, rows.Err()
+}
+
+// SourceIndexCandidate is an approved source whose processing status may need (re)computing at startup.
+type SourceIndexCandidate struct {
+	RoomID, SourceID, BrainMode, Status string
+	Chunks, Untagged, Placeholders      int
+}
+
+// ListSourceIndexCandidates returns approved sources that are mid-processing (interrupted by a
+// restart) or have no recorded status yet (uploaded before statuses existed).
+func (d *DB) ListSourceIndexCandidates(placeholderPrefix string) ([]SourceIndexCandidate, error) {
+	rows, err := d.sql.Query(`
+		SELECT s.room_id, s.id, r.brain_mode, s.index_status,
+		       (SELECT COUNT(*) FROM source_chunks k WHERE k.source_id = s.id),
+		       (SELECT COUNT(*) FROM source_chunks k WHERE k.source_id = s.id AND COALESCE(k.skill_key, '') = ''
+		                                             AND substr(k.content, 1, length(?)) <> ?),
+		       (SELECT COUNT(*) FROM source_chunks k WHERE k.source_id = s.id AND substr(k.content, 1, length(?)) = ?)
+		FROM sources s JOIN rooms r ON r.id = s.room_id
+		WHERE s.approved = 1 AND s.index_status IN ('', ?)
+		ORDER BY s.created_at`, placeholderPrefix, placeholderPrefix, placeholderPrefix, placeholderPrefix, SourceIndexProcessing)
+	if err != nil {
+		return nil, fmt.Errorf("db.ListSourceIndexCandidates: %w", err)
+	}
+	defer rows.Close()
+	var out []SourceIndexCandidate
+	for rows.Next() {
+		var c SourceIndexCandidate
+		if err := rows.Scan(&c.RoomID, &c.SourceID, &c.BrainMode, &c.Status, &c.Chunks, &c.Untagged, &c.Placeholders); err != nil {
+			return nil, fmt.Errorf("db.ListSourceIndexCandidates: %w", err)
+		}
+		out = append(out, c)
+	}
+	return out, rows.Err()
+}
