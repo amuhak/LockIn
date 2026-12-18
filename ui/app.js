@@ -207,6 +207,7 @@
     createRoomPolicyHint: $('create-room-policy-hint'),
     createRoomAllowGuests: $('create-room-allow-guests'),
     createRoomAllowGuestUploads: $('create-room-allow-guest-uploads'),
+    createRoomError: $('create-room-error'),
     btnRefreshRooms: $('btn-refresh-rooms'),
     roomsList: $('rooms-list'),
     masteryRollupWrap: $('mastery-rollup-wrap'),
@@ -491,6 +492,7 @@
   // --------------------------------------------------------------------------
   const UI_SCRIPT_URL = (document.currentScript && document.currentScript.src) || '';
   let uiBuildTag = null;
+  let uiUpdateDismissed = false;
   let uiBuildChecking = false;
 
   async function fetchUiBuildTag() {
@@ -519,7 +521,7 @@
   }
 
   function showUpdateBar() {
-    if (document.getElementById('update-bar')) return;
+    if (uiUpdateDismissed || document.getElementById('update-bar')) return;
     const bar = document.createElement('div');
     bar.id = 'update-bar';
     bar.className = 'rams-update-bar';
@@ -531,8 +533,18 @@
     btn.className = 'rams-mini-btn';
     btn.textContent = 'RELOAD';
     btn.addEventListener('click', () => window.location.reload());
+    const dismiss = document.createElement('button');
+    dismiss.type = 'button';
+    dismiss.className = 'rams-mini-btn';
+    dismiss.textContent = '✕';
+    dismiss.setAttribute('aria-label', 'Dismiss update notice');
+    dismiss.addEventListener('click', () => {
+      uiUpdateDismissed = true;
+      bar.remove();
+    });
     bar.appendChild(msg);
     bar.appendChild(btn);
+    bar.appendChild(dismiss);
     document.body.appendChild(bar);
     announce('A new version of LockIn is available. Reload to update.');
   }
@@ -1190,11 +1202,19 @@
     }
   }
 
+  // A number (thousands commas allowed) or a simple fraction such as 3/4; denominator must be non-zero.
+  const NUMBER_PART_RE = /^(?=.*\d)[+-]?(\d{1,3}(,\d{3})+|\d*)(\.\d*)?$/;
+  function isNumericEntry(raw) {
+    const parts = String(raw || '').trim().split('/').map((p) => p.trim());
+    if (parts.length > 2 || !parts.every((p) => NUMBER_PART_RE.test(p))) return false;
+    return parts.length === 1 || Number(parts[1].replace(/,/g, '')) !== 0;
+  }
+
   // True when the current question has something lockable (the server rejects empty lock-ins).
   function hasLockableDraft(q) {
     if (!q) return false;
     const qType = String(q.type || q.q_type || 'single').toLowerCase();
-    if (qType === 'numeric') return dom.numericInput.value.trim() !== '';
+    if (qType === 'numeric') return isNumericEntry(dom.numericInput.value);
     if (qType === 'short_answer') return dom.shortInput.value.trim() !== '';
     if (qType === 'ordering') return app.orderingIDs.length > 0;
     return app.selectedKeys.length > 0;
@@ -1379,6 +1399,7 @@
         delBtn.type = 'button';
         delBtn.className = 'rams-mini-btn';
         delBtn.dataset.deleteRoomId = String(rm.id);
+        delBtn.dataset.roomTitle = String(rm.title || rm.id);
         delBtn.textContent = 'DELETE';
         actions.appendChild(delBtn);
       }
@@ -1464,6 +1485,13 @@
       });
       dom.masteryRollupBody.appendChild(tr);
     });
+  }
+
+  // Guest uploads need guests: while ALLOW GUESTS is off, uploads are unticked and disabled.
+  function syncCreateRoomGuests() {
+    const guests = dom.createRoomAllowGuests.checked;
+    dom.createRoomAllowGuestUploads.disabled = !guests;
+    if (!guests) dom.createRoomAllowGuestUploads.checked = false;
   }
 
   // Explains the create-room choices and makes the default one that works on this server:
@@ -2605,6 +2633,12 @@
 
       meta.appendChild(name);
       meta.appendChild(sub);
+      if (src.approved === false) {
+        const pendingHint = document.createElement('div');
+        pendingHint.className = 'micro';
+        pendingHint.textContent = 'The host must approve this source before questions use it.';
+        meta.appendChild(pendingHint);
+      }
 
       const actions = document.createElement('div');
       actions.className = 'rams-source-actions';
@@ -2637,6 +2671,7 @@
         delBtn.type = 'button';
         delBtn.className = 'rams-mini-btn';
         delBtn.dataset.deleteSourceId = String(src.id);
+        delBtn.dataset.sourceName = String(src.filename || src.id);
         delBtn.textContent = 'DELETE';
         actions.appendChild(delBtn);
       }
@@ -2721,7 +2756,7 @@
         dom.sourcesUploadStatus.textContent = 'UPLOADED WITH WARNINGS: ' + warnings.join('; ');
         showToast('SOURCE UPLOADED — ' + warnings[0], 'warn');
       } else {
-        dom.sourcesUploadStatus.hidden = true;
+        dom.sourcesUploadStatus.textContent = 'UPLOADED';
         showToast('SOURCE UPLOADED & INDEXED', 'ok');
       }
       await refreshSourcesList();
@@ -2999,8 +3034,17 @@
   async function handleImportPackFile(file) {
     if (!file) return;
     try {
-      const txt = await file.text();
-      const parsed = JSON.parse(txt);
+      let parsed;
+      try {
+        parsed = JSON.parse(await file.text());
+      } catch (_) {
+        showToast("That file isn't valid JSON", 'err');
+        return;
+      }
+      if (!parsed || !Array.isArray(parsed.questions)) {
+        showToast('Not a LockIn pack', 'err');
+        return;
+      }
       await apiRequest('/import', {
         method: 'POST',
         body: parsed
@@ -3044,7 +3088,12 @@
     const q = getQuestion(app.roomState);
     if (!q || app.lockedIn) return;
     if (!hasLockableDraft(q)) {
-      showToast('PICK OR ENTER AN ANSWER FIRST', 'warn');
+      const isNumeric = q && String(q.type || q.q_type || 'single').toLowerCase() === 'numeric';
+      if (isNumeric && dom.numericInput.value.trim()) {
+        showToast('ENTER A NUMBER OR A FRACTION LIKE 3/4', 'err');
+      } else {
+        showToast('PICK OR ENTER AN ANSWER FIRST', 'warn');
+      }
       return;
     }
     if (app.numericDebounceId) {
@@ -3105,13 +3154,14 @@
   async function skipQuestion() {
     const q = getQuestion(app.roomState);
     if (!q) return;
+    if (!confirm('Reveal the answer for everyone now? Unanswered players get no credit.')) return;
     try {
       await apiRequest('/skip', {
         method: 'POST',
         body: { question_id: q.id }
       });
     } catch (err) {
-      showToast('SKIP FAILED: ' + err.message, 'err');
+      showToast('REVEAL FOR ALL FAILED: ' + err.message, 'err');
     }
   }
 
@@ -3199,14 +3249,18 @@
 
   async function addDirective(text, remaining) {
     const clean = String(text || '').trim();
-    if (!clean) return;
+    if (!clean) {
+      showToast('Type a directive first', 'warn');
+      return;
+    }
     try {
       await apiRequest('/directives', {
         method: 'POST',
         body: { text: clean, remaining: remaining }
       });
       dom.directiveInput.value = '';
-      showToast('DIRECTIVE ADDED · QUEUED QUESTIONS REGENERATE IN 5S', 'ok');
+      const brainMode = String((app.roomState && app.roomState.brain_mode) || (app.meta && app.meta.brain_mode) || 'agent').toLowerCase();
+      showToast(brainMode === 'agent' ? 'DIRECTIVE ADDED' : 'DIRECTIVE ADDED · QUEUED QUESTIONS REGENERATE IN 5S', 'ok');
     } catch (err) {
       showToast('DIRECTIVE ERROR: ' + err.message, 'err');
     }
@@ -3586,10 +3640,35 @@
       }
     });
 
+    const setCreateRoomError = (msg) => {
+      dom.createRoomError.textContent = msg || '';
+      dom.createRoomError.hidden = !msg;
+    };
+    // Reject < and > before submit: checked as the user types and again on submit.
+    const checkCreateRoomTitle = () => {
+      if (/[<>]/.test(dom.createRoomTitle.value)) {
+        setCreateRoomError("Room titles can't contain < or >.");
+        return false;
+      }
+      setCreateRoomError('');
+      return true;
+    };
+    dom.createRoomTitle.addEventListener('input', checkCreateRoomTitle);
+    dom.createRoomAllowGuests.addEventListener('change', syncCreateRoomGuests);
+    syncCreateRoomGuests();
+
     dom.createRoomForm.addEventListener('submit', async (e) => {
       e.preventDefault();
       const title = dom.createRoomTitle.value.trim();
-      if (!title) return;
+      if (!title) {
+        setCreateRoomError('Enter a room title.');
+        dom.createRoomTitle.focus();
+        return;
+      }
+      if (!checkCreateRoomTitle()) {
+        dom.createRoomTitle.focus();
+        return;
+      }
       try {
         const res = await apiGlobal('/rooms', {
           method: 'POST',
@@ -3602,6 +3681,7 @@
           }
         });
         dom.createRoomTitle.value = '';
+        setCreateRoomError('');
         showToast('ROOM CREATED: ' + ((res && (res.id || (res.room && res.room.id))) || title), 'ok');
         await loadHostedDashboard();
       } catch (err) {
@@ -3630,6 +3710,7 @@
       const delBtn = e.target.closest('[data-delete-room-id]');
       if (delBtn) {
         const rid = delBtn.dataset.deleteRoomId;
+        if (!confirm('Delete room "' + delBtn.dataset.roomTitle + '"? This removes its history for everyone.')) return;
         try {
           await apiGlobal('/rooms/' + encodeURIComponent(rid), { method: 'DELETE' });
           showToast('ROOM DELETED', 'ok');
@@ -3725,6 +3806,7 @@
       const delBtn = e.target.closest('[data-delete-source-id]');
       if (delBtn) {
         const sid = delBtn.dataset.deleteSourceId;
+        if (!confirm('Delete source "' + delBtn.dataset.sourceName + '"? Its indexed text is removed.')) return;
         try {
           await apiRequest('/sources/' + encodeURIComponent(sid), { method: 'DELETE' });
           showToast('SOURCE REMOVED', 'ok');
@@ -3983,7 +4065,11 @@
       e.preventDefault();
       const q = getQuestion(app.roomState);
       const content = dom.clarifyInput.value.trim();
-      if (!q || !content) return;
+      if (!content) {
+        showToast('Type a question first', 'warn');
+        return;
+      }
+      if (!q) return;
       try {
         await apiRequest('/clarify', {
           method: 'POST',
