@@ -15,9 +15,9 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/amuhak/grind/internal/db"
-	"github.com/amuhak/grind/internal/library"
-	"github.com/amuhak/grind/internal/room"
+	"github.com/amuhak/lockin/internal/db"
+	"github.com/amuhak/lockin/internal/library"
+	"github.com/amuhak/lockin/internal/room"
 )
 
 type zEntry struct {

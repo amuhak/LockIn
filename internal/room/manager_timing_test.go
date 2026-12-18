@@ -4,7 +4,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/amuhak/grind/internal/db"
+	"github.com/amuhak/lockin/internal/db"
 )
 
 // Regression: ManagerConfig timing fields must reach every Hub's room.Config.

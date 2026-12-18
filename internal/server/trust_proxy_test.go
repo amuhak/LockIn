@@ -10,9 +10,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/amuhak/grind/internal/auth"
-	"github.com/amuhak/grind/internal/db"
-	"github.com/amuhak/grind/internal/room"
+	"github.com/amuhak/lockin/internal/auth"
+	"github.com/amuhak/lockin/internal/db"
+	"github.com/amuhak/lockin/internal/room"
 )
 
 func newProxyServer(t *testing.T, noTrustProxy bool, joinRate int) *Server {

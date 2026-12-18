@@ -9,7 +9,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/amuhak/grind/internal/room"
+	"github.com/amuhak/lockin/internal/room"
 )
 
 // Issue #19: when the LLM is unreachable (transport/API errors, not just invalid output), the

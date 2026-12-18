@@ -14,9 +14,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/amuhak/grind/internal/db"
-	"github.com/amuhak/grind/internal/library"
-	"github.com/amuhak/grind/internal/room"
+	"github.com/amuhak/lockin/internal/db"
+	"github.com/amuhak/lockin/internal/library"
+	"github.com/amuhak/lockin/internal/room"
 )
 
 // fillRoom adds a source that makes the room use `bytes` of its quota.

@@ -1,4 +1,4 @@
-module github.com/amuhak/grind
+module github.com/amuhak/lockin
 
 go 1.26.0
 

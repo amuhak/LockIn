@@ -9,7 +9,7 @@ import (
 	"sync"
 	"testing"
 
-	"github.com/amuhak/grind/internal/agent"
+	"github.com/amuhak/lockin/internal/agent"
 )
 
 // splitShellLine tokenizes a documented one-line shell command (double quotes,
@@ -53,7 +53,7 @@ func splitShellLine(t *testing.T, line string) (args []string, stdinFile string)
 	return args, stdinFile
 }
 
-// TestAgentMDCLIExamplesRun executes every `grind ...` line documented in /agent.md
+// TestAgentMDCLIExamplesRun executes every `lockin ...` line documented in /agent.md
 // against a stub room server, so the docs cannot drift from the real subcommands/flags.
 func TestAgentMDCLIExamplesRun(t *testing.T) {
 	var mu sync.Mutex
@@ -75,7 +75,7 @@ func TestAgentMDCLIExamplesRun(t *testing.T) {
 	md := agent.RenderAgentMD(ts.URL, "cs3251")
 	var lines []string
 	for _, l := range strings.Split(md, "\n") {
-		if strings.HasPrefix(l, "grind ") {
+		if strings.HasPrefix(l, "lockin ") {
 			lines = append(lines, l)
 		}
 	}
@@ -112,7 +112,7 @@ func TestAgentMDCLIExamplesRun(t *testing.T) {
 	}
 	for sub := range runners {
 		if !documented[sub] {
-			t.Errorf("agent.md has no CLI example for `grind %s`", sub)
+			t.Errorf("agent.md has no CLI example for `lockin %s`", sub)
 		}
 	}
 	for _, want := range []string{"GET /api/r/cs3251/state", "GET /api/r/cs3251/wait", "POST /api/r/cs3251/push", "POST /api/r/cs3251/reply", "POST /api/r/cs3251/grade", "POST /api/r/cs3251/regrade"} {

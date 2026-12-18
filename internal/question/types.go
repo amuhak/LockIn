@@ -1,6 +1,6 @@
 // Package question defines canonical question schemas, DTO answer-stripping,
 // safe mathematical expression evaluation, validation guardrails, deduplication,
-// and deterministic grading for Grind v0.1.
+// and deterministic grading for LockIn v0.1.
 package question
 
 import (

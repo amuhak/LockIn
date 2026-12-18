@@ -16,9 +16,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/amuhak/grind/internal/auth"
-	"github.com/amuhak/grind/internal/db"
-	"github.com/amuhak/grind/internal/room"
+	"github.com/amuhak/lockin/internal/auth"
+	"github.com/amuhak/lockin/internal/db"
+	"github.com/amuhak/lockin/internal/room"
 )
 
 // TestRace_FullLifecycleStorm drives 12 concurrent player goroutines and 3 concurrent

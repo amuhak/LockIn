@@ -19,7 +19,7 @@ import (
 
 const (
 	mcpProtocolVersion = "2024-11-05"
-	mcpServerName      = "grind-mcp"
+	mcpServerName      = "lockin-mcp"
 	mcpServerVersion   = "0.4.0"
 
 	maxMCPScanLineBytes = 2 * 1024 * 1024 // 2 MiB
@@ -91,7 +91,7 @@ type mcpServer struct {
 	enc     *json.Encoder
 }
 
-// ServeMCP runs a pure-Go JSON-RPC 2.0 stdio MCP server exposing Grind room endpoints
+// ServeMCP runs a pure-Go JSON-RPC 2.0 stdio MCP server exposing LockIn room endpoints
 // as native MCP tools until ctx is cancelled or in reaches EOF.
 func ServeMCP(ctx context.Context, roomURL, token string, in io.Reader, out io.Writer) error {
 	cleanURL := strings.TrimRight(strings.TrimSpace(roomURL), "/")
@@ -252,10 +252,10 @@ func (s *mcpServer) callTool(ctx context.Context, name string, rawArgs json.RawM
 	}
 
 	switch name {
-	case "grind_state":
+	case "lockin_state":
 		return s.doHTTP(ctx, http.MethodGet, s.roomURL+"/state", nil, defaultHTTPTimeout), nil
 
-	case "grind_wait":
+	case "lockin_wait":
 		var args struct {
 			TimeoutSec *int `json:"timeout_sec"`
 		}
@@ -272,7 +272,7 @@ func (s *mcpServer) callTool(ctx context.Context, name string, rawArgs json.RawM
 		target := fmt.Sprintf("%s/wait?timeout=%d", s.roomURL, timeoutSec)
 		return s.doHTTP(ctx, http.MethodGet, target, nil, time.Duration(timeoutSec+10)*time.Second), nil
 
-	case "grind_push":
+	case "lockin_push":
 		var args struct {
 			Question json.RawMessage `json:"question"`
 		}
@@ -285,7 +285,7 @@ func (s *mcpServer) callTool(ctx context.Context, name string, rawArgs json.RawM
 		}
 		return s.doHTTP(ctx, http.MethodPost, s.roomURL+"/push", payload, defaultHTTPTimeout), nil
 
-	case "grind_reply":
+	case "lockin_reply":
 		var args struct {
 			QuestionID *int64 `json:"question_id"`
 			Content    string `json:"content"`
@@ -311,7 +311,7 @@ func (s *mcpServer) callTool(ctx context.Context, name string, rawArgs json.RawM
 		payload, _ := json.Marshal(reqBody)
 		return s.doHTTP(ctx, http.MethodPost, s.roomURL+"/reply", payload, defaultHTTPTimeout), nil
 
-	case "grind_grade":
+	case "lockin_grade":
 		var args struct {
 			QuestionID *int64 `json:"question_id"`
 			Grades     []struct {
@@ -340,7 +340,7 @@ func (s *mcpServer) callTool(ctx context.Context, name string, rawArgs json.RawM
 		payload, _ := json.Marshal(args)
 		return s.doHTTP(ctx, http.MethodPost, s.roomURL+"/grade", payload, defaultHTTPTimeout), nil
 
-	case "grind_regrade":
+	case "lockin_regrade":
 		var args struct {
 			QuestionID *int64          `json:"question_id"`
 			Question   json.RawMessage `json:"question"`
@@ -372,10 +372,10 @@ func (s *mcpServer) callTool(ctx context.Context, name string, rawArgs json.RawM
 		payload, _ := json.Marshal(reqBody)
 		return s.doHTTP(ctx, http.MethodPost, s.roomURL+"/regrade", payload, defaultHTTPTimeout), nil
 
-	case "grind_list_sources":
+	case "lockin_list_sources":
 		return s.doHTTP(ctx, http.MethodGet, s.roomURL+"/sources", nil, defaultHTTPTimeout), nil
 
-	case "grind_get_source":
+	case "lockin_get_source":
 		var args struct {
 			SourceID string `json:"source_id"`
 			Format   string `json:"format"`
@@ -484,7 +484,7 @@ func formatResponseText(respBytes []byte) string {
 func mcpToolsList() []mcpTool {
 	return []mcpTool{
 		{
-			Name:        "grind_state",
+			Name:        "lockin_state",
 			Description: "Fetch a compact snapshot of the study room (phase, buffer count, players, EMA mastery, directives, approved sources) plus the host's settings (types and timer are enforced; difficulty is a target): setup (true = host has not pressed START; do not generate), question_types, difficulty, timer_sec.",
 			InputSchema: map[string]any{
 				"type":                 "object",
@@ -493,7 +493,7 @@ func mcpToolsList() []mcpTool {
 			},
 		},
 		{
-			Name:        "grind_wait",
+			Name:        "lockin_wait",
 			Description: "Long-poll GET /wait for prioritized room events (clarify_request -> grade_request -> source_added -> directives_changed -> need_question -> noop). need_question and directives_changed carry the host's question_types, difficulty and timer_sec; no need_question arrives while the room is in setup.",
 			InputSchema: map[string]any{
 				"type": "object",
@@ -510,7 +510,7 @@ func mcpToolsList() []mcpTool {
 			},
 		},
 		{
-			Name:        "grind_push",
+			Name:        "lockin_push",
 			Description: "Validate and enqueue a question (single, multiple, numeric, short_answer, or ordering) into the room buffer. Only the room's allowed question_types are accepted (422 type_not_allowed otherwise), timer_sec is overwritten when the host fixed it, and pushes are refused (409) while the host is still in setup.",
 			InputSchema: map[string]any{
 				"type": "object",
@@ -528,7 +528,7 @@ func mcpToolsList() []mcpTool {
 			},
 		},
 		{
-			Name:        "grind_reply",
+			Name:        "lockin_reply",
 			Description: "Post a live reply to an Ask Why or answer-key dispute thread.",
 			InputSchema: map[string]any{
 				"type": "object",
@@ -551,7 +551,7 @@ func mcpToolsList() []mcpTool {
 			},
 		},
 		{
-			Name:        "grind_grade",
+			Name:        "lockin_grade",
 			Description: "Submit rubric scores and feedback for a GRADING short_answer question.",
 			InputSchema: map[string]any{
 				"type": "object",
@@ -580,7 +580,7 @@ func mcpToolsList() []mcpTool {
 			},
 		},
 		{
-			Name:        "grind_regrade",
+			Name:        "lockin_regrade",
 			Description: "Apply an audited question_revisions patch to a revealed question and recalculate scores and mastery.",
 			InputSchema: map[string]any{
 				"type": "object",
@@ -607,7 +607,7 @@ func mcpToolsList() []mcpTool {
 			},
 		},
 		{
-			Name:        "grind_list_sources",
+			Name:        "lockin_list_sources",
 			Description: "List uploaded room library sources and their approval/enabled status.",
 			InputSchema: map[string]any{
 				"type":                 "object",
@@ -616,14 +616,14 @@ func mcpToolsList() []mcpTool {
 			},
 		},
 		{
-			Name:        "grind_get_source",
+			Name:        "lockin_get_source",
 			Description: "Fetch an approved room source as its canonical Markdown (headings, lists, pipe tables, LaTeX math; PDFs and images are vision-transcribed, with <!-- page N --> markers). Originals are deleted once converted, so 'raw' only works for sources that still have one.",
 			InputSchema: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
 					"source_id": map[string]any{
 						"type":        "string",
-						"description": "Source ID returned by grind_list_sources or source_added.",
+						"description": "Source ID returned by lockin_list_sources or source_added.",
 					},
 					"format": map[string]any{
 						"type":        "string",

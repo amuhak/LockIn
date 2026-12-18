@@ -1,5 +1,5 @@
 // Package export provides missed-question study sheet exporters (Markdown and
-// dense printable B&W two-column LaTeX) and .grind.json replay pack serialization.
+// dense printable B&W two-column LaTeX) and .lockin.json replay pack serialization.
 package export
 
 import (
@@ -11,12 +11,12 @@ import (
 	"strings"
 	"time"
 
-	"github.com/amuhak/grind/internal/question"
+	"github.com/amuhak/lockin/internal/question"
 )
 
 const (
-	// PackFormat is the canonical format identifier for .grind.json replay packs.
-	PackFormat = "grind-pack"
+	// PackFormat is the canonical format identifier for .lockin.json replay packs.
+	PackFormat = "lockin-pack"
 	// PackVersion is the current schema version for ReplayPack.
 	PackVersion = 1
 )
@@ -52,7 +52,7 @@ type ExportQuestion struct {
 	Clarify      []ClarifyEntry
 }
 
-// ReplayPack is the portable .grind.json archive format for replaying question sets.
+// ReplayPack is the portable .lockin.json archive format for replaying question sets.
 type ReplayPack struct {
 	Format     string            `json:"format"`
 	Version    int               `json:"version"`
@@ -425,7 +425,7 @@ func writeEscapedLaTeXChar(b *strings.Builder, c byte) {
 }
 
 // ExportPackJSON serializes questions into a ReplayPack JSON document with
-// Format="grind-pack" and Version=1, using each question's RawPayload when present
+// Format="lockin-pack" and Version=1, using each question's RawPayload when present
 // or synthesizing a canonical JSON object from its structured fields.
 func ExportPackJSON(roomTitle string, qs []ExportQuestion) ([]byte, error) {
 	rawQuestions := make([]json.RawMessage, 0, len(qs))

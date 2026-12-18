@@ -1,5 +1,5 @@
 // Package ui embeds both the compacted production UI assets (DistFS) and
-// the readable source files (SourceFS) for `grind eject-ui` live customization.
+// the readable source files (SourceFS) for `lockin eject-ui` live customization.
 package ui
 
 import "embed"
@@ -13,7 +13,7 @@ import "embed"
 var DistFS embed.FS
 
 // SourceFS contains the unminified, human-readable UI source files extracted
-// alongside dist/vendor by `grind eject-ui`.
+// alongside dist/vendor by `lockin eject-ui`.
 //
 //go:embed index.html tokens.css style.css app.js
 var SourceFS embed.FS

@@ -935,7 +935,7 @@ func extractPDFViaCmd(ctx context.Context, filename string, raw []byte, extracto
 		return nil, errors.New("empty PDF file")
 	}
 
-	tmpDir, err := os.MkdirTemp("", "grind-pdf-*")
+	tmpDir, err := os.MkdirTemp("", "lockin-pdf-*")
 	if err != nil {
 		return nil, fmt.Errorf("create temp dir: %w", err)
 	}

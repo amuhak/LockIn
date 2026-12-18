@@ -6,7 +6,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/amuhak/grind/internal/room"
+	"github.com/amuhak/lockin/internal/room"
 )
 
 // Mostly-scanned PDFs must not index "Page N" heading-only chunks, and the

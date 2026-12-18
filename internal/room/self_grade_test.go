@@ -4,7 +4,7 @@ import (
 	"errors"
 	"testing"
 
-	"github.com/amuhak/grind/internal/db"
+	"github.com/amuhak/lockin/internal/db"
 )
 
 func masteryAttempts(t *testing.T, database *db.DB, userID, skill string) int {

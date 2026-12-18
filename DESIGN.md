@@ -1,4 +1,4 @@
-# Grind — Open-Source Multiplayer Adaptive Study Engine
+# LockIn — Open-Source Multiplayer Adaptive Study Engine
 
 > **Status:** Architecture & Product Specification (v1.1 — Revised)  
 > **Empirical Basis:** Battle-tested across a 107-question live CS 3251 group cram session and multi-phase local LLM benchmarks documented in [finding.md](./finding.md).
@@ -7,17 +7,17 @@
 
 ## 1. Vision & Design Principles
 
-**Grind** is an open-source, self-hosted multiplayer study server that combines **synchronized social accountability** (timers, lock-in badges, idle detection, vote-to-next) with **adaptive, rich-media questioning** (LaTeX, Mermaid, SVG, numeric, short-answer, MCQ, and spaced-repetition replay).
+**LockIn** is an open-source, self-hosted multiplayer study server that combines **synchronized social accountability** (timers, lock-in badges, idle detection, vote-to-next) with **adaptive, rich-media questioning** (LaTeX, Mermaid, SVG, numeric, short-answer, MCQ, and spaced-repetition replay).
 
 It is designed around four core principles:
 
-1. **Radical Portability:** Ships as a **single static Go binary** (`grind` / `grind.exe`) with the frontend + offline KaTeX/Mermaid embedded via `go:embed` and pure-Go SQLite (`modernc.org/sqlite`, zero CGo). Runs on Windows, macOS (Apple Silicon/Intel), Linux, and Raspberry Pi with `<30 MB` RAM and zero external runtimes.
-2. **Zero-Friction Local + Full Multi-User Hosted (Same Binary):** Running `grind serve` opens an instant zero-auth study room in 5 seconds. Running `grind serve --hosted` turns the exact same binary into a multi-user, multi-room server with accounts, invite codes, persistent per-user mastery, and guest-friendly room links.
+1. **Radical Portability:** Ships as a **single static Go binary** (`lockin` / `lockin.exe`) with the frontend + offline KaTeX/Mermaid embedded via `go:embed` and pure-Go SQLite (`modernc.org/sqlite`, zero CGo). Runs on Windows, macOS (Apple Silicon/Intel), Linux, and Raspberry Pi with `<30 MB` RAM and zero external runtimes.
+2. **Zero-Friction Local + Full Multi-User Hosted (Same Binary):** Running `lockin serve` opens an instant zero-auth study room in 5 seconds. Running `lockin serve --hosted` turns the exact same binary into a multi-user, multi-room server with accounts, invite codes, persistent per-user mastery, and guest-friendly room links.
 3. **Brain-Agnostic (Coding Agent *or* Any LLM API):** Every room can be driven by:
    - A **local or remote Coding Agent** (Claude Code, Antigravity, OpenCode, Codex) connected via a single copy-paste prompt and plain HTTP long-polling—no installs, port-forwarding, or file uploads required on the host's laptop.
    - Any **OpenAI-compatible LLM API** (local `llama.cpp` / Ollama / vLLM, Tailscale GPU box, OpenRouter, Gemini, OpenAI, Anthropic) via the built-in Mastery Engine.
    - **Hybrid mode** (fast local MoE generates questions; stronger model/agent handles cross-model verification, "Ask Why" chats, disputes, and cheat-sheet exports).
-4. **Live-Hackable Without Recompiling:** `grind eject-ui` extracts the embedded vanilla HTML/CSS/JS into `./ui/`, which the server hot-serves over the embedded assets—allowing any coding agent to customize themes, sounds, or widgets on the fly with zero Go toolchain needed.
+4. **Live-Hackable Without Recompiling:** `lockin eject-ui` extracts the embedded vanilla HTML/CSS/JS into `./ui/`, which the server hot-serves over the embedded assets—allowing any coding agent to customize themes, sounds, or widgets on the fly with zero Go toolchain needed.
 
 ---
 
@@ -26,8 +26,8 @@ It is designed around four core principles:
 ### Server Modes
 | Flag | Target Use Case | Auth & Rooms |
 |---|---|---|
-| `grind serve` *(default)* | Ephemeral cram session with friends or solo algo grinding | Zero login wall. Auto-creates one default room at `/`. Device cookie + 6-character pair code for phone handoff (optional `--trust-names` for casual LAN). |
-| `grind serve --hosted` | Always-on server hosted for friends (e.g., over Tailscale / custom domain) | Accounts in SQLite (Argon2id passwords + `sessions` table + optional `--invite-code`), user dashboard, multi-room creation, persistent per-user mastery across sessions. **Guest-join links** remain supported per room (read/play only by default). |
+| `lockin serve` *(default)* | Ephemeral cram session with friends or solo algo grinding | Zero login wall. Auto-creates one default room at `/`. Device cookie + 6-character pair code for phone handoff (optional `--trust-names` for casual LAN). |
+| `lockin serve --hosted` | Always-on server hosted for friends (e.g., over Tailscale / custom domain) | Accounts in SQLite (Argon2id passwords + `sessions` table + optional `--invite-code`), user dashboard, multi-room creation, persistent per-user mastery across sessions. **Guest-join links** remain supported per room (read/play only by default). |
 
 ### Per-Room Brain Modes
 | Mode | How Questions, Verification, Grading & Clarifications Are Handled |
@@ -47,7 +47,7 @@ flowchart TB
         U2["Room Library Drawer (pdf.js Client Extraction + Uploads)"]
     end
 
-    subgraph Binary["Single Go Binary (grind)"]
+    subgraph Binary["Single Go Binary (lockin)"]
         HTTP["HTTP / SSE Router + Auth + CSP + X-Accel-Buffering: no"]
         UI["UI Server (go:embed default / ./ui live override)"]
         HUB["In-Memory Room Hub (Live Presence, Timers, Idle, Vote-Next, Brain Heartbeat)"]
@@ -285,15 +285,15 @@ You are running a live multiplayer study room using the course materials in this
 
 ### Single-Binary CLI Subcommands
 ```bash
-grind serve [--port 8080] [--hosted] [--invite-code CODE] [--llm-url URL] [--llm-model MODEL] [--ui-dir ./ui]
-grind eject-ui [--out ./ui] [--force]                # Extract embedded HTML/CSS/JS + vendor assets for live editing
-grind wait  --url URL --token TOK                    # Shell wrapper for GET /wait
-grind push  --url URL --token TOK < question.json    # Shell wrapper for POST /push
-grind reply --url URL --token TOK --q 42 "..."       # Shell wrapper for POST /reply
-grind state --url URL --token TOK                    # Shell wrapper for GET /state
-grind mcp   --url URL --token TOK                    # Built-in stdio MCP server wrapping all room tools
-grind bench --llm-url URL --llm-model MODEL --turns 30  # Run reliability/visual/verifier benchmark
-grind export --room ID --format misses-md|misses-tex|pack-json  # Cheat sheet source or replayable pack
+lockin serve [--port 8080] [--hosted] [--invite-code CODE] [--llm-url URL] [--llm-model MODEL] [--ui-dir ./ui]
+lockin eject-ui [--out ./ui] [--force]                # Extract embedded HTML/CSS/JS + vendor assets for live editing
+lockin wait  --url URL --token TOK                    # Shell wrapper for GET /wait
+lockin push  --url URL --token TOK < question.json    # Shell wrapper for POST /push
+lockin reply --url URL --token TOK --q 42 "..."       # Shell wrapper for POST /reply
+lockin state --url URL --token TOK                    # Shell wrapper for GET /state
+lockin mcp   --url URL --token TOK                    # Built-in stdio MCP server wrapping all room tools
+lockin bench --llm-url URL --llm-model MODEL --turns 30  # Run reliability/visual/verifier benchmark
+lockin export --room ID --format misses-md|misses-tex|pack-json  # Cheat sheet source or replayable pack
 ```
 
 ---
@@ -518,7 +518,7 @@ CREATE TABLE directives (
 
 ## 12. Design Language — Braun / Dieter Rams Industrial Functionalism
 
-Grind uses an **industrial control-surface** aesthetic inspired by vintage Braun hardware and Dieter Rams functionalism—chosen to stay calm, legible, and zero-fatigue across 2–4 hour late-night study sessions while avoiding generic rounded-pill SaaS templates.
+LockIn uses an **industrial control-surface** aesthetic inspired by vintage Braun hardware and Dieter Rams functionalism—chosen to stay calm, legible, and zero-fatigue across 2–4 hour late-night study sessions while avoiding generic rounded-pill SaaS templates.
 
 ### Non-Negotiable Forbidden List (Anti-Slop Guardrail)
 Every UI screen, ejected override, and contributor PR must obey:
@@ -564,8 +564,8 @@ All themes share one CSS variable contract so switching polarity re-themes the e
 ## 13. Repository Structure
 
 ```text
-grind/
-├── cmd/grind/main.go             # Unified CLI (serve, eject-ui, state, wait, push, reply, grade, regrade, mcp, bench, export, import)
+lockin/
+├── cmd/lockin/main.go             # Unified CLI (serve, eject-ui, state, wait, push, reply, grade, regrade, mcp, bench, export, import)
 ├── internal/
 │   ├── db/                       # Pure-Go SQLite (WAL + FK ON), migrations, FTS5 triggers
 │   ├── room/                     # In-memory Hub, state machine (ACTIVE/PAUSED/GRADING/REVEALED), SSE broker
@@ -576,8 +576,8 @@ grind/
 │   ├── agent/                    # /agent.md (with untrusted-data framing), /wait heartbeat broker, MCP server
 │   ├── auth/                     # Argon2id accounts, sessions, invite codes, device cookies & pair codes
 │   ├── server/                   # HTTP/SSE router, CSP/security headers, static UI caching, API handlers
-│   └── export/                   # Misses Markdown/LaTeX exporter & .grind.json replay packs
-├── ui/                           # Embedded via go:embed (ejectable via `grind eject-ui`)
+│   └── export/                   # Misses Markdown/LaTeX exporter & .lockin.json replay packs
+├── ui/                           # Embedded via go:embed (ejectable via `lockin eject-ui`)
 │   ├── embed.go                  # DistFS (dist/) + SourceFS (readable sources for eject-ui)
 │   ├── index.html
 │   ├── tokens.css                # Braun / Dieter Rams polarities (2 AM Anodized, #000000, Matte Putty)
@@ -597,9 +597,9 @@ grind/
 ## 14. Phased Implementation Roadmap
 
 1. **v0.1 — Tight Playable MVP (Local Mode + Agent Bridge):**
-   - Pure-Go SQLite (`WAL` + `FK ON`), `grind serve`, in-memory `room.Hub`, `BroadcastChannel` SSE (`X-Accel-Buffering: no`), device-cookie identity + 6-character pair code, `ACTIVE`/`PAUSED`/`REVEALED`, adaptive timer, lock-in failsafe, smart `:zzz:` idle, vote-to-next, keyboard shortcuts (`1–5`, `Enter`).
+   - Pure-Go SQLite (`WAL` + `FK ON`), `lockin serve`, in-memory `room.Hub`, `BroadcastChannel` SSE (`X-Accel-Buffering: no`), device-cookie identity + 6-character pair code, `ACTIVE`/`PAUSED`/`REVEALED`, adaptive timer, lock-in failsafe, smart `:zzz:` idle, vote-to-next, keyboard shortcuts (`1–5`, `Enter`).
    - `single` + `numeric` (with Go `answer.expr` verification) + bundled KaTeX (`trust: false`) + strict `PublicQuestionDTO` stripping + cross-ref-safe shuffler.
-   - `/agent.md` (with `<untrusted_room_data>` guardrails), `GET /wait` (with brain heartbeat), `POST /push`, `POST /reply`, shared "Ask Why" reveal chat, and `grind eject-ui`.
+   - `/agent.md` (with `<untrusted_room_data>` guardrails), `GET /wait` (with brain heartbeat), `POST /push`, `POST /reply`, shared "Ask Why" reveal chat, and `lockin eject-ui`.
 2. **v0.2 — Multi-Type Questions, Rich Visuals, Steering & Room Library:**
    - `multiple`, `short_answer` (with `GRADING` state + self-grade fallback), `ordering`; Mermaid (`strict`) + SVG-via-`<img>` + `visual.alt`.
    - Free-text **Steer the AI** directives (rate-limited + 5s debounced buffer re-roll).
@@ -607,6 +607,6 @@ grind/
 3. **v0.3 — Hosted Multi-User Mode, Per-User Mastery & Built-in LLM Engine:**
    - `--hosted` mode (Argon2id accounts, `sessions`, invite codes, dashboard, multi-room, guest-join links, one-click Copy Remote Agent Prompt).
    - Per-user EMA mastery (`user_skill_mastery`), group targeting policies, and zero-cost **Leitner Spaced-Repetition Replay** (plus offline-brain fallback).
-   - OpenAI-compatible Mastery Engine (`<=2,500` tok/turn), merge-only Skill Tree, blind/cross-model verifier gate, fair round-robin GPU queue, and `grind bench`.
+   - OpenAI-compatible Mastery Engine (`<=2,500` tok/turn), merge-only Skill Tree, blind/cross-model verifier gate, fair round-robin GPU queue, and `lockin bench`.
 4. **v0.4 — Hybrid Mode, Audited Regrades, MCP & Exports:**
-   - `hybrid` mode, `POST /regrade` with `question_revisions` audit log, `grind mcp`, `grind export` (misses B&W LaTeX cheat sheet + `.grind.json` replay packs), and automated cross-platform GitHub Releases.
+   - `hybrid` mode, `POST /regrade` with `question_revisions` audit log, `lockin mcp`, `lockin export` (misses B&W LaTeX cheat sheet + `.lockin.json` replay packs), and automated cross-platform GitHub Releases.

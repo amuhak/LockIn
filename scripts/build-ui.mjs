@@ -106,7 +106,7 @@ for (const asset of lazyVendors) {
 const rawHtml = fs.readFileSync(path.join(uiDir, 'index.html'), 'utf8');
 const preBlocks = [];
 let html = rawHtml.replace(/<pre\b[^>]*>[\s\S]*?<\/pre>/gi, (m) => {
-  const token = `__GRIND_PRE_${preBlocks.length}__`;
+  const token = `__LOCKIN_PRE_${preBlocks.length}__`;
   preBlocks.push(m);
   return token;
 });
@@ -121,7 +121,7 @@ html = html
   .trim();
 
 for (let i = 0; i < preBlocks.length; i++) {
-  html = html.replace(`__GRIND_PRE_${i}__`, preBlocks[i]);
+  html = html.replace(`__LOCKIN_PRE_${i}__`, preBlocks[i]);
 }
 html += '\n';
 
@@ -156,7 +156,7 @@ const comparisons = [
 let totalRaw = 0;
 let totalMin = 0;
 let totalGz = 0;
-console.log('Grind UI Build Summary (Core Shell):');
+console.log('LockIn UI Build Summary (Core Shell):');
 for (const [label, srcPaths, distPath] of comparisons) {
   const rawBytes = srcPaths.reduce((acc, p) => acc + fs.statSync(p).size, 0);
   const distBuf = fs.readFileSync(distPath);

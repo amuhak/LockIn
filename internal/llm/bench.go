@@ -7,8 +7,8 @@ import (
 	"strings"
 	"time"
 
-	"github.com/amuhak/grind/internal/mastery"
-	"github.com/amuhak/grind/internal/question"
+	"github.com/amuhak/lockin/internal/mastery"
+	"github.com/amuhak/lockin/internal/question"
 )
 
 const maxBenchSampleErrors = 10

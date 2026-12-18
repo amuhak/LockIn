@@ -29,7 +29,7 @@ func TestParseServeConfigVisionOverrides(t *testing.T) {
 	}
 
 	cfg, err = parseServeConfig([]string{"--llm-url", "http://llm", "--llm-model", "text-model"}, mapGetenv(map[string]string{
-		"GRIND_VISION_MODEL": "env-vl", "GRIND_VISION_PAGES_PER_CALL": "8", "GRIND_VISION_CONCURRENCY": "4",
+		"LOCKIN_VISION_MODEL": "env-vl", "LOCKIN_VISION_PAGES_PER_CALL": "8", "LOCKIN_VISION_CONCURRENCY": "4",
 	}))
 	if err != nil {
 		t.Fatal(err)

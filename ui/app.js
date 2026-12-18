@@ -1,5 +1,5 @@
 /* ============================================================================
-   GRIND // BRAUN / DIETER RAMS — CLIENT RUNTIME (v0.1 – v0.4 + HOSTED)
+   LOCKIN // BRAUN / DIETER RAMS — CLIENT RUNTIME (v0.1 – v0.4 + HOSTED)
    Strict CSP, BroadcastChannel SSE leader election, safe SVG/Mermaid <img> +
    KaTeX rendering, lazy pdf.js extraction, ordering/short-answer/self-grade,
    hosted dashboard/auth, exports/imports, and full room state synchronization.
@@ -436,7 +436,7 @@
     const valid = POLARITIES.includes(pol) ? pol : 'anodized';
     document.documentElement.setAttribute('data-polarity', valid);
     try {
-      localStorage.setItem('grind_polarity', valid);
+      localStorage.setItem('lockin_polarity', valid);
     } catch (_) {
       // Ignore storage failures in restricted contexts
     }
@@ -468,7 +468,7 @@
   function initPolarity() {
     let saved = 'anodized';
     try {
-      saved = localStorage.getItem('grind_polarity') || 'anodized';
+      saved = localStorage.getItem('lockin_polarity') || 'anodized';
     } catch (_) {
       saved = 'anodized';
     }
@@ -859,7 +859,7 @@
       if (container.dataset.visualKey !== renderKey) return;
 
       mmd.initialize(getMermaidThemeConfig());
-      const uid = 'grind-mmd-' + (++app.mermaidSeq);
+      const uid = 'lockin-mmd-' + (++app.mermaidSeq);
       const result = await mmd.render(uid, content);
       if (container.dataset.visualKey !== renderKey) return;
 
@@ -4263,7 +4263,7 @@
       return;
     }
 
-    const bc = new BroadcastChannel('grind_sse_' + ROOM_ID);
+    const bc = new BroadcastChannel('lockin_sse_' + ROOM_ID);
 
     function becomeLeader() {
       if (isLeader) return;

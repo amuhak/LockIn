@@ -14,8 +14,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/amuhak/grind/internal/db"
-	"github.com/amuhak/grind/internal/room"
+	"github.com/amuhak/lockin/internal/db"
+	"github.com/amuhak/lockin/internal/room"
 )
 
 func openTestRoomEnv(t *testing.T, brainMode string) (*db.DB, *room.Manager, *room.Hub) {

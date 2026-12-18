@@ -8,8 +8,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/amuhak/grind/internal/db"
-	"github.com/amuhak/grind/internal/room"
+	"github.com/amuhak/lockin/internal/db"
+	"github.com/amuhak/lockin/internal/room"
 )
 
 // droppedConnWriter simulates a long-poll whose client went away: writes and flushes fail.

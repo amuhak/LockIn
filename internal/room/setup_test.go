@@ -9,7 +9,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/amuhak/grind/internal/db"
+	"github.com/amuhak/lockin/internal/db"
 )
 
 // openSetupHub opens a hub for a room that is still in setup.

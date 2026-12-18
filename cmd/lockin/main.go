@@ -1,4 +1,4 @@
-// Command grind runs the single-binary Grind study server and Coding-Agent CLI bridge.
+// Command lockin runs the single-binary LockIn study server and Coding-Agent CLI bridge.
 package main
 
 import (
@@ -23,17 +23,17 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/amuhak/grind/internal/agent"
-	"github.com/amuhak/grind/internal/auth"
-	"github.com/amuhak/grind/internal/db"
-	"github.com/amuhak/grind/internal/export"
-	"github.com/amuhak/grind/internal/library"
-	"github.com/amuhak/grind/internal/llm"
-	"github.com/amuhak/grind/internal/question"
-	"github.com/amuhak/grind/internal/room"
-	"github.com/amuhak/grind/internal/server"
-	"github.com/amuhak/grind/internal/vision"
-	"github.com/amuhak/grind/ui"
+	"github.com/amuhak/lockin/internal/agent"
+	"github.com/amuhak/lockin/internal/auth"
+	"github.com/amuhak/lockin/internal/db"
+	"github.com/amuhak/lockin/internal/export"
+	"github.com/amuhak/lockin/internal/library"
+	"github.com/amuhak/lockin/internal/llm"
+	"github.com/amuhak/lockin/internal/question"
+	"github.com/amuhak/lockin/internal/room"
+	"github.com/amuhak/lockin/internal/server"
+	"github.com/amuhak/lockin/internal/vision"
+	"github.com/amuhak/lockin/ui"
 )
 
 const version = "0.4.0"
@@ -74,7 +74,7 @@ func main() {
 	case "import":
 		err = runImport(args)
 	case "version", "-v", "--version":
-		fmt.Printf("grind v%s\n", version)
+		fmt.Printf("lockin v%s\n", version)
 		return
 	case "help", "-h", "--help":
 		printUsage()
@@ -95,21 +95,21 @@ func printUsage() {
 	fmt.Fprintf(os.Stderr, `LockIn v%s — Single-Binary Adaptive Multiplayer Study Server
 
 Usage:
-  grind serve      Start local or hosted multiplayer study server & LLM/agent bridge
-  grind eject-ui   Extract embedded HTML/CSS/JS/vendor assets for live customization
-  grind state      Fetch compact room snapshot from /state
-  grind wait       Long-poll GET /wait for prioritized agent work
-  grind push       Validate and push a question JSON (stdin or file) to /push
-  grind reply      Post an Ask Why / Dispute reply to /reply
-  grind grade      Submit rubric grades for a GRADING short_answer question to /grade
-  grind regrade    Submit an audited question revision patch to /regrade
-  grind mcp        Run stdio JSON-RPC 2.0 MCP server for a LockIn room
-  grind bench      Benchmark an OpenAI-compatible LLM against LockIn validation + verifier
-  grind export     Export misses or replay pack (from --url or offline --db)
-  grind import     Import a .grind.json replay pack into a room via /import
-  grind version    Print binary version
+  lockin serve      Start local or hosted multiplayer study server & LLM/agent bridge
+  lockin eject-ui   Extract embedded HTML/CSS/JS/vendor assets for live customization
+  lockin state      Fetch compact room snapshot from /state
+  lockin wait       Long-poll GET /wait for prioritized agent work
+  lockin push       Validate and push a question JSON (stdin or file) to /push
+  lockin reply      Post an Ask Why / Dispute reply to /reply
+  lockin grade      Submit rubric grades for a GRADING short_answer question to /grade
+  lockin regrade    Submit an audited question revision patch to /regrade
+  lockin mcp        Run stdio JSON-RPC 2.0 MCP server for a LockIn room
+  lockin bench      Benchmark an OpenAI-compatible LLM against LockIn validation + verifier
+  lockin export     Export misses or replay pack (from --url or offline --db)
+  lockin import     Import a .lockin.json replay pack into a room via /import
+  lockin version    Print binary version
 
-Run 'grind <subcommand> -h' for flags.
+Run 'lockin <subcommand> -h' for flags.
 `, version)
 }
 
@@ -156,102 +156,102 @@ func parseServeConfig(args []string, getenv func(string) string) (*serveConfig, 
 		getenv = func(string) string { return "" }
 	}
 
-	defPort, err := envInt(getenv, "GRIND_PORT", 8080)
+	defPort, err := envInt(getenv, "LOCKIN_PORT", 8080)
 	if err != nil {
 		return nil, err
 	}
-	defHosted, err := envBool(getenv, "GRIND_HOSTED", false)
+	defHosted, err := envBool(getenv, "LOCKIN_HOSTED", false)
 	if err != nil {
 		return nil, err
 	}
-	defAutoApprove, err := envBool(getenv, "GRIND_AUTO_APPROVE_UPLOADS", false)
+	defAutoApprove, err := envBool(getenv, "LOCKIN_AUTO_APPROVE_UPLOADS", false)
 	if err != nil {
 		return nil, err
 	}
-	defTrustNames, err := envBool(getenv, "GRIND_TRUST_NAMES", false)
+	defTrustNames, err := envBool(getenv, "LOCKIN_TRUST_NAMES", false)
 	if err != nil {
 		return nil, err
 	}
-	defLLMConcurrency, err := envInt(getenv, "GRIND_LLM_MAX_CONCURRENCY", 2)
-	if err != nil {
-		return nil, err
-	}
-
-	defVisionPages, err := envInt(getenv, "GRIND_VISION_PAGES_PER_CALL", vision.DefaultPagesPerCall)
-	if err != nil {
-		return nil, err
-	}
-	defVisionConcurrency, err := envInt(getenv, "GRIND_VISION_CONCURRENCY", vision.DefaultConcurrency)
+	defLLMConcurrency, err := envInt(getenv, "LOCKIN_LLM_MAX_CONCURRENCY", 2)
 	if err != nil {
 		return nil, err
 	}
 
-	defMaxPlayers, err := envInt(getenv, "GRIND_MAX_PLAYERS", 100)
+	defVisionPages, err := envInt(getenv, "LOCKIN_VISION_PAGES_PER_CALL", vision.DefaultPagesPerCall)
 	if err != nil {
 		return nil, err
 	}
-	defJoinRate, err := envInt(getenv, "GRIND_JOIN_RATE_LIMIT", 60)
-	if err != nil {
-		return nil, err
-	}
-	defNoTrustProxy, err := envBool(getenv, "GRIND_NO_TRUST_PROXY", false)
-	if err != nil {
-		return nil, err
-	}
-	defClarify, err := envDuration(getenv, "GRIND_CLARIFY_TIMEOUT", 0)
-	if err != nil {
-		return nil, err
-	}
-	defDisconnect, err := envDuration(getenv, "GRIND_DISCONNECT_GRACE", 0)
-	if err != nil {
-		return nil, err
-	}
-	defLongQuestion, err := envDuration(getenv, "GRIND_LONG_QUESTION_GRACE", 0)
+	defVisionConcurrency, err := envInt(getenv, "LOCKIN_VISION_CONCURRENCY", vision.DefaultConcurrency)
 	if err != nil {
 		return nil, err
 	}
 
-	envDB := strings.TrimSpace(getenv("GRIND_DB"))
-	envUploads := strings.TrimSpace(getenv("GRIND_UPLOADS_DIR"))
+	defMaxPlayers, err := envInt(getenv, "LOCKIN_MAX_PLAYERS", 100)
+	if err != nil {
+		return nil, err
+	}
+	defJoinRate, err := envInt(getenv, "LOCKIN_JOIN_RATE_LIMIT", 60)
+	if err != nil {
+		return nil, err
+	}
+	defNoTrustProxy, err := envBool(getenv, "LOCKIN_NO_TRUST_PROXY", false)
+	if err != nil {
+		return nil, err
+	}
+	defClarify, err := envDuration(getenv, "LOCKIN_CLARIFY_TIMEOUT", 0)
+	if err != nil {
+		return nil, err
+	}
+	defDisconnect, err := envDuration(getenv, "LOCKIN_DISCONNECT_GRACE", 0)
+	if err != nil {
+		return nil, err
+	}
+	defLongQuestion, err := envDuration(getenv, "LOCKIN_LONG_QUESTION_GRACE", 0)
+	if err != nil {
+		return nil, err
+	}
+
+	envDB := strings.TrimSpace(getenv("LOCKIN_DB"))
+	envUploads := strings.TrimSpace(getenv("LOCKIN_UPLOADS_DIR"))
 
 	fsFlags := flag.NewFlagSet("serve", flag.ContinueOnError)
 	cfg := &serveConfig{}
 
-	fsFlags.IntVar(&cfg.Port, "port", defPort, "HTTP listen port (env: GRIND_PORT)")
-	fsFlags.StringVar(&cfg.Bind, "bind", envStr(getenv, "GRIND_BIND", "0.0.0.0"), "Bind address (env: GRIND_BIND)")
-	fsFlags.StringVar(&cfg.DataDir, "data-dir", envStr(getenv, "GRIND_DATA_DIR", ""), "Base persistent data directory for grind.db and uploads (env: GRIND_DATA_DIR)")
-	fsFlags.StringVar(&cfg.DBPath, "db", envDB, "SQLite database file path (env: GRIND_DB)")
-	fsFlags.StringVar(&cfg.UploadsDir, "uploads-dir", envUploads, "Room library uploads directory (env: GRIND_UPLOADS_DIR)")
-	fsFlags.StringVar(&cfg.RoomID, "room", envStr(getenv, "GRIND_ROOM", "default"), "Default room ID in local mode (env: GRIND_ROOM)")
-	fsFlags.StringVar(&cfg.Title, "title", envStr(getenv, "GRIND_TITLE", "LockIn Study Room"), "Default room display title (env: GRIND_TITLE)")
-	fsFlags.StringVar(&cfg.RoomToken, "room-token", envStr(getenv, "GRIND_ROOM_TOKEN", ""), "Override room agent bearer token (env: GRIND_ROOM_TOKEN)")
-	fsFlags.BoolVar(&cfg.Hosted, "hosted", defHosted, "Enable hosted multi-room account mode (env: GRIND_HOSTED)")
-	fsFlags.StringVar(&cfg.InviteCode, "invite-code", envStr(getenv, "GRIND_INVITE_CODE", ""), "Optional invite code required for registration in hosted mode (env: GRIND_INVITE_CODE)")
-	fsFlags.StringVar(&cfg.BrainMode, "brain-mode", envStr(getenv, "GRIND_BRAIN_MODE", "agent"), "Room brain mode: agent, api, or hybrid (env: GRIND_BRAIN_MODE)")
-	fsFlags.StringVar(&cfg.TargetPolicy, "target-policy", envStr(getenv, "GRIND_TARGET_POLICY", "weakest_active"), "Adaptive target policy: weakest_active, rotating_focus, or group_average (env: GRIND_TARGET_POLICY)")
-	fsFlags.BoolVar(&cfg.AutoApproveUploads, "auto-approve-uploads", defAutoApprove, "Automatically approve uploaded library sources (env: GRIND_AUTO_APPROVE_UPLOADS)")
-	fsFlags.BoolVar(&cfg.TrustNames, "trust-names", defTrustNames, "Allow joining by existing display name without pair code (env: GRIND_TRUST_NAMES)")
-	fsFlags.StringVar(&cfg.UIDir, "ui-dir", envStr(getenv, "GRIND_UI_DIR", ""), "Optional directory to override embedded UI assets live (env: GRIND_UI_DIR)")
-	fsFlags.StringVar(&cfg.Extractor, "extractor", envStr(getenv, "GRIND_EXTRACTOR", ""), "Optional host-side PDF extractor command hook (env: GRIND_EXTRACTOR)")
-	fsFlags.StringVar(&cfg.LLMURL, "llm-url", envStr(getenv, "GRIND_LLM_URL", ""), "OpenAI-compatible LLM base URL (env: GRIND_LLM_URL)")
-	fsFlags.StringVar(&cfg.LLMAPIKey, "llm-api-key", envStr(getenv, "GRIND_LLM_API_KEY", ""), "Primary LLM API key (env: GRIND_LLM_API_KEY)")
-	fsFlags.StringVar(&cfg.LLMModel, "llm-model", envStr(getenv, "GRIND_LLM_MODEL", ""), "Primary LLM model name (env: GRIND_LLM_MODEL)")
-	fsFlags.StringVar(&cfg.VerifierURL, "verifier-url", envStr(getenv, "GRIND_VERIFIER_URL", ""), "Optional secondary verifier/tutor LLM base URL (env: GRIND_VERIFIER_URL)")
-	fsFlags.StringVar(&cfg.VerifierAPIKey, "verifier-api-key", envStr(getenv, "GRIND_VERIFIER_API_KEY", ""), "Secondary verifier LLM API key (env: GRIND_VERIFIER_API_KEY)")
-	fsFlags.StringVar(&cfg.VerifierModel, "verifier-model", envStr(getenv, "GRIND_VERIFIER_MODEL", ""), "Secondary verifier LLM model name (env: GRIND_VERIFIER_MODEL)")
-	fsFlags.IntVar(&cfg.LLMMaxConcurrency, "llm-max-concurrency", defLLMConcurrency, "Max concurrent outbound LLM requests across rooms (env: GRIND_LLM_MAX_CONCURRENCY)")
-	fsFlags.StringVar(&cfg.VisionURL, "vision-url", envStr(getenv, "GRIND_VISION_URL", ""), "OpenAI-compatible vision model base URL used to convert images and PDFs to Markdown; defaults to --llm-url (env: GRIND_VISION_URL)")
-	fsFlags.StringVar(&cfg.VisionAPIKey, "vision-api-key", envStr(getenv, "GRIND_VISION_API_KEY", ""), "Vision model API key; defaults to --llm-api-key (env: GRIND_VISION_API_KEY)")
-	fsFlags.StringVar(&cfg.VisionModel, "vision-model", envStr(getenv, "GRIND_VISION_MODEL", ""), "Vision model name; defaults to --llm-model (env: GRIND_VISION_MODEL)")
-	fsFlags.IntVar(&cfg.VisionPagesPerCall, "vision-pages-per-call", defVisionPages, "Pages sent per vision request; 5 measured fastest (env: GRIND_VISION_PAGES_PER_CALL)")
-	fsFlags.IntVar(&cfg.VisionConcurrency, "vision-concurrency", defVisionConcurrency, "Concurrent vision requests; 1 suits a local GPU (env: GRIND_VISION_CONCURRENCY)")
-	fsFlags.IntVar(&cfg.MaxPlayers, "max-players", defMaxPlayers, "Max players per room, 0 = unlimited (env: GRIND_MAX_PLAYERS)")
-	fsFlags.IntVar(&cfg.JoinRateLimit, "join-rate-limit", defJoinRate, "Max new joins per minute per client IP, 0 = unlimited (env: GRIND_JOIN_RATE_LIMIT)")
-	fsFlags.BoolVar(&cfg.NoTrustProxy, "no-trust-proxy", defNoTrustProxy, "Do not trust X-Forwarded-For from loopback proxies when rate-limiting by IP (env: GRIND_NO_TRUST_PROXY)")
-	fsFlags.StringVar(&cfg.TrustedProxies, "trusted-proxies", envStr(getenv, "GRIND_TRUSTED_PROXIES", ""), "Comma-separated CIDRs/IPs (besides loopback) whose X-Forwarded-For is trusted for rate limits, e.g. a Docker network (env: GRIND_TRUSTED_PROXIES)")
-	fsFlags.DurationVar(&cfg.ClarifyTimeout, "clarify-timeout", defClarify, "How long an unanswered Ask Why blocks vote-to-next, Go duration, 0 = default 60s (env: GRIND_CLARIFY_TIMEOUT)")
-	fsFlags.DurationVar(&cfg.DisconnectGrace, "disconnect-grace", defDisconnect, "Dropped stream counts as idle only after this, Go duration, 0 = default 15s, <0 disables (env: GRIND_DISCONNECT_GRACE)")
-	fsFlags.DurationVar(&cfg.LongQuestionGrace, "long-question-grace", defLongQuestion, "Extra blur grace on numeric/short_answer while active, Go duration, 0 = default 60s, <0 disables (env: GRIND_LONG_QUESTION_GRACE)")
+	fsFlags.IntVar(&cfg.Port, "port", defPort, "HTTP listen port (env: LOCKIN_PORT)")
+	fsFlags.StringVar(&cfg.Bind, "bind", envStr(getenv, "LOCKIN_BIND", "0.0.0.0"), "Bind address (env: LOCKIN_BIND)")
+	fsFlags.StringVar(&cfg.DataDir, "data-dir", envStr(getenv, "LOCKIN_DATA_DIR", ""), "Base persistent data directory for lockin.db and uploads (env: LOCKIN_DATA_DIR)")
+	fsFlags.StringVar(&cfg.DBPath, "db", envDB, "SQLite database file path (env: LOCKIN_DB)")
+	fsFlags.StringVar(&cfg.UploadsDir, "uploads-dir", envUploads, "Room library uploads directory (env: LOCKIN_UPLOADS_DIR)")
+	fsFlags.StringVar(&cfg.RoomID, "room", envStr(getenv, "LOCKIN_ROOM", "default"), "Default room ID in local mode (env: LOCKIN_ROOM)")
+	fsFlags.StringVar(&cfg.Title, "title", envStr(getenv, "LOCKIN_TITLE", "LockIn Study Room"), "Default room display title (env: LOCKIN_TITLE)")
+	fsFlags.StringVar(&cfg.RoomToken, "room-token", envStr(getenv, "LOCKIN_ROOM_TOKEN", ""), "Override room agent bearer token (env: LOCKIN_ROOM_TOKEN)")
+	fsFlags.BoolVar(&cfg.Hosted, "hosted", defHosted, "Enable hosted multi-room account mode (env: LOCKIN_HOSTED)")
+	fsFlags.StringVar(&cfg.InviteCode, "invite-code", envStr(getenv, "LOCKIN_INVITE_CODE", ""), "Optional invite code required for registration in hosted mode (env: LOCKIN_INVITE_CODE)")
+	fsFlags.StringVar(&cfg.BrainMode, "brain-mode", envStr(getenv, "LOCKIN_BRAIN_MODE", "agent"), "Room brain mode: agent, api, or hybrid (env: LOCKIN_BRAIN_MODE)")
+	fsFlags.StringVar(&cfg.TargetPolicy, "target-policy", envStr(getenv, "LOCKIN_TARGET_POLICY", "weakest_active"), "Adaptive target policy: weakest_active, rotating_focus, or group_average (env: LOCKIN_TARGET_POLICY)")
+	fsFlags.BoolVar(&cfg.AutoApproveUploads, "auto-approve-uploads", defAutoApprove, "Automatically approve uploaded library sources (env: LOCKIN_AUTO_APPROVE_UPLOADS)")
+	fsFlags.BoolVar(&cfg.TrustNames, "trust-names", defTrustNames, "Allow joining by existing display name without pair code (env: LOCKIN_TRUST_NAMES)")
+	fsFlags.StringVar(&cfg.UIDir, "ui-dir", envStr(getenv, "LOCKIN_UI_DIR", ""), "Optional directory to override embedded UI assets live (env: LOCKIN_UI_DIR)")
+	fsFlags.StringVar(&cfg.Extractor, "extractor", envStr(getenv, "LOCKIN_EXTRACTOR", ""), "Optional host-side PDF extractor command hook (env: LOCKIN_EXTRACTOR)")
+	fsFlags.StringVar(&cfg.LLMURL, "llm-url", envStr(getenv, "LOCKIN_LLM_URL", ""), "OpenAI-compatible LLM base URL (env: LOCKIN_LLM_URL)")
+	fsFlags.StringVar(&cfg.LLMAPIKey, "llm-api-key", envStr(getenv, "LOCKIN_LLM_API_KEY", ""), "Primary LLM API key (env: LOCKIN_LLM_API_KEY)")
+	fsFlags.StringVar(&cfg.LLMModel, "llm-model", envStr(getenv, "LOCKIN_LLM_MODEL", ""), "Primary LLM model name (env: LOCKIN_LLM_MODEL)")
+	fsFlags.StringVar(&cfg.VerifierURL, "verifier-url", envStr(getenv, "LOCKIN_VERIFIER_URL", ""), "Optional secondary verifier/tutor LLM base URL (env: LOCKIN_VERIFIER_URL)")
+	fsFlags.StringVar(&cfg.VerifierAPIKey, "verifier-api-key", envStr(getenv, "LOCKIN_VERIFIER_API_KEY", ""), "Secondary verifier LLM API key (env: LOCKIN_VERIFIER_API_KEY)")
+	fsFlags.StringVar(&cfg.VerifierModel, "verifier-model", envStr(getenv, "LOCKIN_VERIFIER_MODEL", ""), "Secondary verifier LLM model name (env: LOCKIN_VERIFIER_MODEL)")
+	fsFlags.IntVar(&cfg.LLMMaxConcurrency, "llm-max-concurrency", defLLMConcurrency, "Max concurrent outbound LLM requests across rooms (env: LOCKIN_LLM_MAX_CONCURRENCY)")
+	fsFlags.StringVar(&cfg.VisionURL, "vision-url", envStr(getenv, "LOCKIN_VISION_URL", ""), "OpenAI-compatible vision model base URL used to convert images and PDFs to Markdown; defaults to --llm-url (env: LOCKIN_VISION_URL)")
+	fsFlags.StringVar(&cfg.VisionAPIKey, "vision-api-key", envStr(getenv, "LOCKIN_VISION_API_KEY", ""), "Vision model API key; defaults to --llm-api-key (env: LOCKIN_VISION_API_KEY)")
+	fsFlags.StringVar(&cfg.VisionModel, "vision-model", envStr(getenv, "LOCKIN_VISION_MODEL", ""), "Vision model name; defaults to --llm-model (env: LOCKIN_VISION_MODEL)")
+	fsFlags.IntVar(&cfg.VisionPagesPerCall, "vision-pages-per-call", defVisionPages, "Pages sent per vision request; 5 measured fastest (env: LOCKIN_VISION_PAGES_PER_CALL)")
+	fsFlags.IntVar(&cfg.VisionConcurrency, "vision-concurrency", defVisionConcurrency, "Concurrent vision requests; 1 suits a local GPU (env: LOCKIN_VISION_CONCURRENCY)")
+	fsFlags.IntVar(&cfg.MaxPlayers, "max-players", defMaxPlayers, "Max players per room, 0 = unlimited (env: LOCKIN_MAX_PLAYERS)")
+	fsFlags.IntVar(&cfg.JoinRateLimit, "join-rate-limit", defJoinRate, "Max new joins per minute per client IP, 0 = unlimited (env: LOCKIN_JOIN_RATE_LIMIT)")
+	fsFlags.BoolVar(&cfg.NoTrustProxy, "no-trust-proxy", defNoTrustProxy, "Do not trust X-Forwarded-For from loopback proxies when rate-limiting by IP (env: LOCKIN_NO_TRUST_PROXY)")
+	fsFlags.StringVar(&cfg.TrustedProxies, "trusted-proxies", envStr(getenv, "LOCKIN_TRUSTED_PROXIES", ""), "Comma-separated CIDRs/IPs (besides loopback) whose X-Forwarded-For is trusted for rate limits, e.g. a Docker network (env: LOCKIN_TRUSTED_PROXIES)")
+	fsFlags.DurationVar(&cfg.ClarifyTimeout, "clarify-timeout", defClarify, "How long an unanswered Ask Why blocks vote-to-next, Go duration, 0 = default 60s (env: LOCKIN_CLARIFY_TIMEOUT)")
+	fsFlags.DurationVar(&cfg.DisconnectGrace, "disconnect-grace", defDisconnect, "Dropped stream counts as idle only after this, Go duration, 0 = default 15s, <0 disables (env: LOCKIN_DISCONNECT_GRACE)")
+	fsFlags.DurationVar(&cfg.LongQuestionGrace, "long-question-grace", defLongQuestion, "Extra blur grace on numeric/short_answer while active, Go duration, 0 = default 60s, <0 disables (env: LOCKIN_LONG_QUESTION_GRACE)")
 
 	if err := fsFlags.Parse(args); err != nil {
 		return nil, err
@@ -306,9 +306,9 @@ func parseServeConfig(args []string, getenv func(string) string) (*serveConfig, 
 
 	if !setFlags["db"] && envDB == "" {
 		if cfg.DataDir != "" {
-			cfg.DBPath = filepath.Join(cfg.DataDir, "grind.db")
+			cfg.DBPath = filepath.Join(cfg.DataDir, "lockin.db")
 		} else {
-			cfg.DBPath = "grind.db"
+			cfg.DBPath = "lockin.db"
 		}
 	}
 	if !setFlags["uploads-dir"] && envUploads == "" {
@@ -724,7 +724,7 @@ func runEjectUI(args []string) error {
 	if err := ejectUI(*outDir, files, *force); err != nil {
 		return err
 	}
-	fmt.Printf("Ejected %d UI files to %s\nRun `grind serve --ui-dir %s` to hot-serve your edits.\n", len(files), *outDir, *outDir)
+	fmt.Printf("Ejected %d UI files to %s\nRun `lockin serve --ui-dir %s` to hot-serve your edits.\n", len(files), *outDir, *outDir)
 	return nil
 }
 
@@ -798,7 +798,7 @@ func ejectUI(outDir string, files map[string][]byte, force bool) error {
 }
 
 func defaultRoomURL() string {
-	if v := strings.TrimSpace(os.Getenv("GRIND_ROOM_URL")); v != "" {
+	if v := strings.TrimSpace(os.Getenv("LOCKIN_ROOM_URL")); v != "" {
 		return v
 	}
 	return "http://127.0.0.1:8080/api/r/default"
@@ -807,7 +807,7 @@ func defaultRoomURL() string {
 func runState(args []string) error {
 	fsFlags := flag.NewFlagSet("state", flag.ContinueOnError)
 	roomURL := fsFlags.String("url", defaultRoomURL(), "Base room API URL")
-	token := fsFlags.String("token", os.Getenv("GRIND_ROOM_TOKEN"), "Room agent bearer token")
+	token := fsFlags.String("token", os.Getenv("LOCKIN_ROOM_TOKEN"), "Room agent bearer token")
 	if err := fsFlags.Parse(args); err != nil {
 		return err
 	}
@@ -825,7 +825,7 @@ func runState(args []string) error {
 func runWait(args []string) error {
 	fsFlags := flag.NewFlagSet("wait", flag.ContinueOnError)
 	roomURL := fsFlags.String("url", defaultRoomURL(), "Base room API URL")
-	token := fsFlags.String("token", os.Getenv("GRIND_ROOM_TOKEN"), "Room agent bearer token")
+	token := fsFlags.String("token", os.Getenv("LOCKIN_ROOM_TOKEN"), "Room agent bearer token")
 	timeoutSec := fsFlags.Int("timeout", 55, "Long-poll timeout in seconds (1..60)")
 	if err := fsFlags.Parse(args); err != nil {
 		return err
@@ -845,7 +845,7 @@ func runWait(args []string) error {
 func runPush(args []string) error {
 	fsFlags := flag.NewFlagSet("push", flag.ContinueOnError)
 	roomURL := fsFlags.String("url", defaultRoomURL(), "Base room API URL")
-	token := fsFlags.String("token", os.Getenv("GRIND_ROOM_TOKEN"), "Room agent bearer token")
+	token := fsFlags.String("token", os.Getenv("LOCKIN_ROOM_TOKEN"), "Room agent bearer token")
 	if err := fsFlags.Parse(args); err != nil {
 		return err
 	}
@@ -869,7 +869,7 @@ func runPush(args []string) error {
 func runReply(args []string) error {
 	fsFlags := flag.NewFlagSet("reply", flag.ContinueOnError)
 	roomURL := fsFlags.String("url", defaultRoomURL(), "Base room API URL")
-	token := fsFlags.String("token", os.Getenv("GRIND_ROOM_TOKEN"), "Room agent bearer token")
+	token := fsFlags.String("token", os.Getenv("LOCKIN_ROOM_TOKEN"), "Room agent bearer token")
 	qID := fsFlags.Int64("q", 0, "Target question ID (optional; defaults to latest pending)")
 	sender := fsFlags.String("sender", "LOCKIN AI", "Sender display label")
 	if err := fsFlags.Parse(args); err != nil {
@@ -907,7 +907,7 @@ func runReply(args []string) error {
 func runGrade(args []string) error {
 	fsFlags := flag.NewFlagSet("grade", flag.ContinueOnError)
 	roomURL := fsFlags.String("url", defaultRoomURL(), "Base room API URL")
-	token := fsFlags.String("token", os.Getenv("GRIND_ROOM_TOKEN"), "Room agent bearer token")
+	token := fsFlags.String("token", os.Getenv("LOCKIN_ROOM_TOKEN"), "Room agent bearer token")
 	qID := fsFlags.Int64("q", 0, "Target short_answer question ID")
 	userID := fsFlags.String("user", "", "User ID (single-grade flag mode)")
 	score := fsFlags.Float64("score", -1, "Score 0.0..1.0 (single-grade flag mode)")
@@ -976,7 +976,7 @@ func runGrade(args []string) error {
 func runRegrade(args []string) error {
 	fsFlags := flag.NewFlagSet("regrade", flag.ContinueOnError)
 	roomURL := fsFlags.String("url", defaultRoomURL(), "Base room API URL")
-	token := fsFlags.String("token", os.Getenv("GRIND_ROOM_TOKEN"), "Room agent bearer token")
+	token := fsFlags.String("token", os.Getenv("LOCKIN_ROOM_TOKEN"), "Room agent bearer token")
 	qID := fsFlags.Int64("q", 0, "Target question ID to regrade")
 	reason := fsFlags.String("reason", "", "Audit reason for revision and regrade")
 	approvedBy := fsFlags.String("by", "", "Approver label recorded in question_revisions")
@@ -1026,7 +1026,7 @@ func runRegrade(args []string) error {
 func runMCP(args []string) error {
 	fsFlags := flag.NewFlagSet("mcp", flag.ContinueOnError)
 	roomURL := fsFlags.String("url", defaultRoomURL(), "Base room API URL")
-	token := fsFlags.String("token", os.Getenv("GRIND_ROOM_TOKEN"), "Room agent bearer token")
+	token := fsFlags.String("token", os.Getenv("LOCKIN_ROOM_TOKEN"), "Room agent bearer token")
 	if err := fsFlags.Parse(args); err != nil {
 		return err
 	}
@@ -1050,9 +1050,9 @@ func runBenchWithWriter(args []string, getenv func(string) string, out io.Writer
 		getenv = func(string) string { return "" }
 	}
 	fsFlags := flag.NewFlagSet("bench", flag.ContinueOnError)
-	llmURL := fsFlags.String("llm-url", envStr(getenv, "GRIND_LLM_URL", ""), "OpenAI-compatible LLM base URL (env: GRIND_LLM_URL)")
-	llmKey := fsFlags.String("llm-api-key", envStr(getenv, "GRIND_LLM_API_KEY", ""), "LLM API key (env: GRIND_LLM_API_KEY)")
-	llmModel := fsFlags.String("llm-model", envStr(getenv, "GRIND_LLM_MODEL", ""), "LLM model name (env: GRIND_LLM_MODEL)")
+	llmURL := fsFlags.String("llm-url", envStr(getenv, "LOCKIN_LLM_URL", ""), "OpenAI-compatible LLM base URL (env: LOCKIN_LLM_URL)")
+	llmKey := fsFlags.String("llm-api-key", envStr(getenv, "LOCKIN_LLM_API_KEY", ""), "LLM API key (env: LOCKIN_LLM_API_KEY)")
+	llmModel := fsFlags.String("llm-model", envStr(getenv, "LOCKIN_LLM_MODEL", ""), "LLM model name (env: LOCKIN_LLM_MODEL)")
 	turns := fsFlags.Int("turns", 10, "Number of generation turns to run")
 	jsonOut := fsFlags.Bool("json", false, "Emit full BenchReport as JSON")
 	if err := fsFlags.Parse(args); err != nil {
@@ -1118,10 +1118,10 @@ func runExportWithWriter(args []string, getenv func(string) string, out io.Write
 		getenv = func(string) string { return "" }
 	}
 	fsFlags := flag.NewFlagSet("export", flag.ContinueOnError)
-	dbPath := fsFlags.String("db", envStr(getenv, "GRIND_DB", "grind.db"), "SQLite database path for offline export")
-	roomID := fsFlags.String("room", envStr(getenv, "GRIND_ROOM", "default"), "Room ID for offline export")
+	dbPath := fsFlags.String("db", envStr(getenv, "LOCKIN_DB", "lockin.db"), "SQLite database path for offline export")
+	roomID := fsFlags.String("room", envStr(getenv, "LOCKIN_ROOM", "default"), "Room ID for offline export")
 	roomURL := fsFlags.String("url", "", "Optional remote room API URL (downloads via GET /export)")
-	token := fsFlags.String("token", getenv("GRIND_ROOM_TOKEN"), "Room agent bearer token (used with --url)")
+	token := fsFlags.String("token", getenv("LOCKIN_ROOM_TOKEN"), "Room agent bearer token (used with --url)")
 	format := fsFlags.String("format", "misses-md", "Export format: misses-md, misses-tex, or pack-json")
 	allFlag := fsFlags.Bool("all", false, "Include all revealed questions instead of misses only (for md/tex)")
 	outPath := fsFlags.String("out", "", "Output file path (default stdout)")
@@ -1260,12 +1260,12 @@ func runExportWithWriter(args []string, getenv func(string) string, out io.Write
 func runImport(args []string) error {
 	fsFlags := flag.NewFlagSet("import", flag.ContinueOnError)
 	roomURL := fsFlags.String("url", defaultRoomURL(), "Base room API URL")
-	token := fsFlags.String("token", os.Getenv("GRIND_ROOM_TOKEN"), "Room agent bearer token")
+	token := fsFlags.String("token", os.Getenv("LOCKIN_ROOM_TOKEN"), "Room agent bearer token")
 	if err := fsFlags.Parse(args); err != nil {
 		return err
 	}
 
-	raw, err := readInputBytes(fsFlags, ".grind.json pack")
+	raw, err := readInputBytes(fsFlags, ".lockin.json pack")
 	if err != nil {
 		return err
 	}
@@ -1304,7 +1304,7 @@ func readInputBytes(fsFlags *flag.FlagSet, label string) ([]byte, error) {
 
 func doAgentRequest(method, urlStr, token string, body []byte, timeout time.Duration) (int, []byte, error) {
 	if strings.TrimSpace(token) == "" {
-		return 0, nil, errors.New("--token (or GRIND_ROOM_TOKEN) is required")
+		return 0, nil, errors.New("--token (or LOCKIN_ROOM_TOKEN) is required")
 	}
 	var reader io.Reader
 	if body != nil {

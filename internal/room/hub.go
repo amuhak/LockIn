@@ -20,10 +20,10 @@ import (
 	"time"
 	"unicode"
 
-	"github.com/amuhak/grind/internal/agent"
-	"github.com/amuhak/grind/internal/db"
-	"github.com/amuhak/grind/internal/mastery"
-	"github.com/amuhak/grind/internal/question"
+	"github.com/amuhak/lockin/internal/agent"
+	"github.com/amuhak/lockin/internal/db"
+	"github.com/amuhak/lockin/internal/mastery"
+	"github.com/amuhak/lockin/internal/question"
 )
 
 const (

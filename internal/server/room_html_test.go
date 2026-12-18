@@ -5,7 +5,7 @@ import (
 	"net/url"
 	"testing"
 
-	"github.com/amuhak/grind/internal/room"
+	"github.com/amuhak/lockin/internal/room"
 )
 
 // Regression for #15: /r/{id}/ must redirect to /r/{id} so ../ asset paths resolve to the site root.

@@ -9,8 +9,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/amuhak/grind/internal/auth"
-	"github.com/amuhak/grind/internal/room"
+	"github.com/amuhak/lockin/internal/auth"
+	"github.com/amuhak/lockin/internal/room"
 )
 
 func deviceCookie(t *testing.T, rec *httptest.ResponseRecorder) *http.Cookie {

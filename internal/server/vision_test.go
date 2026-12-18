@@ -20,11 +20,11 @@ import (
 	"testing"
 	"time"
 
-	"github.com/amuhak/grind/internal/auth"
-	"github.com/amuhak/grind/internal/db"
-	"github.com/amuhak/grind/internal/library"
-	"github.com/amuhak/grind/internal/room"
-	"github.com/amuhak/grind/internal/vision"
+	"github.com/amuhak/lockin/internal/auth"
+	"github.com/amuhak/lockin/internal/db"
+	"github.com/amuhak/lockin/internal/library"
+	"github.com/amuhak/lockin/internal/room"
+	"github.com/amuhak/lockin/internal/vision"
 )
 
 // pngEnd is the tail of every PNG; test pages carry their label after it, where decoders ignore it.

@@ -4,8 +4,8 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/amuhak/grind/internal/mastery"
-	"github.com/amuhak/grind/internal/room"
+	"github.com/amuhak/lockin/internal/mastery"
+	"github.com/amuhak/lockin/internal/room"
 )
 
 func TestGenerationPromptHonoursRoomSettings(t *testing.T) {

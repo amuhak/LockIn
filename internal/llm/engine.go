@@ -14,12 +14,12 @@ import (
 	"time"
 	"unicode"
 
-	"github.com/amuhak/grind/internal/agent"
-	"github.com/amuhak/grind/internal/db"
-	"github.com/amuhak/grind/internal/library"
-	"github.com/amuhak/grind/internal/mastery"
-	"github.com/amuhak/grind/internal/question"
-	"github.com/amuhak/grind/internal/room"
+	"github.com/amuhak/lockin/internal/agent"
+	"github.com/amuhak/lockin/internal/db"
+	"github.com/amuhak/lockin/internal/library"
+	"github.com/amuhak/lockin/internal/mastery"
+	"github.com/amuhak/lockin/internal/question"
+	"github.com/amuhak/lockin/internal/room"
 )
 
 const (
@@ -98,7 +98,7 @@ func (e *Engine) StartRoom(h *room.Hub) {
 	meta := h.RoomMetaSnapshot()
 	effCfg := e.effectiveConfig(meta)
 	if w := hybridModeWarning(meta.BrainMode, effCfg); w != "" {
-		log.Printf("grind: room %s: %s", meta.ID, w)
+		log.Printf("lockin: room %s: %s", meta.ID, w)
 	}
 	if !e.shouldRunRoom(meta) {
 		return
@@ -312,7 +312,7 @@ func (e *Engine) runRoomWorker(ctx context.Context, done chan struct{}, h *room.
 		if didLLMWork {
 			if taskErr != nil {
 				consecutiveFailures++
-				log.Printf("grind: room %s: engine %s failed (%d in a row): %v", roomID, res.Event, consecutiveFailures, taskErr)
+				log.Printf("lockin: room %s: engine %s failed (%d in a row): %v", roomID, res.Event, consecutiveFailures, taskErr)
 				// One rejected generation or slow call is not an outage: only report the brain
 				// offline after several failures in a row, so the UI doesn't flash.
 				if consecutiveFailures >= engineOfflineAfterFailures {

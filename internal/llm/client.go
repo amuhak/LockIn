@@ -1,4 +1,4 @@
-// Package llm implements Grind's OpenAI-compatible LLM client, fair per-room
+// Package llm implements LockIn's OpenAI-compatible LLM client, fair per-room
 // concurrency queue, JSON/LaTeX repair sanitizer, built-in Mastery Engine
 // worker, and reliability benchmark runner.
 package llm
