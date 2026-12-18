@@ -1078,6 +1078,9 @@ func TestSecurity_GuestUploadBlockedAndNonHostRequiresApproval(t *testing.T) {
 	if rGuestUp.StatusCode != http.StatusForbidden {
 		t.Fatalf("guest upload expected 403 Forbidden, got %d body=%s", rGuestUp.StatusCode, string(rawGuestUp))
 	}
+	if !strings.Contains(string(rawGuestUp), "guest uploads are disabled for this room") {
+		t.Fatalf("guest-role denial should name the guest rule, got body=%s", string(rawGuestUp))
+	}
 
 	// Registered non-host peer joins and uploads -> allowed, but MUST be approved=false!
 	rPeerJoin, _ := doReq(t, peerClient, "POST", roomBase+"/join", `{}`, nil)

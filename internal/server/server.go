@@ -1853,7 +1853,13 @@ func (s *Server) handleUploadSource(w http.ResponseWriter, r *http.Request) {
 	}
 	roomMeta := hub.RoomMetaSnapshot()
 	if (role == "guest" || (user.IsGuest && role != "host")) && !roomMeta.AllowGuestUploads {
-		writeErrorJSON(w, r, http.StatusForbidden, "guest uploads are disabled for this room")
+		// Local-mode anonymous players are guest accounts with the "player" role, so only a
+		// guest-role member is denied for being a guest; everyone else hits the host-only rule.
+		msg := "uploads are limited to the host in this room"
+		if role == "guest" {
+			msg = "guest uploads are disabled for this room"
+		}
+		writeErrorJSON(w, r, http.StatusForbidden, msg)
 		return
 	}
 
@@ -2042,7 +2048,10 @@ func (s *Server) handlePatchSource(w http.ResponseWriter, r *http.Request) {
 		writeErrorJSON(w, r, http.StatusForbidden, "only the room host can approve sources")
 		return
 	}
-	_ = user
+	if req.Enabled != nil && !canManageSource(role, user, *prev) {
+		writeErrorJSON(w, r, http.StatusForbidden, "only the host or uploader may enable or disable this source")
+		return
+	}
 
 	updated, err := s.db.UpdateSourceFlags(roomID, sourceID, req.Enabled, req.Approved)
 	if err != nil {
@@ -2100,6 +2109,15 @@ func (s *Server) handleApproveSource(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, r, http.StatusOK, toSourceDTO(*updated, len(chunks)))
 }
 
+// canManageSource reports whether the caller may enable/disable or delete src: the room host
+// or the member who uploaded it. Approval stays host-only and is checked separately.
+func canManageSource(role string, user *db.User, src db.SourceRow) bool {
+	if role == "host" {
+		return true
+	}
+	return user != nil && src.UploadedBy != nil && *src.UploadedBy == user.ID
+}
+
 func (s *Server) handleDeleteSource(w http.ResponseWriter, r *http.Request) {
 	roomID, hub, ok := s.resolveHub(w, r)
 	if !ok {
@@ -2121,8 +2139,7 @@ func (s *Server) handleDeleteSource(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	isUploader := src.UploadedBy != nil && *src.UploadedBy == user.ID
-	if role != "host" && !isUploader {
+	if !canManageSource(role, user, *src) {
 		writeErrorJSON(w, r, http.StatusForbidden, "only the host or uploader may delete this source")
 		return
 	}

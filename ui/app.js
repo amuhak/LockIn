@@ -2465,13 +2465,19 @@
       const actions = document.createElement('div');
       actions.className = 'rams-source-actions';
 
-      const toggleBtn = document.createElement('button');
-      toggleBtn.type = 'button';
-      toggleBtn.className = 'rams-mini-btn';
-      toggleBtn.dataset.toggleSourceId = String(src.id);
-      toggleBtn.dataset.nextEnabled = src.enabled === false ? '1' : '0';
-      toggleBtn.textContent = src.enabled === false ? 'ENABLE' : 'DISABLE';
-      actions.appendChild(toggleBtn);
+      // Enable/disable and delete: host or the source's uploader (mirrors the server's canManageSource).
+      const me = getMe();
+      const canManage = host || Boolean(me && src.uploaded_by && String(src.uploaded_by) === String(me.id));
+
+      if (canManage) {
+        const toggleBtn = document.createElement('button');
+        toggleBtn.type = 'button';
+        toggleBtn.className = 'rams-mini-btn';
+        toggleBtn.dataset.toggleSourceId = String(src.id);
+        toggleBtn.dataset.nextEnabled = src.enabled === false ? '1' : '0';
+        toggleBtn.textContent = src.enabled === false ? 'ENABLE' : 'DISABLE';
+        actions.appendChild(toggleBtn);
+      }
 
       if (host && src.approved === false) {
         const approveBtn = document.createElement('button');
@@ -2482,12 +2488,14 @@
         actions.appendChild(approveBtn);
       }
 
-      const delBtn = document.createElement('button');
-      delBtn.type = 'button';
-      delBtn.className = 'rams-mini-btn';
-      delBtn.dataset.deleteSourceId = String(src.id);
-      delBtn.textContent = 'DELETE';
-      actions.appendChild(delBtn);
+      if (canManage) {
+        const delBtn = document.createElement('button');
+        delBtn.type = 'button';
+        delBtn.className = 'rams-mini-btn';
+        delBtn.dataset.deleteSourceId = String(src.id);
+        delBtn.textContent = 'DELETE';
+        actions.appendChild(delBtn);
+      }
 
       row.appendChild(meta);
       row.appendChild(actions);

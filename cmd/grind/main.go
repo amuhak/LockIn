@@ -135,9 +135,12 @@ type serveConfig struct {
 	VerifierAPIKey     string
 	VerifierModel      string
 	LLMMaxConcurrency  int
-	MaxPlayers         int  // per-room member cap; 0 = unlimited
-	NoTrustProxy       bool // ignore X-Forwarded-For from loopback peers (rate-limit IPs)
-	JoinRateLimit      int  // new-member joins per minute per client IP; 0 = unlimited
+	MaxPlayers         int           // per-room member cap; 0 = unlimited
+	NoTrustProxy       bool          // ignore X-Forwarded-For from loopback peers (rate-limit IPs)
+	JoinRateLimit      int           // new-member joins per minute per client IP; 0 = unlimited
+	ClarifyTimeout     time.Duration // unanswered Ask Why hold; 0 = room default (60s)
+	DisconnectGrace    time.Duration // dropped stream counts as idle after this; 0 = default (15s); <0 disables
+	LongQuestionGrace  time.Duration // extra blur grace on numeric/short_answer; 0 = default (60s); <0 disables
 }
 
 func parseServeConfig(args []string, getenv func(string) string) (*serveConfig, error) {
@@ -178,6 +181,18 @@ func parseServeConfig(args []string, getenv func(string) string) (*serveConfig, 
 	if err != nil {
 		return nil, err
 	}
+	defClarify, err := envDuration(getenv, "GRIND_CLARIFY_TIMEOUT", 0)
+	if err != nil {
+		return nil, err
+	}
+	defDisconnect, err := envDuration(getenv, "GRIND_DISCONNECT_GRACE", 0)
+	if err != nil {
+		return nil, err
+	}
+	defLongQuestion, err := envDuration(getenv, "GRIND_LONG_QUESTION_GRACE", 0)
+	if err != nil {
+		return nil, err
+	}
 
 	envDB := strings.TrimSpace(getenv("GRIND_DB"))
 	envUploads := strings.TrimSpace(getenv("GRIND_UPLOADS_DIR"))
@@ -211,6 +226,9 @@ func parseServeConfig(args []string, getenv func(string) string) (*serveConfig, 
 	fsFlags.IntVar(&cfg.MaxPlayers, "max-players", defMaxPlayers, "Max players per room, 0 = unlimited (env: GRIND_MAX_PLAYERS)")
 	fsFlags.IntVar(&cfg.JoinRateLimit, "join-rate-limit", defJoinRate, "Max new joins per minute per client IP, 0 = unlimited (env: GRIND_JOIN_RATE_LIMIT)")
 	fsFlags.BoolVar(&cfg.NoTrustProxy, "no-trust-proxy", defNoTrustProxy, "Do not trust X-Forwarded-For from loopback proxies when rate-limiting by IP (env: GRIND_NO_TRUST_PROXY)")
+	fsFlags.DurationVar(&cfg.ClarifyTimeout, "clarify-timeout", defClarify, "How long an unanswered Ask Why blocks vote-to-next, Go duration, 0 = default 60s (env: GRIND_CLARIFY_TIMEOUT)")
+	fsFlags.DurationVar(&cfg.DisconnectGrace, "disconnect-grace", defDisconnect, "Dropped stream counts as idle only after this, Go duration, 0 = default 15s, <0 disables (env: GRIND_DISCONNECT_GRACE)")
+	fsFlags.DurationVar(&cfg.LongQuestionGrace, "long-question-grace", defLongQuestion, "Extra blur grace on numeric/short_answer while active, Go duration, 0 = default 60s, <0 disables (env: GRIND_LONG_QUESTION_GRACE)")
 
 	if err := fsFlags.Parse(args); err != nil {
 		return nil, err
@@ -290,6 +308,9 @@ func parseServeConfig(args []string, getenv func(string) string) (*serveConfig, 
 	if cfg.JoinRateLimit < 0 {
 		return nil, fmt.Errorf("--join-rate-limit must be >= 0, got %d", cfg.JoinRateLimit)
 	}
+	if cfg.ClarifyTimeout < 0 {
+		return nil, fmt.Errorf("--clarify-timeout must be >= 0, got %s", cfg.ClarifyTimeout)
+	}
 
 	return cfg, nil
 }
@@ -315,6 +336,18 @@ func envInt(getenv func(string) string, key string, fallback int) (int, error) {
 		return fallback, nil
 	}
 	v, err := strconv.Atoi(raw)
+	if err != nil {
+		return 0, fmt.Errorf("invalid %s=%q: %w", key, raw, err)
+	}
+	return v, nil
+}
+
+func envDuration(getenv func(string) string, key string, fallback time.Duration) (time.Duration, error) {
+	raw := strings.TrimSpace(getenv(key))
+	if raw == "" {
+		return fallback, nil
+	}
+	v, err := time.ParseDuration(raw)
 	if err != nil {
 		return 0, fmt.Errorf("invalid %s=%q: %w", key, raw, err)
 	}
@@ -385,10 +418,13 @@ func runServe(args []string) error {
 	defer llmEng.CloseAll()
 
 	mgr := room.NewManager(database, room.ManagerConfig{
-		TrustNames: cfg.TrustNames,
-		MaxPlayers: unlimitedIfZero(cfg.MaxPlayers),
-		OnHubOpen:  llmEng.StartRoom,
-		OnHubClose: llmEng.StopRoom,
+		TrustNames:        cfg.TrustNames,
+		MaxPlayers:        unlimitedIfZero(cfg.MaxPlayers),
+		ClarifyTimeout:    cfg.ClarifyTimeout,
+		DisconnectGrace:   cfg.DisconnectGrace,
+		LongQuestionGrace: cfg.LongQuestionGrace,
+		OnHubOpen:         llmEng.StartRoom,
+		OnHubClose:        llmEng.StopRoom,
 	})
 	defer mgr.CloseAll()
 

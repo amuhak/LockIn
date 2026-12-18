@@ -63,6 +63,9 @@ func TestPublicStateCapabilitiesPerRole(t *testing.T) {
 	// can_upload=false must match the server's actual verdict.
 	if rec := serveWithCookie(env.srv, "POST", base+"/sources", "192.168.1.50:41001", "", peerCookie); rec.Code != http.StatusForbidden {
 		t.Fatalf("LAN player upload: want 403 matching can_upload=false, got %d %s", rec.Code, rec.Body.String())
+	} else if !strings.Contains(rec.Body.String(), "uploads are limited to the host in this room") || strings.Contains(rec.Body.String(), "guest") {
+		// Regression: a non-guest-role player must not be told "guest uploads are disabled".
+		t.Fatalf("LAN player upload message = %s, want host-only wording", rec.Body.String())
 	}
 
 	// Hosted: owner is host; signed-in classmate may upload/steer; guest-link joiner may not.
