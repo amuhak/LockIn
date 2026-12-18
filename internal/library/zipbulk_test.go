@@ -335,3 +335,19 @@ func TestWalkZipSkipErrorFromVisit(t *testing.T) {
 		t.Fatalf("n=%d skipped=%v err=%v", n, skipped, err)
 	}
 }
+
+// Far over the limit is refused by the raw signature count, before zip.NewReader parses the
+// central directory (whose EOCD count could lie).
+func TestWalkZipEntryFloodRejectedBeforeParse(t *testing.T) {
+	var es []testEntry
+	for i := 0; i < 2000; i++ {
+		es = append(es, testEntry{name: fmt.Sprintf("f%d.txt", i), data: []byte("x")})
+	}
+	z := buildZip(t, es...)
+	// Forge the EOCD entry counts down to 1: the pre-check must not rely on them.
+	if eocd := bytes.LastIndex(z, []byte("PK\x05\x06")); eocd >= 0 {
+		z[eocd+8], z[eocd+9], z[eocd+10], z[eocd+11] = 1, 0, 1, 0
+	}
+	out := walk(t, z, ZipLimits{}, defaultCap)
+	wantZipErr(t, out.err, ZipTooManyEntries)
+}

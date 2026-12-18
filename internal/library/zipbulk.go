@@ -217,6 +217,12 @@ func WalkZip(
 	if len(zipData) == 0 {
 		return nil, &ZipError{ZipCorrupt, "empty zip archive"}
 	}
+	// zip.NewReader materializes every central-directory record before we can count them, and the
+	// EOCD entry count can lie. Every record starts with this signature, so counting it in the raw
+	// bytes is a cheap upper bound that caps parse memory before NewReader runs.
+	if n := bytes.Count(zipData, []byte("PK\x01\x02")); n > lim.MaxEntries+16 {
+		return nil, &ZipError{ZipTooManyEntries, fmt.Sprintf("zip has about %d entries; the limit is %d", n, lim.MaxEntries)}
+	}
 	zr, err := zip.NewReader(bytes.NewReader(zipData), int64(len(zipData)))
 	// ErrInsecurePath only flags names we handle ourselves (entries are skipped, never extracted).
 	if err != nil && !(errors.Is(err, zip.ErrInsecurePath) && zr != nil) {
