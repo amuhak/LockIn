@@ -520,10 +520,10 @@ All themes share one CSS variable contract so switching polarity re-themes the e
 | `--bg-recess` | `#10100F` | `#090909` | `#DFDDD5` | Recessed scopes, inputs, reveal panels |
 | `--bg-hover` | `#1B1B19` | `#111110` | `#E2E0D8` | Active switch hover / selection fill |
 | `--fg` | `#D4D2C8` | `#C9C7BE` | `#1B1B19` | Primary ink (softened in dark modes to prevent 2 AM halation) |
-| `--fg-dim` / `--fg-mute` | `#8C8A80` / `#5C5A53` | `#7E7D76` / `#4F4E49` | `#57564F` / `#8A887E` | Prose secondary ink / engraved micro-labels |
+| `--fg-dim` / `--fg-mute` | `#9B9990` / `#827F75` | `#94938C` / `#7A7971` | `#46453F` / `#63615A` | Prose secondary ink / engraved micro-labels (`--fg-mute` ≥ 4.5:1 on `--bg` and `--bg-recess`) |
 | `--rule` / `--rule-heavy` | `#262623` / `#3C3B36` | `#20201E` / `#353532` | `#C8C5BA` / `#1B1B19` | Engraved `1px` hairline seams / major boundaries |
-| `--accent` | `#D4602C` | `#D4602C` | `#C94C18` | Muted Braun terracotta-orange (stripes, LEDs, timer) |
-| `--ok` / `--warn` / `--err` | `#4D9E6A` / `#C49234` / `#C95858` | `#449660` / `#BD8C2F` / `#C75454` | `#1D7A36` / `#B57C00` / `#C92A2A` | Semantic status LEDs & reveal markings |
+| `--accent` | `#D4602C` | `#D4602C` | `#A73F14` | Muted Braun terracotta-orange (stripes, LEDs, timer) |
+| `--ok` / `--warn` / `--err` | `#4D9E6A` / `#C49234` / `#CC5F5F` | `#449660` / `#BD8C2F` / `#C75454` | `#1A6F31` / `#825900` / `#B92727` | Semantic status LEDs & reveal markings (≥ 4.5:1 on `--bg` and `--bg-recess`; they carry scores and verdicts) |
 
 ### Typography & Hardware Semantics
 - **Prose:** `IBM Plex Sans` (system sans fallback), `15.5px` prompt at `1.6` line-height, capped at `66ch`.
