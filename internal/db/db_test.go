@@ -309,7 +309,7 @@ func TestUsersSessionsAndRoomState(t *testing.T) {
 	if _, err := d.GetUserBySessionHash("hash_expired", now); !errors.Is(err, sql.ErrNoRows) {
 		t.Fatalf("expected sql.ErrNoRows for expired session, got %v", err)
 	}
-	if err := d.RebindSessionUser("hash_active", u1.ID); err != nil {
+	if err := d.RebindSessionUser("hash_active", u1.ID, ""); err != nil {
 		t.Fatalf("RebindSessionUser: %v", err)
 	}
 	rebound, err := d.GetUserBySessionHash("hash_active", now)
@@ -1253,5 +1253,36 @@ func TestRandomChunkSampling(t *testing.T) {
 	}
 	if len(seenTag) <= 2 {
 		t.Fatalf("expected ListChunksByTag RANDOM() to sample >2 distinct chunks across 20 calls, saw %v", seenTag)
+	}
+}
+
+func TestOpenMigratesSessionsRoomScope(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "old.db")
+	old, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := old.Exec(`
+		CREATE TABLE users (id TEXT PRIMARY KEY, username TEXT UNIQUE, display_name TEXT NOT NULL, password_hash TEXT, is_guest INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL);
+		CREATE TABLE sessions (token_hash TEXT PRIMARY KEY, user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE, expires_at INTEGER NOT NULL, created_at INTEGER NOT NULL);
+		INSERT INTO users VALUES ('u1','a','A',NULL,0,1);
+		INSERT INTO sessions VALUES ('h1','u1',9999999999,1);`); err != nil {
+		t.Fatal(err)
+	}
+	_ = old.Close()
+
+	d, err := Open(path)
+	if err != nil {
+		t.Fatalf("Open on pre-scope schema: %v", err)
+	}
+	defer d.Close()
+	if _, scope, err := d.GetUserAndScopeBySessionHash("h1", 1); err != nil || scope != "" {
+		t.Fatalf("legacy session: scope=%q err=%v", scope, err)
+	}
+	if err := d.CreateScopedSession("h2", "u1", "room-x", 9999999999); err != nil {
+		t.Fatal(err)
+	}
+	if _, scope, err := d.GetUserAndScopeBySessionHash("h2", 1); err != nil || scope != "room-x" {
+		t.Fatalf("scoped session: scope=%q err=%v", scope, err)
 	}
 }

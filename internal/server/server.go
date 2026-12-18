@@ -890,7 +890,9 @@ func (s *Server) handleCreateRoom(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if _, err := hub.JoinAccount(user, "host"); err != nil {
+	// The owner is a member but not yet present: Q1 must not start its timer until they (or
+	// anyone) actually open the room.
+	if _, err := hub.AddMemberAbsent(user, "host"); err != nil {
 		writeRoomErrJSON(w, r, err)
 		return
 	}
@@ -1340,14 +1342,14 @@ func (s *Server) handlePairClaim(w http.ResponseWriter, r *http.Request) {
 
 	// Rebind existing cookie session if present, otherwise issue a fresh cookie for targetUID.
 	if _, tokHash, err := s.auth.AuthenticateRequest(r); err == nil && tokHash != "" {
-		if err := s.db.RebindSessionUser(tokHash, targetUID); err != nil {
-			if err := s.auth.IssueDeviceCookie(w, r, targetUID, deviceSessionTTL); err != nil {
+		if err := s.db.RebindSessionUser(tokHash, targetUID, roomID); err != nil {
+			if err := s.auth.IssueScopedDeviceCookie(w, r, targetUID, roomID, deviceSessionTTL); err != nil {
 				writeErrorJSON(w, r, http.StatusInternalServerError, err.Error())
 				return
 			}
 		}
 	} else {
-		if err := s.auth.IssueDeviceCookie(w, r, targetUID, deviceSessionTTL); err != nil {
+		if err := s.auth.IssueScopedDeviceCookie(w, r, targetUID, roomID, deviceSessionTTL); err != nil {
 			writeErrorJSON(w, r, http.StatusInternalServerError, err.Error())
 			return
 		}

@@ -47,6 +47,9 @@ type Session struct {
 	UserID    string
 	ExpiresAt int64
 	CreatedAt int64
+	// RoomScope, when non-empty, restricts the session to /api/r/{RoomScope}/*
+	// (a device paired into one room). Empty means a full account/device session.
+	RoomScope string
 }
 
 // RoomMember represents a user's durable membership in a room.
@@ -681,6 +684,16 @@ type rowScanner interface {
 	Scan(dest ...any) error
 }
 
+// scopedScanner appends a trailing session room_scope column to a user row scan.
+type scopedScanner struct {
+	row   rowScanner
+	scope *string
+}
+
+func (s scopedScanner) Scan(dest ...any) error {
+	return s.row.Scan(append(dest, s.scope)...)
+}
+
 func scanUser(s rowScanner) (*User, error) {
 	var u User
 	var username, passwordHash sql.NullString
@@ -803,13 +816,18 @@ func (d *DB) FindUserByNameInRoom(roomID, displayName string) (*User, error) {
 	return u, nil
 }
 
-// CreateSession stores a hashed device or auth session token.
+// CreateSession stores a hashed device or auth session token (full, unscoped).
 func (d *DB) CreateSession(tokenHash, userID string, expiresAt int64) error {
+	return d.CreateScopedSession(tokenHash, userID, "", expiresAt)
+}
+
+// CreateScopedSession stores a session limited to roomScope ("" = unscoped).
+func (d *DB) CreateScopedSession(tokenHash, userID, roomScope string, expiresAt int64) error {
 	now := time.Now().Unix()
 	_, err := d.sql.Exec(`
-		INSERT INTO sessions (token_hash, user_id, expires_at, created_at)
-		VALUES (?, ?, ?, ?)`,
-		tokenHash, userID, expiresAt, now,
+		INSERT INTO sessions (token_hash, user_id, expires_at, created_at, room_scope)
+		VALUES (?, ?, ?, ?, ?)`,
+		tokenHash, userID, expiresAt, now, roomScope,
 	)
 	if err != nil {
 		return fmt.Errorf("db.CreateSession: %w", err)
@@ -819,23 +837,31 @@ func (d *DB) CreateSession(tokenHash, userID string, expiresAt int64) error {
 
 // GetUserBySessionHash resolves an unexpired session token hash to its user.
 func (d *DB) GetUserBySessionHash(tokenHash string, nowUnix int64) (*User, error) {
+	u, _, err := d.GetUserAndScopeBySessionHash(tokenHash, nowUnix)
+	return u, err
+}
+
+// GetUserAndScopeBySessionHash resolves an unexpired session to its user and room scope.
+func (d *DB) GetUserAndScopeBySessionHash(tokenHash string, nowUnix int64) (*User, string, error) {
+	var scope string
 	row := d.sql.QueryRow(`
-		SELECT u.id, u.username, u.display_name, u.password_hash, u.is_guest, u.created_at
+		SELECT u.id, u.username, u.display_name, u.password_hash, u.is_guest, u.created_at, s.room_scope
 		FROM sessions s
 		JOIN users u ON u.id = s.user_id
 		WHERE s.token_hash = ? AND s.expires_at > ?`,
 		tokenHash, nowUnix,
 	)
-	u, err := scanUser(row)
+	u, err := scanUser(scopedScanner{row: row, scope: &scope})
 	if err != nil {
-		return nil, fmt.Errorf("db.GetUserBySessionHash: %w", err)
+		return nil, "", fmt.Errorf("db.GetUserBySessionHash: %w", err)
 	}
-	return u, nil
+	return u, scope, nil
 }
 
-// RebindSessionUser reassigns an existing session token hash to newUserID (used for device pairing).
-func (d *DB) RebindSessionUser(tokenHash, newUserID string) error {
-	res, err := d.sql.Exec(`UPDATE sessions SET user_id = ? WHERE token_hash = ?`, newUserID, tokenHash)
+// RebindSessionUser reassigns an existing session token hash to newUserID, limited to
+// roomScope ("" = unscoped). Used for device pairing.
+func (d *DB) RebindSessionUser(tokenHash, newUserID, roomScope string) error {
+	res, err := d.sql.Exec(`UPDATE sessions SET user_id = ?, room_scope = ? WHERE token_hash = ?`, newUserID, roomScope, tokenHash)
 	if err != nil {
 		return fmt.Errorf("db.RebindSessionUser: %w", err)
 	}
