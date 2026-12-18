@@ -1960,6 +1960,38 @@ func (h *Hub) SubmitSelfGrade(userID string, qID int64, score float64) error {
 }
 
 // VoteOrAdvance handles Vote Next, Force Next, and Spaced-Rep Replay actions.
+// MaxTimerRemaining caps how far AddTime can push the current question's clock.
+const MaxTimerRemaining = 10 * 60
+
+// AddTime extends the current question's timer by seconds (ACTIVE or PAUSED only), capped at
+// MaxTimerRemaining. It returns the new remaining time.
+func (h *Hub) AddTime(userID string, seconds int) (int, error) {
+	if seconds < 1 || seconds > 120 {
+		return 0, fmt.Errorf("%w: seconds must be 1..120", ErrBadInput)
+	}
+	h.mu.Lock()
+	if h.currentRow == nil || !h.hasTimer || (h.room.State != StateActive && h.room.State != StatePaused) {
+		h.mu.Unlock()
+		return 0, ErrInvalidState
+	}
+	if h.timerRem >= MaxTimerRemaining {
+		h.mu.Unlock()
+		return 0, fmt.Errorf("%w: timer is already at the %d-minute maximum", ErrInvalidState, MaxTimerRemaining/60)
+	}
+	if pr, ok := h.players[userID]; ok {
+		pr.online = true
+		pr.blurred = false
+	}
+	h.timerRem = min(h.timerRem+seconds, MaxTimerRemaining)
+	rem := h.timerRem
+	h.room.TimerRemaining = &rem
+	_ = h.db.UpdateRoomState(h.room.ID, h.room.State, h.room.CurrentQID, &rem)
+	msgs := h.buildPerClientStateLocked()
+	h.mu.Unlock()
+	deliverSSE(msgs)
+	return rem, nil
+}
+
 func (h *Hub) VoteOrAdvance(userID string, force bool, spacedRep bool) error {
 	h.mu.Lock()
 	if pr, ok := h.players[userID]; ok {
