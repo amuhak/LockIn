@@ -1971,36 +1971,97 @@ func (s *Server) handleUploadSource(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	shaHex := library.ComputeSHA256(data)
-	if existing, err := s.db.GetSourceBySHA256(roomID, shaHex); err == nil && existing != nil {
-		writeErrorJSON(w, r, http.StatusConflict, "duplicate file already uploaded to this room")
+	up := sourceIngest{
+		zipName:  cleanName,
+		roomID:   roomID,
+		role:     role,
+		user:     user,
+		roomMeta: roomMeta,
+		tag:      tag,
+	}
+
+	if library.IsZipName(cleanName) {
+		s.handleZipUpload(w, r, hub, up, data)
 		return
+	}
+
+	up.name = cleanName
+	up.data = data
+	up.clientPages = []byte(strings.TrimSpace(r.FormValue("extracted_pages")))
+	res, ierr := s.ingestSource(r.Context(), up)
+	if ierr != nil {
+		writeErrorJSON(w, r, ierr.status, ierr.msg)
+		return
+	}
+	if res.src.Approved {
+		s.notifyAndIndexApprovedSource(hub, roomID, roomMeta.BrainMode, res.src)
+	}
+	writeJSON(w, r, http.StatusCreated, res.dto)
+}
+
+// sourceIngest is one file to ingest into a room's library, with the uploader's context.
+type sourceIngest struct {
+	roomID      string
+	role        string
+	user        *db.User
+	roomMeta    db.Room
+	tag         string
+	name        string // already passed through library.SanitizeFilename
+	data        []byte
+	clientPages []byte // browser pdf.js extraction JSON, optional
+	zipName     string // archive filename (zip uploads only)
+}
+
+type ingestError struct {
+	status int
+	code   string // library.Skip* code when the failure is a per-file skip reason
+	msg    string
+}
+
+type ingestResult struct {
+	src db.SourceRow
+	dto sourceDTO
+}
+
+// ingestSource runs the duplicate check, hosted quota check, extraction, storage and DB insert for
+// one file. It is shared by single-file uploads and each entry of a .zip upload, so both obey
+// identical rules. Quota accounting reads live DB state, so entries ingested earlier count.
+// It does NOT notify/index the source: callers do that once the whole upload has succeeded.
+func (s *Server) ingestSource(ctx context.Context, in sourceIngest) (*ingestResult, *ingestError) {
+	data := in.data
+	if int64(len(data)) > library.MaxUploadBytes {
+		return nil, &ingestError{http.StatusRequestEntityTooLarge, library.SkipTooLarge, "file size exceeds 25 MiB limit"}
+	}
+
+	shaHex := library.ComputeSHA256(data)
+	if existing, err := s.db.GetSourceBySHA256(in.roomID, shaHex); err == nil && existing != nil {
+		return nil, &ingestError{http.StatusConflict, library.SkipDuplicate, "duplicate file already uploaded to this room"}
 	}
 
 	if s.opts.Hosted {
-		usedBytes, err := s.db.RoomStorageBytes(roomID)
+		usedBytes, err := s.db.RoomStorageBytes(in.roomID)
 		if err != nil {
-			writeErrorJSON(w, r, http.StatusInternalServerError, err.Error())
-			return
+			return nil, &ingestError{http.StatusInternalServerError, "", err.Error()}
 		}
 		if usedBytes+int64(len(data)) > library.MaxRoomQuotaBytes {
-			writeErrorJSON(w, r, http.StatusRequestEntityTooLarge, "room storage quota (100 MiB) exceeded")
-			return
+			return nil, &ingestError{http.StatusRequestEntityTooLarge, library.SkipOverQuota, "room storage quota (100 MiB) exceeded"}
 		}
 	}
 
-	extractedPagesRaw := strings.TrimSpace(r.FormValue("extracted_pages"))
 	extracted, err := library.ExtractAutoResult(
-		r.Context(),
-		cleanName,
-		tag,
+		ctx,
+		in.name,
+		in.tag,
 		data,
-		[]byte(extractedPagesRaw),
+		in.clientPages,
 		library.ExtractionConfig{ExtractorCmd: s.opts.ExtractorCmd},
 	)
 	if err != nil {
-		writeErrorJSON(w, r, http.StatusBadRequest, err.Error())
-		return
+		code := library.SkipExtractFailed
+		if strings.HasPrefix(err.Error(), "unsupported file type") {
+			code = library.SkipUnsupportedType
+		}
+		return nil, &ingestError{http.StatusBadRequest, code, err.Error()}
 	}
 
 	chunks := library.ChunkPages(extracted.Pages, library.DefaultChunkTargetChars)
@@ -2016,56 +2077,169 @@ func (s *Server) handleUploadSource(w http.ResponseWriter, r *http.Request) {
 
 	sourceID, err := generateSourceID()
 	if err != nil {
-		writeErrorJSON(w, r, http.StatusInternalServerError, err.Error())
-		return
+		return nil, &ingestError{http.StatusInternalServerError, "", err.Error()}
 	}
-	storagePath, err := s.libStore.SaveFile(roomID, sourceID, cleanName, data)
+	storagePath, err := s.libStore.SaveFile(in.roomID, sourceID, in.name, data)
 	if err != nil {
-		writeErrorJSON(w, r, http.StatusInternalServerError, err.Error())
-		return
+		return nil, &ingestError{http.StatusInternalServerError, "", err.Error()}
 	}
 
 	approved := true
-	if (roomMeta.BrainMode == "agent" || roomMeta.BrainMode == "hybrid") && role != "host" && !s.opts.AutoApproveUploads {
+	if (in.roomMeta.BrainMode == "agent" || in.roomMeta.BrainMode == "hybrid") && in.role != "host" && !s.opts.AutoApproveUploads {
 		approved = false
 	}
 
-	uploaderID := user.ID
+	uploaderID := in.user.ID
 	srcRow := &db.SourceRow{
 		ID:             sourceID,
-		RoomID:         roomID,
-		Filename:       cleanName,
-		Tag:            tag,
+		RoomID:         in.roomID,
+		Filename:       in.name,
+		Tag:            in.tag,
 		SHA256:         shaHex,
 		ByteSize:       int64(len(data)),
 		StoragePath:    storagePath,
 		Enabled:        true,
 		Approved:       approved,
 		UploadedBy:     &uploaderID,
-		UploadedByName: user.DisplayName,
+		UploadedByName: in.user.DisplayName,
 	}
 	if err := s.db.CreateSourceWithChunks(srcRow, dbChunks); err != nil {
 		_ = s.libStore.DeleteFile(storagePath)
 		if errors.Is(err, db.ErrConflict) {
-			writeErrorJSON(w, r, http.StatusConflict, "duplicate source conflict")
-			return
+			return nil, &ingestError{http.StatusConflict, library.SkipDuplicate, "duplicate source conflict"}
 		}
-		writeErrorJSON(w, r, http.StatusInternalServerError, err.Error())
-		return
+		return nil, &ingestError{http.StatusInternalServerError, "", err.Error()}
 	}
 
-	savedSrc, err := s.db.GetSource(roomID, sourceID)
+	savedSrc, err := s.db.GetSource(in.roomID, sourceID)
 	if err != nil {
 		savedSrc = srcRow
 	}
-	if savedSrc.Approved {
-		s.notifyAndIndexApprovedSource(hub, roomID, roomMeta.BrainMode, *savedSrc)
-	}
-
 	dto := toSourceDTO(*savedSrc, len(dbChunks))
 	dto.EmptyPagesSkipped = extracted.EmptyPagesSkipped
 	dto.Warnings = extracted.Warnings
-	writeJSON(w, r, http.StatusCreated, dto)
+	return &ingestResult{src: *savedSrc, dto: dto}, nil
+}
+
+// zipUploadResponse is the JSON summary of a .zip upload.
+type zipUploadResponse struct {
+	Archive      bool              `json:"archive"`
+	Filename     string            `json:"filename"`
+	Added        []zipAddedDTO     `json:"added"`
+	Skipped      []library.ZipSkip `json:"skipped"`
+	AddedCount   int               `json:"added_count"`
+	SkippedCount int               `json:"skipped_count"`
+}
+
+// zipAddedDTO is a source created from a zip entry; Entry is the entry's path inside the archive.
+type zipAddedDTO struct {
+	sourceDTO
+	Entry string `json:"entry"`
+}
+
+// zipSlots bounds concurrent zip unpacking server-wide (each holds up to ~2x25 MiB in memory).
+var zipSlots = make(chan struct{}, 2)
+
+// handleZipUpload unpacks an uploaded .zip and ingests each entry through ingestSource.
+//
+// Atomicity: entries are ingested one at a time, each committed on its own with live quota
+// accounting. Per-entry problems (unsupported, duplicate, over quota, too large, encrypted,
+// nested, unsafe path...) only skip that entry. If a HARD limit trips (entry count, whole-zip
+// decompressed ceiling, compression ratio, corrupt/lying entry, timeout) the zip is rolled back:
+// every source this zip already added is deleted (DB rows, chunks and files) and nothing is
+// announced or indexed, so quota accounting returns to its pre-upload state.
+func (s *Server) handleZipUpload(w http.ResponseWriter, r *http.Request, hub *room.Hub, up sourceIngest, zipData []byte) {
+	select {
+	case zipSlots <- struct{}{}:
+		defer func() { <-zipSlots }()
+	default:
+		writeErrorJSON(w, r, http.StatusTooManyRequests, "the server is busy unpacking other zip files; retry shortly")
+		return
+	}
+
+	ctx, cancel := context.WithTimeout(r.Context(), library.BulkZipTimeout)
+	defer cancel()
+
+	var added []db.SourceRow
+	var dtos []zipAddedDTO
+
+	entryCap := func() library.EntryCap {
+		c := library.EntryCap{Max: library.MaxUploadBytes, Code: library.SkipTooLarge}
+		if s.opts.Hosted {
+			used, err := s.db.RoomStorageBytes(up.roomID)
+			if err == nil {
+				if remaining := library.MaxRoomQuotaBytes - used; remaining < c.Max {
+					c = library.EntryCap{Max: remaining, Code: library.SkipOverQuota}
+				}
+			}
+		}
+		return c
+	}
+
+	skipped, err := library.WalkZip(ctx, zipData, library.ZipLimits{}, entryCap,
+		func(displayName, baseName string, data []byte) error {
+			in := up
+			in.name = baseName
+			in.data = data
+			res, ierr := s.ingestSource(ctx, in)
+			if ierr != nil {
+				if ierr.code == "" {
+					return errors.New(ierr.msg) // storage/DB failure: abort and roll back
+				}
+				reason := ierr.msg
+				if ierr.code == library.SkipExtractFailed && strings.EqualFold(filepath.Ext(baseName), ".pdf") && strings.TrimSpace(s.opts.ExtractorCmd) == "" {
+					reason = "PDFs inside a zip cannot be text-extracted; upload PDFs directly"
+				}
+				return &library.SkipError{Code: ierr.code, Reason: reason}
+			}
+			added = append(added, res.src)
+			dtos = append(dtos, zipAddedDTO{sourceDTO: res.dto, Entry: displayName})
+			return nil
+		})
+	if err != nil {
+		for _, src := range added {
+			if derr := s.db.DeleteSource(up.roomID, src.ID); derr != nil {
+				log.Printf("grind: zip rollback: delete source %s in room %s: %v", src.ID, up.roomID, derr)
+			}
+			_ = s.libStore.DeleteFile(src.StoragePath)
+		}
+		status := http.StatusInternalServerError
+		var zerr *library.ZipError
+		if errors.As(err, &zerr) {
+			switch zerr.Kind {
+			case library.ZipCorrupt:
+				status = http.StatusBadRequest
+			case library.ZipTimeout:
+				status = http.StatusRequestTimeout
+			default:
+				status = http.StatusRequestEntityTooLarge
+			}
+			writeErrorJSON(w, r, status, zerr.Msg+"; nothing from this zip was added")
+			return
+		}
+		writeErrorJSON(w, r, status, err.Error()+"; nothing from this zip was added")
+		return
+	}
+
+	for _, src := range added {
+		if src.Approved {
+			s.notifyAndIndexApprovedSource(hub, up.roomID, up.roomMeta.BrainMode, src)
+		}
+	}
+	if dtos == nil {
+		dtos = []zipAddedDTO{}
+	}
+	if skipped == nil {
+		skipped = []library.ZipSkip{}
+	}
+	writeJSON(w, r, http.StatusCreated, zipUploadResponse{
+		Archive:      true,
+		Filename:     up.zipName,
+		Added:        dtos,
+		Skipped:      skipped,
+		AddedCount:   len(dtos),
+		SkippedCount: len(skipped),
+	})
 }
 
 func (s *Server) handlePatchSource(w http.ResponseWriter, r *http.Request) {
