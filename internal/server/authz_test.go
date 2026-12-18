@@ -84,19 +84,15 @@ func newHostedRoom(t *testing.T, srv *Server, ts *httptest.Server, owner *http.C
 		t.Fatalf("create room failed: %d %s", rCreate.StatusCode, string(rawCreate))
 	}
 	var rm struct {
-		ID string `json:"id"`
+		ID         string `json:"id"`
+		AgentToken string `json:"agent_token"`
 	}
 	_ = json.Unmarshal(rawCreate, &rm)
 	base := ts.URL + "/api/r/" + rm.ID
-	_, rawMeta := doReq(t, owner, "GET", base+"/meta", nil, nil)
-	var meta struct {
-		AgentToken string `json:"agent_token"`
+	if rm.AgentToken == "" {
+		t.Fatalf("create response missing one-time agent_token")
 	}
-	_ = json.Unmarshal(rawMeta, &meta)
-	if meta.AgentToken == "" {
-		t.Fatalf("owner missing agent token")
-	}
-	return hostedRoomFixture{srv: srv, ts: ts, owner: owner, roomID: rm.ID, roomBase: base, token: meta.AgentToken}
+	return hostedRoomFixture{srv: srv, ts: ts, owner: owner, roomID: rm.ID, roomBase: base, token: rm.AgentToken}
 }
 
 func registerAccount(t *testing.T, ts *httptest.Server, username string) *http.Client {
@@ -157,7 +153,9 @@ func TestHostedGuestRoleAndRoomMembership(t *testing.T) {
 		}
 	}
 	_, rawSnap := doReq(t, owner, "GET", roomB.roomBase+"/snapshot", nil, nil)
-	if !strings.Contains(string(rawSnap), `"state":"ACTIVE"`) {
+	// The owner has not opened room B (absent at creation), so Q1 waits PAUSED; a non-member
+	// must not have revealed, skipped or advanced it.
+	if !strings.Contains(string(rawSnap), `"state":"PAUSED"`) || !strings.Contains(string(rawSnap), `"seq_num":1`) {
 		t.Fatalf("room B state changed by non-member: %s", string(rawSnap))
 	}
 }

@@ -47,6 +47,9 @@ type Session struct {
 	UserID    string
 	ExpiresAt int64
 	CreatedAt int64
+	// RoomScope, when non-empty, restricts the session to /api/r/{RoomScope}/*
+	// (a device paired into one room). Empty means a full account/device session.
+	RoomScope string
 }
 
 // RoomMember represents a user's durable membership in a room.
@@ -681,6 +684,16 @@ type rowScanner interface {
 	Scan(dest ...any) error
 }
 
+// scopedScanner appends a trailing session room_scope column to a user row scan.
+type scopedScanner struct {
+	row   rowScanner
+	scope *string
+}
+
+func (s scopedScanner) Scan(dest ...any) error {
+	return s.row.Scan(append(dest, s.scope)...)
+}
+
 func scanUser(s rowScanner) (*User, error) {
 	var u User
 	var username, passwordHash sql.NullString
@@ -803,13 +816,18 @@ func (d *DB) FindUserByNameInRoom(roomID, displayName string) (*User, error) {
 	return u, nil
 }
 
-// CreateSession stores a hashed device or auth session token.
+// CreateSession stores a hashed device or auth session token (full, unscoped).
 func (d *DB) CreateSession(tokenHash, userID string, expiresAt int64) error {
+	return d.CreateScopedSession(tokenHash, userID, "", expiresAt)
+}
+
+// CreateScopedSession stores a session limited to roomScope ("" = unscoped).
+func (d *DB) CreateScopedSession(tokenHash, userID, roomScope string, expiresAt int64) error {
 	now := time.Now().Unix()
 	_, err := d.sql.Exec(`
-		INSERT INTO sessions (token_hash, user_id, expires_at, created_at)
-		VALUES (?, ?, ?, ?)`,
-		tokenHash, userID, expiresAt, now,
+		INSERT INTO sessions (token_hash, user_id, expires_at, created_at, room_scope)
+		VALUES (?, ?, ?, ?, ?)`,
+		tokenHash, userID, expiresAt, now, roomScope,
 	)
 	if err != nil {
 		return fmt.Errorf("db.CreateSession: %w", err)
@@ -819,23 +837,31 @@ func (d *DB) CreateSession(tokenHash, userID string, expiresAt int64) error {
 
 // GetUserBySessionHash resolves an unexpired session token hash to its user.
 func (d *DB) GetUserBySessionHash(tokenHash string, nowUnix int64) (*User, error) {
+	u, _, err := d.GetUserAndScopeBySessionHash(tokenHash, nowUnix)
+	return u, err
+}
+
+// GetUserAndScopeBySessionHash resolves an unexpired session to its user and room scope.
+func (d *DB) GetUserAndScopeBySessionHash(tokenHash string, nowUnix int64) (*User, string, error) {
+	var scope string
 	row := d.sql.QueryRow(`
-		SELECT u.id, u.username, u.display_name, u.password_hash, u.is_guest, u.created_at
+		SELECT u.id, u.username, u.display_name, u.password_hash, u.is_guest, u.created_at, s.room_scope
 		FROM sessions s
 		JOIN users u ON u.id = s.user_id
 		WHERE s.token_hash = ? AND s.expires_at > ?`,
 		tokenHash, nowUnix,
 	)
-	u, err := scanUser(row)
+	u, err := scanUser(scopedScanner{row: row, scope: &scope})
 	if err != nil {
-		return nil, fmt.Errorf("db.GetUserBySessionHash: %w", err)
+		return nil, "", fmt.Errorf("db.GetUserBySessionHash: %w", err)
 	}
-	return u, nil
+	return u, scope, nil
 }
 
-// RebindSessionUser reassigns an existing session token hash to newUserID (used for device pairing).
-func (d *DB) RebindSessionUser(tokenHash, newUserID string) error {
-	res, err := d.sql.Exec(`UPDATE sessions SET user_id = ? WHERE token_hash = ?`, newUserID, tokenHash)
+// RebindSessionUser reassigns an existing session token hash to newUserID, limited to
+// roomScope ("" = unscoped). Used for device pairing.
+func (d *DB) RebindSessionUser(tokenHash, newUserID, roomScope string) error {
+	res, err := d.sql.Exec(`UPDATE sessions SET user_id = ?, room_scope = ? WHERE token_hash = ?`, newUserID, roomScope, tokenHash)
 	if err != nil {
 		return fmt.Errorf("db.RebindSessionUser: %w", err)
 	}
@@ -1261,8 +1287,20 @@ func (d *DB) UpsertSubmission(sub *SubmissionInput) error {
 	if sub == nil {
 		return errors.New("db.UpsertSubmission: input is nil")
 	}
+	if err := upsertSubmissionExec(d.sql, sub); err != nil {
+		return fmt.Errorf("db.UpsertSubmission: %w", err)
+	}
+	return nil
+}
+
+// sqlExecer is satisfied by *sql.DB and *sql.Tx.
+type sqlExecer interface {
+	Exec(query string, args ...any) (sql.Result, error)
+}
+
+func upsertSubmissionExec(x sqlExecer, sub *SubmissionInput) error {
 	now := time.Now().Unix()
-	_, err := d.sql.Exec(`
+	_, err := x.Exec(`
 		INSERT INTO submissions (
 			question_id, user_id, answer_json, is_locked_in, score, feedback, submitted_at
 		) VALUES (?, ?, ?, ?, ?, ?, ?)
@@ -1275,10 +1313,7 @@ func (d *DB) UpsertSubmission(sub *SubmissionInput) error {
 		sub.QuestionID, sub.UserID, sub.AnswerJSON, boolToInt(sub.IsLockedIn),
 		nullFloat64Ptr(sub.Score), nullStrPtr(sub.Feedback), now,
 	)
-	if err != nil {
-		return fmt.Errorf("db.UpsertSubmission: %w", err)
-	}
-	return nil
+	return err
 }
 
 // ListSubmissionsForQuestion returns all submissions for a question ordered by submission time.
@@ -1649,33 +1684,79 @@ func upsertUserSkillMasteryTx(
 
 // UpdateUserSkillMastery updates EMA mastery (alpha=0.25, m0=0.30) and difficulty hysteresis (1..5).
 func (d *DB) UpdateUserSkillMastery(userID, roomID, skillKey string, score float64, missNote string) error {
-	score = clampScore(score)
-	now := time.Now().Unix()
-
 	err := d.withTx(func(tx *sql.Tx) error {
-		st := initialMasteryState()
-		var prevMissNote sql.NullString
-
-		err := tx.QueryRow(`
-			SELECT mastery, difficulty, consec_high, consec_low, attempts, last_miss_note
-			FROM user_skill_mastery
-			WHERE user_id = ? AND room_id = ? AND skill_key = ?`,
-			userID, roomID, skillKey,
-		).Scan(&st.mastery, &st.difficulty, &st.consecHigh, &st.consecLow, &st.attempts, &prevMissNote)
-		if err != nil && !errors.Is(err, sql.ErrNoRows) {
-			return err
-		}
-
-		st = stepMasteryState(st, score)
-		noteToStore := prevMissNote
-		if missNote != "" {
-			noteToStore = sql.NullString{String: missNote, Valid: true}
-		}
-
-		return upsertUserSkillMasteryTx(tx, userID, roomID, skillKey, st, noteToStore, now)
+		return stepUserSkillMasteryTx(tx, userID, roomID, skillKey, score, missNote)
 	})
 	if err != nil {
 		return fmt.Errorf("db.UpdateUserSkillMastery: %w", err)
+	}
+	return nil
+}
+
+func stepUserSkillMasteryTx(tx *sql.Tx, userID, roomID, skillKey string, score float64, missNote string) error {
+	score = clampScore(score)
+	now := time.Now().Unix()
+
+	st := initialMasteryState()
+	var prevMissNote sql.NullString
+
+	err := tx.QueryRow(`
+		SELECT mastery, difficulty, consec_high, consec_low, attempts, last_miss_note
+		FROM user_skill_mastery
+		WHERE user_id = ? AND room_id = ? AND skill_key = ?`,
+		userID, roomID, skillKey,
+	).Scan(&st.mastery, &st.difficulty, &st.consecHigh, &st.consecLow, &st.attempts, &prevMissNote)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return err
+	}
+
+	st = stepMasteryState(st, score)
+	noteToStore := prevMissNote
+	if missNote != "" {
+		noteToStore = sql.NullString{String: missNote, Valid: true}
+	}
+
+	return upsertUserSkillMasteryTx(tx, userID, roomID, skillKey, st, noteToStore, now)
+}
+
+// RevealGrade is one scored submission to persist at reveal time.
+type RevealGrade struct {
+	UserID     string
+	AnswerJSON string
+	IsLockedIn bool
+	Score      float64
+	Feedback   string
+	MissNote   string // stored as last_miss_note when non-empty
+}
+
+// ApplyRevealGrades stores the score/feedback of every submission for questionID and steps each
+// player's skill mastery once, all in a single transaction (one commit/fsync instead of two
+// per player). On any error nothing is applied.
+func (d *DB) ApplyRevealGrades(roomID, skillKey string, questionID int64, grades []RevealGrade) error {
+	if len(grades) == 0 {
+		return nil
+	}
+	err := d.withTx(func(tx *sql.Tx) error {
+		for _, g := range grades {
+			sc, fb := g.Score, g.Feedback
+			if err := upsertSubmissionExec(tx, &SubmissionInput{
+				QuestionID: questionID,
+				UserID:     g.UserID,
+				AnswerJSON: g.AnswerJSON,
+				IsLockedIn: g.IsLockedIn,
+				Score:      &sc,
+				Feedback:   &fb,
+			}); err != nil {
+				return err
+			}
+			if err := stepUserSkillMasteryTx(tx, g.UserID, roomID, skillKey, g.Score, g.MissNote); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		return fmt.Errorf("db.ApplyRevealGrades: %w", err)
 	}
 	return nil
 }

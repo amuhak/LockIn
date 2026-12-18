@@ -1100,6 +1100,18 @@ func (h *Hub) hasHostLocked() bool {
 // JoinAccount joins an authenticated (--hosted) user to the room using their durable user ID
 // and persisted role ("host", "player", or "guest").
 func (h *Hub) JoinAccount(user *db.User, role string) (*UserView, error) {
+	return h.joinAccount(user, role, true)
+}
+
+// AddMemberAbsent registers an account's durable membership and role like JoinAccount but does
+// not mark it present: it counts as idle until its first join, SSE stream or presence ping.
+// Room creation uses it so the owner's HTTP create call does not start Q1's timer before the
+// owner has actually opened the room.
+func (h *Hub) AddMemberAbsent(user *db.User, role string) (*UserView, error) {
+	return h.joinAccount(user, role, false)
+}
+
+func (h *Hub) joinAccount(user *db.User, role string, present bool) (*UserView, error) {
 	if user == nil || strings.TrimSpace(user.ID) == "" {
 		return nil, fmt.Errorf("%w: user is required", ErrBadInput)
 	}
@@ -1144,15 +1156,19 @@ func (h *Hub) JoinAccount(user *db.User, role string) (*UserView, error) {
 	}
 	pr := h.ensurePlayerLocked(user.ID, user.DisplayName, cleanRole)
 	pr.guestUser = user.IsGuest
-	pr.online = true
-	pr.blurred = false
+	if present {
+		pr.online = true
+		pr.blurred = false
+	}
 	h.dbCacheValid = false
 	h.maybeResumeFromPausedLocked()
 	msgs := h.buildPerClientStateLocked()
 	h.mu.Unlock()
 
 	deliverSSE(msgs)
-	h.emitUserActivity()
+	if present {
+		h.emitUserActivity()
+	}
 	return &UserView{ID: user.ID, DisplayName: user.DisplayName, Role: cleanRole}, nil
 }
 
@@ -1594,29 +1610,26 @@ func (h *Hub) revealCurrentLocked() error {
 
 	if h.currentPay.Type == "short_answer" {
 		nonEmpty := 0
+		var misses []db.RevealGrade
+		missNote := fmt.Sprintf("missed '%s'", h.currentRow.Title)
 		for _, sub := range subs {
 			var ans question.AnswerSubmission
 			_ = json.Unmarshal([]byte(sub.AnswerJSON), &ans)
 			if strings.TrimSpace(ans.Text) == "" {
-				sc := 0.0
-				fb := "No answer submitted"
-				if err := h.db.UpsertSubmission(&db.SubmissionInput{
-					QuestionID: qID,
+				misses = append(misses, db.RevealGrade{
 					UserID:     sub.UserID,
 					AnswerJSON: sub.AnswerJSON,
 					IsLockedIn: sub.IsLockedIn,
-					Score:      &sc,
-					Feedback:   &fb,
-				}); err != nil {
-					return err
-				}
-				missNote := fmt.Sprintf("missed '%s'", h.currentRow.Title)
-				if err := h.db.UpdateUserSkillMastery(sub.UserID, h.cfg.RoomID, h.currentRow.SkillKey, sc, missNote); err != nil {
-					return err
-				}
+					Score:      0,
+					Feedback:   "No answer submitted",
+					MissNote:   missNote,
+				})
 			} else {
 				nonEmpty++
 			}
+		}
+		if err := h.db.ApplyRevealGrades(h.cfg.RoomID, h.currentRow.SkillKey, qID, misses); err != nil {
+			return err
 		}
 
 		if question.NeedsAsyncGrading(h.currentPay) && nonEmpty > 0 {
@@ -1636,33 +1649,30 @@ func (h *Hub) revealCurrentLocked() error {
 		return h.finalizeRevealLocked(qID)
 	}
 
-	// Deterministic grading for single, multiple, numeric, and ordering.
+	// Deterministic grading for single, multiple, numeric, and ordering. All writes go in one
+	// transaction: per-player commits (each an fsync) made a 1000-player reveal take ~1s.
+	grades := make([]db.RevealGrade, 0, len(subs))
 	for _, sub := range subs {
 		score, feedback, gErr := question.Grade(h.currentPay, []byte(sub.AnswerJSON))
 		if gErr != nil {
 			score = 0
 			feedback = gErr.Error()
 		}
-		sc := score
-		fb := feedback
-		if err := h.db.UpsertSubmission(&db.SubmissionInput{
-			QuestionID: qID,
-			UserID:     sub.UserID,
-			AnswerJSON: sub.AnswerJSON,
-			IsLockedIn: sub.IsLockedIn,
-			Score:      &sc,
-			Feedback:   &fb,
-		}); err != nil {
-			return err
-		}
-
 		missNote := ""
 		if score < 1.0 {
 			missNote = fmt.Sprintf("missed '%s'", h.currentRow.Title)
 		}
-		if err := h.db.UpdateUserSkillMastery(sub.UserID, h.cfg.RoomID, h.currentRow.SkillKey, score, missNote); err != nil {
-			return err
-		}
+		grades = append(grades, db.RevealGrade{
+			UserID:     sub.UserID,
+			AnswerJSON: sub.AnswerJSON,
+			IsLockedIn: sub.IsLockedIn,
+			Score:      score,
+			Feedback:   feedback,
+			MissNote:   missNote,
+		})
+	}
+	if err := h.db.ApplyRevealGrades(h.cfg.RoomID, h.currentRow.SkillKey, qID, grades); err != nil {
+		return err
 	}
 
 	return h.finalizeRevealLocked(qID)
@@ -1784,10 +1794,16 @@ func (h *Hub) SubmitGrades(qID int64, grades []GradeSubmissionInput) error {
 
 	// Late agent grades must not override (or double-count mastery on top of) a learner's self-grade.
 	selfGraded := make(map[string]bool)
+	// hadScore tracks submissions that already carry a score (from the reveal, an earlier grade
+	// call, or earlier in this one): re-grading them must replace, not stack on, the old mastery step.
+	hadScore := make(map[string]bool)
 	if subs, err := h.db.ListSubmissionsForQuestion(qID); err == nil {
 		for _, sub := range subs {
-			if sub.Score != nil && sub.Feedback != nil && *sub.Feedback == selfGradedFeedback {
-				selfGraded[sub.UserID] = true
+			if sub.Score != nil {
+				hadScore[sub.UserID] = true
+				if sub.Feedback != nil && *sub.Feedback == selfGradedFeedback {
+					selfGraded[sub.UserID] = true
+				}
 			}
 		}
 	}
@@ -1805,14 +1821,24 @@ func (h *Hub) SubmitGrades(qID int64, grades []GradeSubmissionInput) error {
 			}
 			return err
 		}
-		missNote := ""
-		if g.Score < 1.0 {
-			missNote = fmt.Sprintf("missed '%s'", qRow.Title)
+		if hadScore[uid] {
+			// Idempotent re-grade (#29): recompute mastery from the stored scores instead of
+			// applying a second EMA step for the same submission.
+			if err := h.db.RebuildUserSkillMastery(uid, h.cfg.RoomID, qRow.SkillKey); err != nil {
+				h.mu.Unlock()
+				return err
+			}
+		} else {
+			missNote := ""
+			if g.Score < 1.0 {
+				missNote = fmt.Sprintf("missed '%s'", qRow.Title)
+			}
+			if err := h.db.UpdateUserSkillMastery(uid, h.cfg.RoomID, qRow.SkillKey, g.Score, missNote); err != nil {
+				h.mu.Unlock()
+				return err
+			}
 		}
-		if err := h.db.UpdateUserSkillMastery(uid, h.cfg.RoomID, qRow.SkillKey, g.Score, missNote); err != nil {
-			h.mu.Unlock()
-			return err
-		}
+		hadScore[uid] = true
 		h.updateReviewScheduleLocked(qID, seq, qRow.IsSpacedReplay, qRow.SourceQuestionID, g.Score)
 	}
 
@@ -1934,6 +1960,38 @@ func (h *Hub) SubmitSelfGrade(userID string, qID int64, score float64) error {
 }
 
 // VoteOrAdvance handles Vote Next, Force Next, and Spaced-Rep Replay actions.
+// MaxTimerRemaining caps how far AddTime can push the current question's clock.
+const MaxTimerRemaining = 10 * 60
+
+// AddTime extends the current question's timer by seconds (ACTIVE or PAUSED only), capped at
+// MaxTimerRemaining. It returns the new remaining time.
+func (h *Hub) AddTime(userID string, seconds int) (int, error) {
+	if seconds < 1 || seconds > 120 {
+		return 0, fmt.Errorf("%w: seconds must be 1..120", ErrBadInput)
+	}
+	h.mu.Lock()
+	if h.currentRow == nil || !h.hasTimer || (h.room.State != StateActive && h.room.State != StatePaused) {
+		h.mu.Unlock()
+		return 0, ErrInvalidState
+	}
+	if h.timerRem >= MaxTimerRemaining {
+		h.mu.Unlock()
+		return 0, fmt.Errorf("%w: timer is already at the %d-minute maximum", ErrInvalidState, MaxTimerRemaining/60)
+	}
+	if pr, ok := h.players[userID]; ok {
+		pr.online = true
+		pr.blurred = false
+	}
+	h.timerRem = min(h.timerRem+seconds, MaxTimerRemaining)
+	rem := h.timerRem
+	h.room.TimerRemaining = &rem
+	_ = h.db.UpdateRoomState(h.room.ID, h.room.State, h.room.CurrentQID, &rem)
+	msgs := h.buildPerClientStateLocked()
+	h.mu.Unlock()
+	deliverSSE(msgs)
+	return rem, nil
+}
+
 func (h *Hub) VoteOrAdvance(userID string, force bool, spacedRep bool) error {
 	h.mu.Lock()
 	if pr, ok := h.players[userID]; ok {
@@ -2310,7 +2368,7 @@ func (h *Hub) PostAgentReply(qID int64, senderName, content string) (*db.Clarify
 		return nil, fmt.Errorf("%w: reply content cannot be empty", ErrBadInput)
 	}
 	if strings.TrimSpace(senderName) == "" {
-		senderName = "GRIND AI"
+		senderName = "LOCKIN AI"
 	}
 
 	h.mu.Lock()

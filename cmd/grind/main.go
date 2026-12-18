@@ -12,6 +12,7 @@ import (
 	"io"
 	"io/fs"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"os"
 	"os/signal"
@@ -90,7 +91,7 @@ func main() {
 }
 
 func printUsage() {
-	fmt.Fprintf(os.Stderr, `Grind v%s — Single-Binary Adaptive Multiplayer Study Server
+	fmt.Fprintf(os.Stderr, `LockIn v%s — Single-Binary Adaptive Multiplayer Study Server
 
 Usage:
   grind serve      Start local or hosted multiplayer study server & LLM/agent bridge
@@ -101,8 +102,8 @@ Usage:
   grind reply      Post an Ask Why / Dispute reply to /reply
   grind grade      Submit rubric grades for a GRADING short_answer question to /grade
   grind regrade    Submit an audited question revision patch to /regrade
-  grind mcp        Run stdio JSON-RPC 2.0 MCP server for a Grind room
-  grind bench      Benchmark an OpenAI-compatible LLM against Grind validation + verifier
+  grind mcp        Run stdio JSON-RPC 2.0 MCP server for a LockIn room
+  grind bench      Benchmark an OpenAI-compatible LLM against LockIn validation + verifier
   grind export     Export misses or replay pack (from --url or offline --db)
   grind import     Import a .grind.json replay pack into a room via /import
   grind version    Print binary version
@@ -135,8 +136,13 @@ type serveConfig struct {
 	VerifierAPIKey     string
 	VerifierModel      string
 	LLMMaxConcurrency  int
-	MaxPlayers         int // per-room member cap; 0 = unlimited
-	JoinRateLimit      int // new-member joins per minute per client IP; 0 = unlimited
+	MaxPlayers         int           // per-room member cap; 0 = unlimited
+	NoTrustProxy       bool          // ignore X-Forwarded-For from loopback peers (rate-limit IPs)
+	TrustedProxies     string        // comma-separated CIDRs/IPs whose X-Forwarded-For is also trusted
+	JoinRateLimit      int           // new-member joins per minute per client IP; 0 = unlimited
+	ClarifyTimeout     time.Duration // unanswered Ask Why hold; 0 = room default (60s)
+	DisconnectGrace    time.Duration // dropped stream counts as idle after this; 0 = default (15s); <0 disables
+	LongQuestionGrace  time.Duration // extra blur grace on numeric/short_answer; 0 = default (60s); <0 disables
 }
 
 func parseServeConfig(args []string, getenv func(string) string) (*serveConfig, error) {
@@ -173,6 +179,22 @@ func parseServeConfig(args []string, getenv func(string) string) (*serveConfig, 
 	if err != nil {
 		return nil, err
 	}
+	defNoTrustProxy, err := envBool(getenv, "GRIND_NO_TRUST_PROXY", false)
+	if err != nil {
+		return nil, err
+	}
+	defClarify, err := envDuration(getenv, "GRIND_CLARIFY_TIMEOUT", 0)
+	if err != nil {
+		return nil, err
+	}
+	defDisconnect, err := envDuration(getenv, "GRIND_DISCONNECT_GRACE", 0)
+	if err != nil {
+		return nil, err
+	}
+	defLongQuestion, err := envDuration(getenv, "GRIND_LONG_QUESTION_GRACE", 0)
+	if err != nil {
+		return nil, err
+	}
 
 	envDB := strings.TrimSpace(getenv("GRIND_DB"))
 	envUploads := strings.TrimSpace(getenv("GRIND_UPLOADS_DIR"))
@@ -186,7 +208,7 @@ func parseServeConfig(args []string, getenv func(string) string) (*serveConfig, 
 	fsFlags.StringVar(&cfg.DBPath, "db", envDB, "SQLite database file path (env: GRIND_DB)")
 	fsFlags.StringVar(&cfg.UploadsDir, "uploads-dir", envUploads, "Room library uploads directory (env: GRIND_UPLOADS_DIR)")
 	fsFlags.StringVar(&cfg.RoomID, "room", envStr(getenv, "GRIND_ROOM", "default"), "Default room ID in local mode (env: GRIND_ROOM)")
-	fsFlags.StringVar(&cfg.Title, "title", envStr(getenv, "GRIND_TITLE", "Grind Study Room"), "Default room display title (env: GRIND_TITLE)")
+	fsFlags.StringVar(&cfg.Title, "title", envStr(getenv, "GRIND_TITLE", "LockIn Study Room"), "Default room display title (env: GRIND_TITLE)")
 	fsFlags.StringVar(&cfg.RoomToken, "room-token", envStr(getenv, "GRIND_ROOM_TOKEN", ""), "Override room agent bearer token (env: GRIND_ROOM_TOKEN)")
 	fsFlags.BoolVar(&cfg.Hosted, "hosted", defHosted, "Enable hosted multi-room account mode (env: GRIND_HOSTED)")
 	fsFlags.StringVar(&cfg.InviteCode, "invite-code", envStr(getenv, "GRIND_INVITE_CODE", ""), "Optional invite code required for registration in hosted mode (env: GRIND_INVITE_CODE)")
@@ -205,6 +227,11 @@ func parseServeConfig(args []string, getenv func(string) string) (*serveConfig, 
 	fsFlags.IntVar(&cfg.LLMMaxConcurrency, "llm-max-concurrency", defLLMConcurrency, "Max concurrent outbound LLM requests across rooms (env: GRIND_LLM_MAX_CONCURRENCY)")
 	fsFlags.IntVar(&cfg.MaxPlayers, "max-players", defMaxPlayers, "Max players per room, 0 = unlimited (env: GRIND_MAX_PLAYERS)")
 	fsFlags.IntVar(&cfg.JoinRateLimit, "join-rate-limit", defJoinRate, "Max new joins per minute per client IP, 0 = unlimited (env: GRIND_JOIN_RATE_LIMIT)")
+	fsFlags.BoolVar(&cfg.NoTrustProxy, "no-trust-proxy", defNoTrustProxy, "Do not trust X-Forwarded-For from loopback proxies when rate-limiting by IP (env: GRIND_NO_TRUST_PROXY)")
+	fsFlags.StringVar(&cfg.TrustedProxies, "trusted-proxies", envStr(getenv, "GRIND_TRUSTED_PROXIES", ""), "Comma-separated CIDRs/IPs (besides loopback) whose X-Forwarded-For is trusted for rate limits, e.g. a Docker network (env: GRIND_TRUSTED_PROXIES)")
+	fsFlags.DurationVar(&cfg.ClarifyTimeout, "clarify-timeout", defClarify, "How long an unanswered Ask Why blocks vote-to-next, Go duration, 0 = default 60s (env: GRIND_CLARIFY_TIMEOUT)")
+	fsFlags.DurationVar(&cfg.DisconnectGrace, "disconnect-grace", defDisconnect, "Dropped stream counts as idle only after this, Go duration, 0 = default 15s, <0 disables (env: GRIND_DISCONNECT_GRACE)")
+	fsFlags.DurationVar(&cfg.LongQuestionGrace, "long-question-grace", defLongQuestion, "Extra blur grace on numeric/short_answer while active, Go duration, 0 = default 60s, <0 disables (env: GRIND_LONG_QUESTION_GRACE)")
 
 	if err := fsFlags.Parse(args); err != nil {
 		return nil, err
@@ -225,10 +252,13 @@ func parseServeConfig(args []string, getenv func(string) string) (*serveConfig, 
 	}
 	cfg.Title = strings.TrimSpace(cfg.Title)
 	if cfg.Title == "" {
-		cfg.Title = "Grind Study Room"
+		cfg.Title = "LockIn Study Room"
 	}
 	cfg.RoomToken = strings.TrimSpace(cfg.RoomToken)
 	cfg.InviteCode = strings.TrimSpace(cfg.InviteCode)
+	if _, err := parseTrustedProxies(cfg.TrustedProxies); err != nil {
+		return nil, err
+	}
 	cfg.BrainMode = strings.ToLower(strings.TrimSpace(cfg.BrainMode))
 	cfg.TargetPolicy = strings.ToLower(strings.TrimSpace(cfg.TargetPolicy))
 	cfg.UIDir = strings.TrimSpace(cfg.UIDir)
@@ -284,6 +314,9 @@ func parseServeConfig(args []string, getenv func(string) string) (*serveConfig, 
 	if cfg.JoinRateLimit < 0 {
 		return nil, fmt.Errorf("--join-rate-limit must be >= 0, got %d", cfg.JoinRateLimit)
 	}
+	if cfg.ClarifyTimeout < 0 {
+		return nil, fmt.Errorf("--clarify-timeout must be >= 0, got %s", cfg.ClarifyTimeout)
+	}
 
 	return cfg, nil
 }
@@ -309,6 +342,18 @@ func envInt(getenv func(string) string, key string, fallback int) (int, error) {
 		return fallback, nil
 	}
 	v, err := strconv.Atoi(raw)
+	if err != nil {
+		return 0, fmt.Errorf("invalid %s=%q: %w", key, raw, err)
+	}
+	return v, nil
+}
+
+func envDuration(getenv func(string) string, key string, fallback time.Duration) (time.Duration, error) {
+	raw := strings.TrimSpace(getenv(key))
+	if raw == "" {
+		return fallback, nil
+	}
+	v, err := time.ParseDuration(raw)
 	if err != nil {
 		return 0, fmt.Errorf("invalid %s=%q: %w", key, raw, err)
 	}
@@ -379,10 +424,13 @@ func runServe(args []string) error {
 	defer llmEng.CloseAll()
 
 	mgr := room.NewManager(database, room.ManagerConfig{
-		TrustNames: cfg.TrustNames,
-		MaxPlayers: unlimitedIfZero(cfg.MaxPlayers),
-		OnHubOpen:  llmEng.StartRoom,
-		OnHubClose: llmEng.StopRoom,
+		TrustNames:        cfg.TrustNames,
+		MaxPlayers:        unlimitedIfZero(cfg.MaxPlayers),
+		ClarifyTimeout:    cfg.ClarifyTimeout,
+		DisconnectGrace:   cfg.DisconnectGrace,
+		LongQuestionGrace: cfg.LongQuestionGrace,
+		OnHubOpen:         llmEng.StartRoom,
+		OnHubClose:        llmEng.StopRoom,
 	})
 	defer mgr.CloseAll()
 
@@ -403,13 +451,15 @@ func runServe(args []string) error {
 			return fmt.Errorf("load default room: %w", err)
 		}
 	}
+	if err := scrubLegacyRoomTokens(database); err != nil {
+		return err
+	}
 
 	srv, err := server.NewMulti(database, authMgr, mgr, server.Options{
 		RoomID:             cfg.RoomID,
 		DefaultRoomID:      cfg.RoomID,
 		Manager:            mgr,
 		UIDir:              cfg.UIDir,
-		RawRoomToken:       rawToken,
 		TokenHash:          tokHash,
 		TrustNames:         cfg.TrustNames,
 		Hosted:             cfg.Hosted,
@@ -420,6 +470,8 @@ func runServe(args []string) error {
 		AutoApproveUploads: cfg.AutoApproveUploads,
 		Version:            version,
 		JoinRateLimit:      unlimitedIfZero(cfg.JoinRateLimit),
+		NoTrustProxy:       cfg.NoTrustProxy,
+		TrustedProxies:     mustParseTrustedProxies(cfg.TrustedProxies),
 	})
 	if err != nil {
 		return fmt.Errorf("init http server: %w", err)
@@ -527,14 +579,16 @@ func printServeBanner(cfg *serveConfig, rawToken string, hasLLM bool) {
 		verifierStatus = "using primary LLM"
 	}
 
-	fmt.Printf("GRIND v%s READY [%s]\n", version, modeLabel)
+	fmt.Printf("LOCKIN v%s READY [%s]\n", version, modeLabel)
 	fmt.Printf("  Web UI      : %s\n", baseURL)
 	fmt.Printf("  Healthz     : %s/healthz\n", baseURL)
 	fmt.Printf("  Agent Spec  : %s/agent.md\n", baseURL)
 	if !cfg.Hosted {
 		fmt.Printf("  Room URL    : %s/api/r/%s\n", baseURL, cfg.RoomID)
 		if rawToken != "" {
-			fmt.Printf("  Room Token  : %s\n", rawToken)
+			fmt.Printf("  Room Token  : %s  (shown once; stored hashed)\n", rawToken)
+		} else {
+			fmt.Printf("  Room Token  : (stored hashed; use COPY AGENT PROMPT in the UI to issue a new one)\n")
 		}
 		fmt.Printf("  Room Policy : brain=%s target=%s\n", cfg.BrainMode, cfg.TargetPolicy)
 	}
@@ -545,43 +599,56 @@ func printServeBanner(cfg *serveConfig, rawToken string, hasLLM bool) {
 	fmt.Printf("  Verifier    : %s\n\n", verifierStatus)
 
 	if !cfg.Hosted {
-		fmt.Println("=== COPY-PASTE CODING-AGENT PROMPT ===")
-		fmt.Println(agent.BuildAgentPrompt(baseURL, cfg.RoomID, rawToken))
-		fmt.Println("======================================")
+		if rawToken != "" {
+			fmt.Println("=== COPY-PASTE CODING-AGENT PROMPT ===")
+			fmt.Println(agent.BuildAgentPrompt(baseURL, cfg.RoomID, rawToken))
+			fmt.Println("======================================")
+		}
 	}
 }
 
-func resolveRoomToken(database *db.DB, roomID, override string) (string, string, error) {
-	settingKey := "room_token_" + roomID
+// resolveRoomToken returns the default room's agent token and its hash. Only the hash is
+// persisted (rooms.agent_token_hash), so rawToken is non-empty only when it is known right
+// now: freshly generated, passed via --room-token, or migrated from a legacy plaintext
+// row (shown one last time). Otherwise rawToken is "" and the stored hash is reused.
+func resolveRoomToken(database *db.DB, roomID, override string) (rawToken, hash string, err error) {
 	if override != "" {
-		hash := auth.HashToken(override)
-		_, _ = database.SQL().Exec(
-			`INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value`,
-			settingKey, override,
-		)
-		return override, hash, nil
+		return override, auth.HashToken(override), nil
 	}
 
-	var stored string
-	err := database.SQL().QueryRow(`SELECT value FROM settings WHERE key = ?`, settingKey).Scan(&stored)
-	if err == nil && stored != "" {
-		return stored, auth.HashToken(stored), nil
+	var legacy string
+	err = database.SQL().QueryRow(`SELECT value FROM settings WHERE key = ?`, legacyRoomTokenKey(roomID)).Scan(&legacy)
+	if err == nil && legacy != "" {
+		return legacy, auth.HashToken(legacy), nil
 	}
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
-		return "", "", fmt.Errorf("read stored token: %w", err)
+		return "", "", fmt.Errorf("read legacy token: %w", err)
+	}
+
+	rm, err := database.GetRoom(roomID)
+	if err == nil && rm.AgentTokenHash != nil && *rm.AgentTokenHash != "" {
+		return "", *rm.AgentTokenHash, nil
+	}
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return "", "", fmt.Errorf("read room: %w", err)
 	}
 
 	raw, hash, err := auth.GenerateRoomToken()
 	if err != nil {
 		return "", "", fmt.Errorf("generate token: %w", err)
 	}
-	if _, err := database.SQL().Exec(
-		`INSERT INTO settings (key, value) VALUES (?, ?)`,
-		settingKey, raw,
-	); err != nil {
-		return "", "", fmt.Errorf("persist room token: %w", err)
-	}
 	return raw, hash, nil
+}
+
+func legacyRoomTokenKey(roomID string) string { return "room_token_" + roomID }
+
+// scrubLegacyRoomTokens deletes plaintext agent tokens that older versions kept in the
+// settings table. The matching hashes already live in rooms.agent_token_hash.
+func scrubLegacyRoomTokens(database *db.DB) error {
+	if _, err := database.SQL().Exec(`DELETE FROM settings WHERE key LIKE 'room\_token\_%' ESCAPE '\'`); err != nil {
+		return fmt.Errorf("remove legacy plaintext room tokens: %w", err)
+	}
+	return nil
 }
 
 func runEjectUI(args []string) error {
@@ -745,7 +812,7 @@ func runReply(args []string) error {
 	roomURL := fsFlags.String("url", defaultRoomURL(), "Base room API URL")
 	token := fsFlags.String("token", os.Getenv("GRIND_ROOM_TOKEN"), "Room agent bearer token")
 	qID := fsFlags.Int64("q", 0, "Target question ID (optional; defaults to latest pending)")
-	sender := fsFlags.String("sender", "GRIND AI", "Sender display label")
+	sender := fsFlags.String("sender", "LOCKIN AI", "Sender display label")
 	if err := fsFlags.Parse(args); err != nil {
 		return err
 	}
@@ -958,7 +1025,7 @@ func runBenchWithWriter(args []string, getenv func(string) string, out io.Writer
 	if report.Turns > 0 {
 		passRate = float64(report.Accepted) * 100.0 / float64(report.Turns)
 	}
-	fmt.Fprintf(out, "GRIND BENCHMARK REPORT\n")
+	fmt.Fprintf(out, "LOCKIN BENCHMARK REPORT\n")
 	fmt.Fprintf(out, "  Model               : %s\n", report.Model)
 	fmt.Fprintf(out, "  Turns               : %d\n", report.Turns)
 	fmt.Fprintf(out, "  Accepted / Rejected : %d / %d (%.1f%%)\n", report.Accepted, report.Rejected, passRate)
@@ -1204,4 +1271,31 @@ func doAgentRequest(method, urlStr, token string, body []byte, timeout time.Dura
 		return resp.StatusCode, nil, err
 	}
 	return resp.StatusCode, respBody, nil
+}
+
+// parseTrustedProxies parses a comma-separated list of CIDRs or bare IPs.
+func parseTrustedProxies(raw string) ([]netip.Prefix, error) {
+	var out []netip.Prefix
+	for _, part := range strings.Split(raw, ",") {
+		part = strings.TrimSpace(part)
+		if part == "" {
+			continue
+		}
+		if p, err := netip.ParsePrefix(part); err == nil {
+			out = append(out, p.Masked())
+			continue
+		}
+		addr, err := netip.ParseAddr(part)
+		if err != nil {
+			return nil, fmt.Errorf("invalid --trusted-proxies entry %q: want a CIDR or IP", part)
+		}
+		out = append(out, netip.PrefixFrom(addr.Unmap(), addr.Unmap().BitLen()))
+	}
+	return out, nil
+}
+
+// mustParseTrustedProxies is for values already validated by parseServeConfig.
+func mustParseTrustedProxies(raw string) []netip.Prefix {
+	out, _ := parseTrustedProxies(raw)
+	return out
 }

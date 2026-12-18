@@ -20,6 +20,7 @@ import (
 	"mime"
 	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"os"
 	"path"
@@ -44,11 +45,13 @@ import (
 )
 
 const (
-	deviceSessionTTL  = 30 * 24 * time.Hour
-	maxPushBodyBytes  = 1 << 20 // 1 MiB
-	maxAPIBodyBytes   = 256 << 10
-	maxImportBytes    = 2 << 20 // 2 MiB
-	sseKeepalive      = 15 * time.Second
+	deviceSessionTTL = 30 * 24 * time.Hour
+	maxPushBodyBytes = 1 << 20 // 1 MiB
+	maxAPIBodyBytes  = 256 << 10
+	maxImportBytes   = 2 << 20 // 2 MiB
+	sseKeepalive     = 15 * time.Second
+	// maxAgentWaitSec caps the agent long-poll so it answers before proxies give up (Cloudflare: 100s).
+	maxAgentWaitSec   = 90
 	loginRateLimit    = 10 // attempts per minute, per client IP and per username
 	joinRateLimit     = 60 // new-member joins per minute, per client IP
 	registerRateLimit = 10 // attempts per minute, per client IP
@@ -61,7 +64,6 @@ type Options struct {
 	DefaultRoomID      string
 	Manager            *room.Manager
 	UIDir              string
-	RawRoomToken       string
 	TokenHash          string
 	TrustNames         bool
 	SSEKeepalive       time.Duration
@@ -72,7 +74,11 @@ type Options struct {
 	ExtractorCmd       string
 	AutoApproveUploads bool
 	Version            string
-	JoinRateLimit      int // new-member joins per minute per client IP (0 = default 60, <0 unlimited)
+	JoinRateLimit      int  // new-member joins per minute per client IP (0 = default 60, <0 unlimited)
+	NoTrustProxy       bool // ignore X-Forwarded-For from loopback peers when keying per-IP rate limits
+	// TrustedProxies are extra peer ranges (besides loopback) whose X-Forwarded-For is trusted for
+	// per-IP rate limits, e.g. the Docker network a published port arrives from. Never grants host trust.
+	TrustedProxies []netip.Prefix
 }
 
 type cachedAsset struct {
@@ -321,6 +327,7 @@ func (s *Server) registerRoutes() {
 
 	// Player API (multi-room aware)
 	s.mux.HandleFunc("GET /api/r/{id}/meta", s.handleMeta)
+	s.mux.HandleFunc("POST /api/r/{id}/agent-token/rotate", s.handleRotateAgentToken)
 	s.mux.HandleFunc("GET /api/r/{id}/snapshot", s.handleSnapshot)
 	s.mux.HandleFunc("POST /api/r/{id}/join", s.handleJoin)
 	s.mux.HandleFunc("POST /api/r/{id}/pair/create", s.handlePairCreate)
@@ -335,6 +342,7 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("POST /api/r/{id}/skip", s.handleSkip)
 	s.mux.HandleFunc("POST /api/r/{id}/vote-next", s.handleVoteNext)
 	s.mux.HandleFunc("POST /api/r/{id}/force-next", s.handleForceNext)
+	s.mux.HandleFunc("POST /api/r/{id}/add-time", s.handleAddTime)
 	s.mux.HandleFunc("POST /api/r/{id}/next", s.handleNext)
 	s.mux.HandleFunc("POST /api/r/{id}/self-grade", s.handleSelfGrade)
 	s.mux.HandleFunc("POST /api/r/{id}/fallback-api", s.handleFallbackAPI)
@@ -529,37 +537,6 @@ func (s *Server) isRoomManageAuthorized(user *db.User, hub *room.Hub) bool {
 	return snap.Me != nil && snap.Me.Role == "host"
 }
 
-func (s *Server) saveRoomToken(roomID, rawToken string) {
-	if s.db == nil || roomID == "" || rawToken == "" {
-		return
-	}
-	_, _ = s.db.SQL().Exec(
-		`INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value`,
-		"room_token_"+roomID, rawToken,
-	)
-}
-
-func (s *Server) deleteRoomToken(roomID string) {
-	if s.db == nil || roomID == "" {
-		return
-	}
-	_, _ = s.db.SQL().Exec(`DELETE FROM settings WHERE key = ?`, "room_token_"+roomID)
-}
-
-func (s *Server) loadRoomToken(roomID string) string {
-	if roomID == s.defaultRoomID() && s.opts.RawRoomToken != "" {
-		return s.opts.RawRoomToken
-	}
-	if s.db == nil || roomID == "" {
-		return ""
-	}
-	var raw string
-	if err := s.db.SQL().QueryRow(`SELECT value FROM settings WHERE key = ?`, "room_token_"+roomID).Scan(&raw); err == nil {
-		return raw
-	}
-	return ""
-}
-
 func toUserDTO(u *db.User) *userDTO {
 	if u == nil {
 		return nil
@@ -662,7 +639,7 @@ func (s *Server) handleAuthRegister(w http.ResponseWriter, r *http.Request) {
 		writeErrorJSON(w, r, http.StatusNotFound, "account registration is only enabled in hosted mode")
 		return
 	}
-	if !s.auth.AllowRate("register:ip:"+remoteIP(r), registerRateLimit, time.Minute) {
+	if !s.auth.AllowRate("register:ip:"+s.clientIP(r), registerRateLimit, time.Minute) {
 		writeErrorJSON(w, r, http.StatusTooManyRequests, auth.ErrRateLimited.Error())
 		return
 	}
@@ -719,7 +696,7 @@ func (s *Server) handleAuthLogin(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Per-client-IP and per-username sliding windows bound online password guessing.
-	if !s.auth.AllowRate("login:ip:"+remoteIP(r), loginRateLimit, time.Minute) ||
+	if !s.auth.AllowRate("login:ip:"+s.clientIP(r), loginRateLimit, time.Minute) ||
 		!s.auth.AllowRate("login:user:"+strings.ToLower(strings.TrimSpace(req.Username)), loginRateLimit, time.Minute) {
 		writeErrorJSON(w, r, http.StatusTooManyRequests, auth.ErrRateLimited.Error())
 		return
@@ -883,7 +860,6 @@ func (s *Server) handleCreateRoom(w http.ResponseWriter, r *http.Request) {
 
 	ownerID := user.ID
 	var hub *room.Hub
-	var roomID string
 	for attempt := 0; attempt < 5; attempt++ {
 		slug, slugErr := generateRoomSlug(title)
 		if slugErr != nil {
@@ -902,7 +878,6 @@ func (s *Server) handleCreateRoom(w http.ResponseWriter, r *http.Request) {
 		})
 		if createErr == nil {
 			hub = h
-			roomID = slug
 			break
 		}
 		if errors.Is(createErr, db.ErrConflict) {
@@ -916,8 +891,9 @@ func (s *Server) handleCreateRoom(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	s.saveRoomToken(roomID, rawTok)
-	if _, err := hub.JoinAccount(user, "host"); err != nil {
+	// The owner is a member but not yet present: Q1 must not start its timer until they (or
+	// anyone) actually open the room.
+	if _, err := hub.AddMemberAbsent(user, "host"); err != nil {
 		writeRoomErrJSON(w, r, err)
 		return
 	}
@@ -926,7 +902,13 @@ func (s *Server) handleCreateRoom(w http.ResponseWriter, r *http.Request) {
 	}
 
 	meta := hub.RoomMetaSnapshot()
-	writeJSON(w, r, http.StatusCreated, toRoomDTO(meta, user.ID))
+	// The raw agent token exists only here: it is stored hashed and never shown again
+	// (rotate via POST /api/r/{id}/agent-token/rotate).
+	w.Header().Set("Cache-Control", "no-store")
+	writeJSON(w, r, http.StatusCreated, struct {
+		roomDTO
+		AgentToken string `json:"agent_token"`
+	}{toRoomDTO(meta, user.ID), rawTok})
 }
 
 func (s *Server) handleUpdateRoomSettings(w http.ResponseWriter, r *http.Request) {
@@ -1029,7 +1011,6 @@ func (s *Server) handleDeleteRoom(w http.ResponseWriter, r *http.Request) {
 	for _, src := range sources {
 		_ = s.libStore.DeleteFile(src.StoragePath)
 	}
-	s.deleteRoomToken(roomID)
 	writeJSON(w, r, http.StatusOK, map[string]any{"ok": true})
 }
 
@@ -1039,9 +1020,11 @@ func (s *Server) handleRoomHTML(w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r)
 		return
 	}
+	// An unknown (e.g. deleted) room still gets the UI shell with a 404 status: its API calls
+	// 404 too, so the page shows "This room was deleted" with a way back instead of bare text.
+	status := http.StatusOK
 	if _, err := s.db.GetRoom(roomID); err != nil {
-		http.NotFound(w, r)
-		return
+		status = http.StatusNotFound
 	}
 
 	var raw []byte
@@ -1064,12 +1047,12 @@ func (s *Server) handleRoomHTML(w http.ResponseWriter, r *http.Request) {
 	if acceptsGzip(r) {
 		if gz, ok := gzipCompress(rewritten); ok && len(gz) < len(rewritten) {
 			w.Header().Set("Content-Encoding", "gzip")
-			w.WriteHeader(http.StatusOK)
+			w.WriteHeader(status)
 			_, _ = w.Write(gz)
 			return
 		}
 	}
-	w.WriteHeader(http.StatusOK)
+	w.WriteHeader(status)
 	_, _ = w.Write(rewritten)
 }
 
@@ -1132,12 +1115,6 @@ func (s *Server) handleMeta(w http.ResponseWriter, r *http.Request) {
 		isHost = true
 	}
 
-	rawToken := s.loadRoomToken(roomID)
-	tokForPrompt := ""
-	if isHost {
-		tokForPrompt = rawToken
-	}
-
 	resp := map[string]any{
 		"room_id":               roomID,
 		"title":                 snap.Title,
@@ -1152,13 +1129,38 @@ func (s *Server) handleMeta(w http.ResponseWriter, r *http.Request) {
 		"is_host":               isHost,
 		"agent_md_url":          agent.AgentMDURL(baseURL, roomID),
 		"room_url":              baseURL + "/api/r/" + roomID,
-		"agent_prompt_template": agent.BuildAgentPrompt(baseURL, roomID, tokForPrompt),
+		"agent_prompt_template": agent.BuildAgentPrompt(baseURL, roomID, ""),
 		"room_state":            snap,
 	}
-	if isHost && rawToken != "" {
-		resp["agent_token"] = rawToken
-	}
 	writeJSON(w, r, http.StatusOK, resp)
+}
+
+// handleRotateAgentToken issues a fresh agent bearer token (host only), stores only its
+// hash, and returns the raw token exactly once. The previous token stops working at once.
+func (s *Server) handleRotateAgentToken(w http.ResponseWriter, r *http.Request) {
+	roomID, hub, ok := s.resolveHub(w, r)
+	if !ok {
+		return
+	}
+	user, _, _ := s.auth.AuthenticateRequest(r)
+	if !s.isTrustedLocalOperator(r) && !s.isRoomHost(user, hub) {
+		writeErrorJSON(w, r, http.StatusForbidden, "only the room host may rotate the agent token")
+		return
+	}
+	rawTok, tokHash, err := auth.GenerateRoomToken()
+	if err != nil {
+		writeErrorJSON(w, r, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if _, err := s.mgr.UpdateRoomSettings(roomID, nil, nil, nil, nil, nil, &tokHash, nil); err != nil {
+		writeRoomErrJSON(w, r, err)
+		return
+	}
+	w.Header().Set("Cache-Control", "no-store")
+	writeJSON(w, r, http.StatusOK, map[string]any{
+		"agent_token":  rawTok,
+		"agent_prompt": agent.BuildAgentPrompt(requestBaseURL(r), roomID, rawTok),
+	})
 }
 
 func (s *Server) handleSnapshot(w http.ResponseWriter, r *http.Request) {
@@ -1259,7 +1261,7 @@ func (s *Server) handleJoin(w http.ResponseWriter, r *http.Request) {
 		if limit == 0 {
 			limit = joinRateLimit
 		}
-		if !s.auth.AllowRate("join:ip:"+remoteIP(r), limit, time.Minute) {
+		if !s.auth.AllowRate("join:ip:"+s.clientIP(r), limit, time.Minute) {
 			w.Header().Set("Retry-After", "60")
 			writeErrorJSON(w, r, http.StatusTooManyRequests, "too many joins from your network; try again in a minute")
 			return
@@ -1323,7 +1325,7 @@ func (s *Server) handlePairClaim(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	targetUID, err := s.auth.ClaimPairCodeWithLimit(roomID, req.Code, remoteIP(r))
+	targetUID, err := s.auth.ClaimPairCodeWithLimit(roomID, req.Code, s.clientIP(r))
 	if err != nil {
 		if errors.Is(err, auth.ErrRateLimited) {
 			writeErrorJSON(w, r, http.StatusTooManyRequests, err.Error())
@@ -1339,16 +1341,31 @@ func (s *Server) handlePairClaim(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Rebind existing cookie session if present, otherwise issue a fresh cookie for targetUID.
-	if _, tokHash, err := s.auth.AuthenticateRequest(r); err == nil && tokHash != "" {
-		if err := s.db.RebindSessionUser(tokHash, targetUID); err != nil {
-			if err := s.auth.IssueDeviceCookie(w, r, targetUID, deviceSessionTTL); err != nil {
+	// Rebind an existing guest/device session if present, otherwise issue a fresh cookie for
+	// targetUID. Never rebind a signed-in account session: that would silently sign the browser
+	// out of its own account and into a room-scoped identity.
+	if cur, tokHash, err := s.auth.AuthenticateRequest(r); err == nil && tokHash != "" {
+		if !cur.IsGuest {
+			if _, scope, serr := s.db.GetUserAndScopeBySessionHash(tokHash, time.Now().Unix()); serr == nil && scope == "" {
+				if cur.ID != targetUID {
+					writeErrorJSON(w, r, http.StatusConflict, "this browser is signed in to another account; pair a different device or log out first")
+					return
+				}
+				// Already this account with a full session: nothing to pair.
+				hub.RefreshMember(targetUser)
+				snap := hub.Snapshot(targetUID)
+				writeJSON(w, r, http.StatusOK, map[string]any{"ok": true, "me": snap.Me, "room_state": snap})
+				return
+			}
+		}
+		if err := s.db.RebindSessionUser(tokHash, targetUID, roomID); err != nil {
+			if err := s.auth.IssueScopedDeviceCookie(w, r, targetUID, roomID, deviceSessionTTL); err != nil {
 				writeErrorJSON(w, r, http.StatusInternalServerError, err.Error())
 				return
 			}
 		}
 	} else {
-		if err := s.auth.IssueDeviceCookie(w, r, targetUID, deviceSessionTTL); err != nil {
+		if err := s.auth.IssueScopedDeviceCookie(w, r, targetUID, roomID, deviceSessionTTL); err != nil {
 			writeErrorJSON(w, r, http.StatusInternalServerError, err.Error())
 			return
 		}
@@ -1593,6 +1610,38 @@ func (s *Server) handleForceNext(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, r, http.StatusOK, map[string]any{"ok": true})
+}
+
+// handleAddTime extends the current question's timer (default +30s). Any member may use it,
+// like force-next; the hub caps the total.
+func (s *Server) handleAddTime(w http.ResponseWriter, r *http.Request) {
+	_, hub, ok := s.resolveHub(w, r)
+	if !ok {
+		return
+	}
+	user, _, ok := s.requireRoomMemberOrOwner(w, r, hub)
+	if !ok {
+		return
+	}
+	var req struct {
+		Seconds int `json:"seconds"`
+	}
+	bodyBytes, err := io.ReadAll(io.LimitReader(r.Body, maxAPIBodyBytes))
+	if err == nil && len(bytes.TrimSpace(bodyBytes)) > 0 {
+		if err := json.Unmarshal(bodyBytes, &req); err != nil {
+			writeErrorJSON(w, r, http.StatusBadRequest, "invalid JSON body")
+			return
+		}
+	}
+	if req.Seconds == 0 {
+		req.Seconds = 30
+	}
+	rem, err := hub.AddTime(user.ID, req.Seconds)
+	if err != nil {
+		writeRoomErrJSON(w, r, err)
+		return
+	}
+	writeJSON(w, r, http.StatusOK, map[string]any{"ok": true, "timer_remaining": rem})
 }
 
 func (s *Server) handleNext(w http.ResponseWriter, r *http.Request) {
@@ -1862,7 +1911,13 @@ func (s *Server) handleUploadSource(w http.ResponseWriter, r *http.Request) {
 	}
 	roomMeta := hub.RoomMetaSnapshot()
 	if (role == "guest" || (user.IsGuest && role != "host")) && !roomMeta.AllowGuestUploads {
-		writeErrorJSON(w, r, http.StatusForbidden, "guest uploads are disabled for this room")
+		// Local-mode anonymous players are guest accounts with the "player" role, so only a
+		// guest-role member is denied for being a guest; everyone else hits the host-only rule.
+		msg := "uploads are limited to the host in this room"
+		if role == "guest" {
+			msg = "guest uploads are disabled for this room"
+		}
+		writeErrorJSON(w, r, http.StatusForbidden, msg)
 		return
 	}
 
@@ -1916,36 +1971,97 @@ func (s *Server) handleUploadSource(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	shaHex := library.ComputeSHA256(data)
-	if existing, err := s.db.GetSourceBySHA256(roomID, shaHex); err == nil && existing != nil {
-		writeErrorJSON(w, r, http.StatusConflict, "duplicate file already uploaded to this room")
+	up := sourceIngest{
+		zipName:  cleanName,
+		roomID:   roomID,
+		role:     role,
+		user:     user,
+		roomMeta: roomMeta,
+		tag:      tag,
+	}
+
+	if library.IsZipName(cleanName) {
+		s.handleZipUpload(w, r, hub, up, data)
 		return
+	}
+
+	up.name = cleanName
+	up.data = data
+	up.clientPages = []byte(strings.TrimSpace(r.FormValue("extracted_pages")))
+	res, ierr := s.ingestSource(r.Context(), up)
+	if ierr != nil {
+		writeErrorJSON(w, r, ierr.status, ierr.msg)
+		return
+	}
+	if res.src.Approved {
+		s.notifyAndIndexApprovedSource(hub, roomID, roomMeta.BrainMode, res.src)
+	}
+	writeJSON(w, r, http.StatusCreated, res.dto)
+}
+
+// sourceIngest is one file to ingest into a room's library, with the uploader's context.
+type sourceIngest struct {
+	roomID      string
+	role        string
+	user        *db.User
+	roomMeta    db.Room
+	tag         string
+	name        string // already passed through library.SanitizeFilename
+	data        []byte
+	clientPages []byte // browser pdf.js extraction JSON, optional
+	zipName     string // archive filename (zip uploads only)
+}
+
+type ingestError struct {
+	status int
+	code   string // library.Skip* code when the failure is a per-file skip reason
+	msg    string
+}
+
+type ingestResult struct {
+	src db.SourceRow
+	dto sourceDTO
+}
+
+// ingestSource runs the duplicate check, hosted quota check, extraction, storage and DB insert for
+// one file. It is shared by single-file uploads and each entry of a .zip upload, so both obey
+// identical rules. Quota accounting reads live DB state, so entries ingested earlier count.
+// It does NOT notify/index the source: callers do that once the whole upload has succeeded.
+func (s *Server) ingestSource(ctx context.Context, in sourceIngest) (*ingestResult, *ingestError) {
+	data := in.data
+	if int64(len(data)) > library.MaxUploadBytes {
+		return nil, &ingestError{http.StatusRequestEntityTooLarge, library.SkipTooLarge, "file size exceeds 25 MiB limit"}
+	}
+
+	shaHex := library.ComputeSHA256(data)
+	if existing, err := s.db.GetSourceBySHA256(in.roomID, shaHex); err == nil && existing != nil {
+		return nil, &ingestError{http.StatusConflict, library.SkipDuplicate, "duplicate file already uploaded to this room"}
 	}
 
 	if s.opts.Hosted {
-		usedBytes, err := s.db.RoomStorageBytes(roomID)
+		usedBytes, err := s.db.RoomStorageBytes(in.roomID)
 		if err != nil {
-			writeErrorJSON(w, r, http.StatusInternalServerError, err.Error())
-			return
+			return nil, &ingestError{http.StatusInternalServerError, "", err.Error()}
 		}
 		if usedBytes+int64(len(data)) > library.MaxRoomQuotaBytes {
-			writeErrorJSON(w, r, http.StatusRequestEntityTooLarge, "room storage quota (100 MiB) exceeded")
-			return
+			return nil, &ingestError{http.StatusRequestEntityTooLarge, library.SkipOverQuota, "room storage quota (100 MiB) exceeded"}
 		}
 	}
 
-	extractedPagesRaw := strings.TrimSpace(r.FormValue("extracted_pages"))
 	extracted, err := library.ExtractAutoResult(
-		r.Context(),
-		cleanName,
-		tag,
+		ctx,
+		in.name,
+		in.tag,
 		data,
-		[]byte(extractedPagesRaw),
+		in.clientPages,
 		library.ExtractionConfig{ExtractorCmd: s.opts.ExtractorCmd},
 	)
 	if err != nil {
-		writeErrorJSON(w, r, http.StatusBadRequest, err.Error())
-		return
+		code := library.SkipExtractFailed
+		if strings.HasPrefix(err.Error(), "unsupported file type") {
+			code = library.SkipUnsupportedType
+		}
+		return nil, &ingestError{http.StatusBadRequest, code, err.Error()}
 	}
 
 	chunks := library.ChunkPages(extracted.Pages, library.DefaultChunkTargetChars)
@@ -1961,56 +2077,169 @@ func (s *Server) handleUploadSource(w http.ResponseWriter, r *http.Request) {
 
 	sourceID, err := generateSourceID()
 	if err != nil {
-		writeErrorJSON(w, r, http.StatusInternalServerError, err.Error())
-		return
+		return nil, &ingestError{http.StatusInternalServerError, "", err.Error()}
 	}
-	storagePath, err := s.libStore.SaveFile(roomID, sourceID, cleanName, data)
+	storagePath, err := s.libStore.SaveFile(in.roomID, sourceID, in.name, data)
 	if err != nil {
-		writeErrorJSON(w, r, http.StatusInternalServerError, err.Error())
-		return
+		return nil, &ingestError{http.StatusInternalServerError, "", err.Error()}
 	}
 
 	approved := true
-	if (roomMeta.BrainMode == "agent" || roomMeta.BrainMode == "hybrid") && role != "host" && !s.opts.AutoApproveUploads {
+	if (in.roomMeta.BrainMode == "agent" || in.roomMeta.BrainMode == "hybrid") && in.role != "host" && !s.opts.AutoApproveUploads {
 		approved = false
 	}
 
-	uploaderID := user.ID
+	uploaderID := in.user.ID
 	srcRow := &db.SourceRow{
 		ID:             sourceID,
-		RoomID:         roomID,
-		Filename:       cleanName,
-		Tag:            tag,
+		RoomID:         in.roomID,
+		Filename:       in.name,
+		Tag:            in.tag,
 		SHA256:         shaHex,
 		ByteSize:       int64(len(data)),
 		StoragePath:    storagePath,
 		Enabled:        true,
 		Approved:       approved,
 		UploadedBy:     &uploaderID,
-		UploadedByName: user.DisplayName,
+		UploadedByName: in.user.DisplayName,
 	}
 	if err := s.db.CreateSourceWithChunks(srcRow, dbChunks); err != nil {
 		_ = s.libStore.DeleteFile(storagePath)
 		if errors.Is(err, db.ErrConflict) {
-			writeErrorJSON(w, r, http.StatusConflict, "duplicate source conflict")
-			return
+			return nil, &ingestError{http.StatusConflict, library.SkipDuplicate, "duplicate source conflict"}
 		}
-		writeErrorJSON(w, r, http.StatusInternalServerError, err.Error())
-		return
+		return nil, &ingestError{http.StatusInternalServerError, "", err.Error()}
 	}
 
-	savedSrc, err := s.db.GetSource(roomID, sourceID)
+	savedSrc, err := s.db.GetSource(in.roomID, sourceID)
 	if err != nil {
 		savedSrc = srcRow
 	}
-	if savedSrc.Approved {
-		s.notifyAndIndexApprovedSource(hub, roomID, roomMeta.BrainMode, *savedSrc)
-	}
-
 	dto := toSourceDTO(*savedSrc, len(dbChunks))
 	dto.EmptyPagesSkipped = extracted.EmptyPagesSkipped
 	dto.Warnings = extracted.Warnings
-	writeJSON(w, r, http.StatusCreated, dto)
+	return &ingestResult{src: *savedSrc, dto: dto}, nil
+}
+
+// zipUploadResponse is the JSON summary of a .zip upload.
+type zipUploadResponse struct {
+	Archive      bool              `json:"archive"`
+	Filename     string            `json:"filename"`
+	Added        []zipAddedDTO     `json:"added"`
+	Skipped      []library.ZipSkip `json:"skipped"`
+	AddedCount   int               `json:"added_count"`
+	SkippedCount int               `json:"skipped_count"`
+}
+
+// zipAddedDTO is a source created from a zip entry; Entry is the entry's path inside the archive.
+type zipAddedDTO struct {
+	sourceDTO
+	Entry string `json:"entry"`
+}
+
+// zipSlots bounds concurrent zip unpacking server-wide (each holds up to ~2x25 MiB in memory).
+var zipSlots = make(chan struct{}, 2)
+
+// handleZipUpload unpacks an uploaded .zip and ingests each entry through ingestSource.
+//
+// Atomicity: entries are ingested one at a time, each committed on its own with live quota
+// accounting. Per-entry problems (unsupported, duplicate, over quota, too large, encrypted,
+// nested, unsafe path...) only skip that entry. If a HARD limit trips (entry count, whole-zip
+// decompressed ceiling, compression ratio, corrupt/lying entry, timeout) the zip is rolled back:
+// every source this zip already added is deleted (DB rows, chunks and files) and nothing is
+// announced or indexed, so quota accounting returns to its pre-upload state.
+func (s *Server) handleZipUpload(w http.ResponseWriter, r *http.Request, hub *room.Hub, up sourceIngest, zipData []byte) {
+	select {
+	case zipSlots <- struct{}{}:
+		defer func() { <-zipSlots }()
+	default:
+		writeErrorJSON(w, r, http.StatusTooManyRequests, "the server is busy unpacking other zip files; retry shortly")
+		return
+	}
+
+	ctx, cancel := context.WithTimeout(r.Context(), library.BulkZipTimeout)
+	defer cancel()
+
+	var added []db.SourceRow
+	var dtos []zipAddedDTO
+
+	entryCap := func() library.EntryCap {
+		c := library.EntryCap{Max: library.MaxUploadBytes, Code: library.SkipTooLarge}
+		if s.opts.Hosted {
+			used, err := s.db.RoomStorageBytes(up.roomID)
+			if err == nil {
+				if remaining := library.MaxRoomQuotaBytes - used; remaining < c.Max {
+					c = library.EntryCap{Max: remaining, Code: library.SkipOverQuota}
+				}
+			}
+		}
+		return c
+	}
+
+	skipped, err := library.WalkZip(ctx, zipData, library.ZipLimits{}, entryCap,
+		func(displayName, baseName string, data []byte) error {
+			in := up
+			in.name = baseName
+			in.data = data
+			res, ierr := s.ingestSource(ctx, in)
+			if ierr != nil {
+				if ierr.code == "" {
+					return errors.New(ierr.msg) // storage/DB failure: abort and roll back
+				}
+				reason := ierr.msg
+				if ierr.code == library.SkipExtractFailed && strings.EqualFold(filepath.Ext(baseName), ".pdf") && strings.TrimSpace(s.opts.ExtractorCmd) == "" {
+					reason = "PDFs inside a zip cannot be text-extracted; upload PDFs directly"
+				}
+				return &library.SkipError{Code: ierr.code, Reason: reason}
+			}
+			added = append(added, res.src)
+			dtos = append(dtos, zipAddedDTO{sourceDTO: res.dto, Entry: displayName})
+			return nil
+		})
+	if err != nil {
+		for _, src := range added {
+			if derr := s.db.DeleteSource(up.roomID, src.ID); derr != nil {
+				log.Printf("grind: zip rollback: delete source %s in room %s: %v", src.ID, up.roomID, derr)
+			}
+			_ = s.libStore.DeleteFile(src.StoragePath)
+		}
+		status := http.StatusInternalServerError
+		var zerr *library.ZipError
+		if errors.As(err, &zerr) {
+			switch zerr.Kind {
+			case library.ZipCorrupt:
+				status = http.StatusBadRequest
+			case library.ZipTimeout:
+				status = http.StatusRequestTimeout
+			default:
+				status = http.StatusRequestEntityTooLarge
+			}
+			writeErrorJSON(w, r, status, zerr.Msg+"; nothing from this zip was added")
+			return
+		}
+		writeErrorJSON(w, r, status, err.Error()+"; nothing from this zip was added")
+		return
+	}
+
+	for _, src := range added {
+		if src.Approved {
+			s.notifyAndIndexApprovedSource(hub, up.roomID, up.roomMeta.BrainMode, src)
+		}
+	}
+	if dtos == nil {
+		dtos = []zipAddedDTO{}
+	}
+	if skipped == nil {
+		skipped = []library.ZipSkip{}
+	}
+	writeJSON(w, r, http.StatusCreated, zipUploadResponse{
+		Archive:      true,
+		Filename:     up.zipName,
+		Added:        dtos,
+		Skipped:      skipped,
+		AddedCount:   len(dtos),
+		SkippedCount: len(skipped),
+	})
 }
 
 func (s *Server) handlePatchSource(w http.ResponseWriter, r *http.Request) {
@@ -2051,7 +2280,10 @@ func (s *Server) handlePatchSource(w http.ResponseWriter, r *http.Request) {
 		writeErrorJSON(w, r, http.StatusForbidden, "only the room host can approve sources")
 		return
 	}
-	_ = user
+	if req.Enabled != nil && !canManageSource(role, user, *prev) {
+		writeErrorJSON(w, r, http.StatusForbidden, "only the host or uploader may enable or disable this source")
+		return
+	}
 
 	updated, err := s.db.UpdateSourceFlags(roomID, sourceID, req.Enabled, req.Approved)
 	if err != nil {
@@ -2109,6 +2341,15 @@ func (s *Server) handleApproveSource(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, r, http.StatusOK, toSourceDTO(*updated, len(chunks)))
 }
 
+// canManageSource reports whether the caller may enable/disable or delete src: the room host
+// or the member who uploaded it. Approval stays host-only and is checked separately.
+func canManageSource(role string, user *db.User, src db.SourceRow) bool {
+	if role == "host" {
+		return true
+	}
+	return user != nil && src.UploadedBy != nil && *src.UploadedBy == user.ID
+}
+
 func (s *Server) handleDeleteSource(w http.ResponseWriter, r *http.Request) {
 	roomID, hub, ok := s.resolveHub(w, r)
 	if !ok {
@@ -2130,8 +2371,7 @@ func (s *Server) handleDeleteSource(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	isUploader := src.UploadedBy != nil && *src.UploadedBy == user.ID
-	if role != "host" && !isUploader {
+	if !canManageSource(role, user, *src) {
 		writeErrorJSON(w, r, http.StatusForbidden, "only the host or uploader may delete this source")
 		return
 	}
@@ -2452,7 +2692,8 @@ func (s *Server) handleAgentWait(w http.ResponseWriter, r *http.Request, _ strin
 	timeoutSec := 55
 	if raw := r.URL.Query().Get("timeout"); raw != "" {
 		if parsed, err := strconv.Atoi(raw); err == nil && parsed > 0 {
-			timeoutSec = parsed
+			// Cap below the ~100s origin timeout of common reverse proxies (Cloudflare returns 524).
+			timeoutSec = min(parsed, maxAgentWaitSec)
 		}
 	}
 	res, err := hub.Wait(r.Context(), time.Duration(timeoutSec)*time.Second)
@@ -2830,14 +3071,54 @@ func requestBaseURL(r *http.Request) string {
 	return scheme + "://" + host
 }
 
-// remoteIP returns the TCP peer IP. Forwarding headers are deliberately ignored: they are
-// client-controlled and the server has no trusted-proxy configuration.
+// remoteIP returns the TCP peer IP, ignoring forwarding headers.
 func remoteIP(r *http.Request) string {
 	host, _, err := net.SplitHostPort(r.RemoteAddr)
 	if err != nil {
 		host = r.RemoteAddr
 	}
 	return strings.TrimSpace(host)
+}
+
+// clientIP is the identity used for per-IP rate limits only. When the TCP peer is
+// loopback (a local reverse proxy such as nginx or Tailscale Funnel) and proxy trust is
+// on, it is the rightmost X-Forwarded-For entry, i.e. the address the proxy appended;
+// earlier entries are client-supplied. It falls back to the peer IP when the header is
+// absent or unparseable. It must never feed an authorization decision: forwarded
+// headers never grant host/local-operator trust (see isTrustedLocalOperator).
+func (s *Server) clientIP(r *http.Request) string {
+	peer := remoteIP(r)
+	if s.opts.NoTrustProxy || !(isLoopbackRemote(r.RemoteAddr) || s.isTrustedProxyPeer(peer)) {
+		return peer
+	}
+	vals := r.Header.Values("X-Forwarded-For")
+	if len(vals) == 0 {
+		return peer
+	}
+	parts := strings.Split(vals[len(vals)-1], ",")
+	entry := strings.TrimSpace(parts[len(parts)-1])
+	if host, _, err := net.SplitHostPort(entry); err == nil {
+		entry = host
+	}
+	entry = strings.Trim(entry, "[]")
+	if ip := net.ParseIP(entry); ip != nil {
+		return ip.String()
+	}
+	return peer
+}
+
+func (s *Server) isTrustedProxyPeer(peer string) bool {
+	addr, err := netip.ParseAddr(peer)
+	if err != nil {
+		return false
+	}
+	addr = addr.Unmap()
+	for _, p := range s.opts.TrustedProxies {
+		if p.Contains(addr) {
+			return true
+		}
+	}
+	return false
 }
 
 func isLoopbackRemote(remoteAddr string) bool {

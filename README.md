@@ -18,7 +18,7 @@ CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o grind ./cmd/grind
 ./grind serve --port 8080 --data-dir ./data --title "CS3251 Final Cram"
 ```
 
-Open `http://localhost:8080` (share over LAN, Tailscale Serve/Funnel, or `cloudflared`). In local mode, `grind serve` prints a **Copy-Paste Coding-Agent Prompt** containing your room URL and scoped bearer token (`GRIND_ROOM_TOKEN`).
+Open `http://localhost:8080` (share over LAN, Tailscale Serve/Funnel, or `cloudflared`). In local mode, `grind serve` prints a **Copy-Paste Coding-Agent Prompt** containing your room URL and scoped bearer token once, on first start (or when `GRIND_ROOM_TOKEN` is set). Only a hash is stored; later, **COPY AGENT PROMPT** in the UI issues a new token and invalidates the old one.
 
 Verify health anytime at `GET /healthz`.
 
@@ -35,6 +35,7 @@ docker compose up -d --build
 ```
 
 - **Persistent Volume:** `grind_data:/data` stores `/data/grind.db` and `/data/uploads` (`GRIND_DATA_DIR=/data`).
+- **Behind a tunnel / reverse proxy:** the port is published on `127.0.0.1` by default (`GRIND_PUBLISH_ADDR`). Point Cloudflare Tunnel, nginx, etc. at `http://localhost:${GRIND_PORT}`. `GRIND_TRUSTED_PROXIES` (default: private ranges) lets per-IP rate limits read the real client IP from `X-Forwarded-For`, since container traffic arrives from the Docker gateway rather than loopback.
 - **Healthcheck:** Built-in container `HEALTHCHECK` polls `http://127.0.0.1:8080/healthz`.
 - **Host-side LLM Access:** `docker-compose.yml` maps `host.docker.internal:host-gateway`, so you can set `GRIND_LLM_URL=http://host.docker.internal:11434/v1` in `.env` to reach Ollama/llama.cpp/vLLM running on the host.
 - **Configuration Precedence:** Explicit CLI flags override `GRIND_*` environment variables, which override built-in defaults. Setting `--data-dir` / `GRIND_DATA_DIR` derives `<data-dir>/grind.db` and `<data-dir>/uploads` unless `--db` / `GRIND_DB` or `--uploads-dir` / `GRIND_UPLOADS_DIR` is explicitly provided.

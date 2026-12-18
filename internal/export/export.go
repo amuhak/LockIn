@@ -67,7 +67,7 @@ func ExportMissesMarkdown(roomTitle string, qs []ExportQuestion) string {
 	var b strings.Builder
 	title := strings.TrimSpace(roomTitle)
 	if title == "" {
-		title = "Grind Study Room"
+		title = "LockIn Study Room"
 	}
 	fmt.Fprintf(&b, "# %s — Study Sheet (%d questions)\n\n", title, len(qs))
 
@@ -167,7 +167,7 @@ func ExportMissesLaTeX(roomTitle string, qs []ExportQuestion) string {
 	var b strings.Builder
 	title := strings.TrimSpace(roomTitle)
 	if title == "" {
-		title = "Grind Study Sheet"
+		title = "LockIn Study Sheet"
 	}
 
 	b.WriteString(`\documentclass[9pt,twocolumn]{article}

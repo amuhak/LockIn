@@ -29,7 +29,7 @@ func BenchmarkHeavyLoadRoom(b *testing.B) {
 	}
 	defer database.Close()
 
-	rawTok, tokHash, err := auth.GenerateRoomToken()
+	_, tokHash, err := auth.GenerateRoomToken()
 	if err != nil {
 		b.Fatal(err)
 	}
@@ -54,7 +54,6 @@ func BenchmarkHeavyLoadRoom(b *testing.B) {
 
 	srv, err := New(database, authMgr, hub, Options{
 		RoomID:       roomID,
-		RawRoomToken: rawTok,
 		TokenHash:    tokHash,
 		SSEKeepalive: 30 * time.Second,
 	})

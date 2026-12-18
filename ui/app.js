@@ -85,6 +85,11 @@
       const err = new Error(errMsg);
       err.status = res.status;
       err.data = data;
+      if (base === API_BASE && res.status === 404 && /unknown room/i.test(errMsg)) {
+        showRoomGone();
+      } else if (base === GLOBAL_API && res.status === 401 && !/^\/(auth|meta)(\/|$)/.test(path)) {
+        handleStaleSession();
+      }
       throw err;
     }
     return data;
@@ -121,6 +126,11 @@
     disputePending: false,
     directiveRemaining: 5,
     tokenRevealed: false,
+    agentToken: '', // raw token from the last rotate; the server keeps only its hash
+    rotatingToken: false,
+    rotateArmed: null, // { btn, orig, timer }: first click of COPY AGENT PROMPT, awaiting confirm
+    roomGone: false,
+    authRequired: false,
     timerRemaining: null,
     timerSyncedAt: Date.now(),
     numericDebounceId: null,
@@ -134,6 +144,7 @@
     historyVisual: null,
     mermaidSeq: 0,
     selectedSourceFile: null,
+    selectedSourceFiles: [],
     sourcesData: null
   };
 
@@ -198,8 +209,14 @@
     createRoomTitle: $('create-room-title'),
     createRoomBrain: $('create-room-brain'),
     createRoomPolicy: $('create-room-policy'),
+    landingPanel: $('landing-panel'),
+    landingSignupBtn: $('landing-signup-btn'),
+    landingLoginBtn: $('landing-login-btn'),
+    createRoomBrainHint: $('create-room-brain-hint'),
+    createRoomPolicyHint: $('create-room-policy-hint'),
     createRoomAllowGuests: $('create-room-allow-guests'),
     createRoomAllowGuestUploads: $('create-room-allow-guest-uploads'),
+    createRoomError: $('create-room-error'),
     btnRefreshRooms: $('btn-refresh-rooms'),
     roomsList: $('rooms-list'),
     masteryRollupWrap: $('mastery-rollup-wrap'),
@@ -280,6 +297,7 @@
     lockinKbd: $('lockin-kbd'),
     btnReveal: $('btn-reveal'),
     btnSkip: $('btn-skip'),
+    btnAddTime: $('btn-add-time'),
     btnChangeAnswer: $('btn-change-answer'),
     actDraftMeta: $('act-draft-meta'),
 
@@ -302,6 +320,9 @@
     squadList: $('squad-list'),
 
     directiveForm: $('directive-form'),
+    directiveNote: $('directive-note'),
+    roomGone: $('room-gone'),
+    roomGoneLink: $('room-gone-link'),
     directiveInput: $('directive-input'),
     directivePinBtn: $('directive-pin-btn'),
     directiveList: $('directive-list'),
@@ -342,6 +363,7 @@
     sourcesDropzone: $('sources-dropzone'),
     sourcesFileInput: $('sources-file-input'),
     sourcesSelectedFile: $('sources-selected-file'),
+    sourcesUploadList: $('sources-upload-list'),
     btnSourcesBrowse: $('btn-sources-browse'),
     sourcesTagSelect: $('sources-tag-select'),
     btnSourceUpload: $('btn-source-upload'),
@@ -439,12 +461,135 @@
     return String(v).replace(/_/g, ' ').toUpperCase();
   }
 
+  const BRAIN_MODES = {
+    api: {
+      label: 'Built-in AI',
+      hint: 'The server\'s AI writes, grades and explains questions. Works on its own; upload notes to focus it.'
+    },
+    agent: {
+      label: 'Your coding agent',
+      hint: 'A coding agent you run (e.g. Claude Code) writes the questions. Nothing happens until you open the room and paste its COPY AGENT PROMPT into the agent.'
+    },
+    hybrid: {
+      label: 'Built-in AI + your coding agent',
+      hint: 'The server\'s AI writes questions; your coding agent grades short answers and answers Ask Why.'
+    }
+  };
+  const TARGET_POLICIES = {
+    weakest_active: {
+      label: 'Weakest skill in the room',
+      hint: 'Each question targets the skill the active players are weakest at.'
+    },
+    rotating_focus: {
+      label: 'Take turns',
+      hint: 'Players take turns: each question targets one player\'s weakest skill.'
+    },
+    group_average: {
+      label: 'Lowest group average',
+      hint: 'Targets the skill with the lowest average mastery across active players.'
+    }
+  };
+
+  function choiceLabel(table, key) {
+    const k = String(key || '');
+    return (table[k] && table[k].label) || enumLabel(k);
+  }
+
   function sourcesLabel(n) {
     return n + (Number(n) === 1 ? ' SOURCE' : ' SOURCES');
   }
 
+  // --------------------------------------------------------------------------
+  // New-build detection: a server restart with a different UI build keeps old
+  // tabs on the old script (SSE reconnects, the page does not reload). Compare
+  // this script's ETag at load with the server's now and offer a reload.
+  // --------------------------------------------------------------------------
+  const UI_SCRIPT_URL = (document.currentScript && document.currentScript.src) || '';
+  let uiBuildTag = null;
+  let uiUpdateDismissed = false;
+  let uiBuildChecking = false;
+
+  async function fetchUiBuildTag() {
+    if (!UI_SCRIPT_URL) return null;
+    const res = await fetch(UI_SCRIPT_URL, { method: 'HEAD', cache: 'no-store', credentials: 'same-origin' });
+    if (!res.ok) return null;
+    return res.headers.get('ETag');
+  }
+
+  async function checkUiBuild() {
+    if (uiBuildChecking || document.getElementById('update-bar')) return;
+    uiBuildChecking = true;
+    try {
+      const tag = await fetchUiBuildTag();
+      if (!tag) return;
+      if (uiBuildTag === null) {
+        uiBuildTag = tag;
+      } else if (tag !== uiBuildTag) {
+        showUpdateBar();
+      }
+    } catch (_) {
+      // Offline or server restarting: the next check retries.
+    } finally {
+      uiBuildChecking = false;
+    }
+  }
+
+  function showUpdateBar() {
+    if (uiUpdateDismissed || document.getElementById('update-bar')) return;
+    const bar = document.createElement('div');
+    bar.id = 'update-bar';
+    bar.className = 'rams-update-bar';
+    bar.setAttribute('role', 'status');
+    const msg = document.createElement('span');
+    msg.textContent = 'A NEW VERSION OF LOCKIN IS AVAILABLE';
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'rams-mini-btn';
+    btn.textContent = 'RELOAD';
+    btn.addEventListener('click', () => window.location.reload());
+    const dismiss = document.createElement('button');
+    dismiss.type = 'button';
+    dismiss.className = 'rams-mini-btn';
+    dismiss.textContent = '✕';
+    dismiss.setAttribute('aria-label', 'Dismiss update notice');
+    dismiss.addEventListener('click', () => {
+      uiUpdateDismissed = true;
+      bar.remove();
+    });
+    bar.appendChild(msg);
+    bar.appendChild(btn);
+    bar.appendChild(dismiss);
+    document.body.appendChild(bar);
+    announce('A new version of LockIn is available. Reload to update.');
+  }
+
+  function initUiBuildWatch() {
+    checkUiBuild();
+    setInterval(checkUiBuild, 120000);
+    document.addEventListener('visibilitychange', () => {
+      if (document.visibilityState === 'visible') checkUiBuild();
+    });
+  }
+
+  // Toasts must read as sentences: unwrap `{"error":"..."}` bodies and drop cookie jargon.
+  function plainToastText(msg) {
+    let t = String(msg);
+    const at = t.indexOf('{');
+    if (at !== -1 && t.lastIndexOf('}') > at) {
+      try {
+        const obj = JSON.parse(t.slice(at, t.lastIndexOf('}') + 1));
+        const inner = obj && (obj.error || obj.message);
+        if (typeof inner === 'string' && inner) t = t.slice(0, at) + inner + t.slice(t.lastIndexOf('}') + 1);
+      } catch (_) {
+        // Not JSON; leave as is
+      }
+    }
+    return t.replace(/not joined in room \(missing or invalid device cookie\)/gi, 'you need to join this room first');
+  }
+
   function showToast(msg, kind) {
     if (!msg) return;
+    msg = plainToastText(msg);
     announce(msg);
     dom.toastMsg.textContent = String(msg);
     dom.toastBar.className = 'rams-toast-bar' + (kind ? ' ' + kind : '');
@@ -546,7 +691,10 @@
       return;
     }
     const raw = String(text);
-    const pattern = /\$\$([\s\S]+?)\$\$|\$([^\n$]+?)\$|`([^`\n]+?)`|\*\*([^\n*]+?)\*\*/g;
+    // Inline $...$ follows Pandoc's rule so prices stay text ("$6 each ... for $1"): the opening $
+    // is followed by a non-space, the closing $ is preceded by a non-space and not followed by a
+    // digit. \$ is a literal dollar sign.
+    const pattern = /\\(\$)|\$\$([\s\S]+?)\$\$|\$(?=\S)([^\n$]*?\S)\$(?!\d)|`([^`\n]+?)`|\*\*([^\n*]+?)\*\*/g;
     let out = '';
     let lastIndex = 0;
     let match;
@@ -556,13 +704,15 @@
         out += formatPlainText(raw.slice(lastIndex, match.index));
       }
       if (match[1] !== undefined) {
-        out += renderMathSnippet(match[1], true);
+        out += '$';
       } else if (match[2] !== undefined) {
-        out += renderMathSnippet(match[2], false);
+        out += renderMathSnippet(match[2], true);
       } else if (match[3] !== undefined) {
-        out += '<code>' + escapeHtml(match[3]) + '</code>';
+        out += renderMathSnippet(match[3], false);
       } else if (match[4] !== undefined) {
-        out += '<strong>' + escapeHtml(match[4]) + '</strong>';
+        out += '<code>' + escapeHtml(match[4]) + '</code>';
+      } else if (match[5] !== undefined) {
+        out += '<strong>' + escapeHtml(match[5]) + '</strong>';
       }
       lastIndex = pattern.lastIndex;
     }
@@ -959,10 +1109,13 @@
     const host = isRoomHost();
     const upload = canUpload();
     const steer = canSteer();
+    // The agent bridge only exists for rooms an agent drives; API-only rooms have nothing to connect.
+    const brainMode = String((app.roomState && app.roomState.brain_mode) || (app.meta && app.meta.brain_mode) || 'agent').toLowerCase();
+    const agentUi = host && brainMode !== 'api';
     [dom.btnOpenAgent, dom.mobAgentBtn, dom.waitingAgentBtn, dom.btnRailCopyPrompt].forEach((b) => {
-      if (b) b.hidden = !host;
+      if (b) b.hidden = !agentUi;
     });
-    if (!host && dom.panelAgent && !dom.panelAgent.hidden) closeAllPanels();
+    if (!agentUi && dom.panelAgent && !dom.panelAgent.hidden) closeAllPanels();
     dom.sourcesUploadWrap.hidden = !upload;
     dom.sourcesGuestNote.hidden = upload;
     const me = getMe();
@@ -978,6 +1131,11 @@
     if (setBtn) setBtn.disabled = !steer;
     document.querySelectorAll('[data-directive-chip]').forEach((chip) => { chip.disabled = !steer; });
     dom.directiveInput.title = steer ? '' : 'Steering is limited to the host in this room';
+    const guestRole = Boolean(me) && String(me.role || '').toLowerCase() === 'guest';
+    dom.directiveNote.hidden = steer;
+    dom.directiveNote.textContent = guestRole
+      ? 'GUESTS CANNOT STEER THIS ROOM. ASK THE HOST OR SIGN IN.'
+      : 'ONLY THE HOST CAN STEER THIS ROOM.';
   }
 
   function getQuestion(state) {
@@ -1083,11 +1241,24 @@
     }
   }
 
+  // A number (thousands commas, scientific notation, a trailing unit like "5 m/s") or a simple
+  // fraction such as 3/4. Only a sanity check: the server does the authoritative parse.
+  const NUMBER_PART_RE = /^(?=[^eE]*\d)[+-]?(\d{1,3}(,\d{3})+|\d*)(\.\d*)?([eE][+-]?\d+)?$/;
+  const NUMBER_WITH_UNIT_RE = /^([+-]?[\d.,]+(?:[eE][+-]?\d+)?)\s*[A-Za-z%°µ][A-Za-z%°µ/^\d·*\s-]*$/;
+  function isNumericEntry(raw) {
+    const text = String(raw || '').trim();
+    const unit = text.match(NUMBER_WITH_UNIT_RE);
+    if (unit) return NUMBER_PART_RE.test(unit[1]);
+    const parts = text.split('/').map((p) => p.trim());
+    if (parts.length > 2 || !parts.every((p) => NUMBER_PART_RE.test(p))) return false;
+    return parts.length === 1 || Number(parts[1].replace(/,/g, '')) !== 0;
+  }
+
   // True when the current question has something lockable (the server rejects empty lock-ins).
   function hasLockableDraft(q) {
     if (!q) return false;
     const qType = String(q.type || q.q_type || 'single').toLowerCase();
-    if (qType === 'numeric') return dom.numericInput.value.trim() !== '';
+    if (qType === 'numeric') return isNumericEntry(dom.numericInput.value);
     if (qType === 'short_answer') return dom.shortInput.value.trim() !== '';
     if (qType === 'ordering') return app.orderingIDs.length > 0;
     return app.selectedKeys.length > 0;
@@ -1170,8 +1341,18 @@
     const hosted = isHostedMode();
     const user = hosted && app.globalMeta.user ? app.globalMeta.user : null;
 
-    dom.btnOpenDashboard.hidden = !hosted;
-    dom.mobDashboardBtn.hidden = !hosted;
+    // On the dashboard itself the button only reloads the page (a visible flash), and it is
+    // the UTILITY cell's only visible button there, so hide the whole cell.
+    const onDashboard = hosted && !IS_ROOM_ROUTE;
+    // Before joining (or once the room is gone) only the join gate is shown: no live rail, no panels.
+    const prejoin = !onDashboard && (app.roomGone || !getMe());
+    // Guests have no account, so DASHBOARD would only lead to a login screen.
+    const showDashboard = hosted && !onDashboard && !prejoin && Boolean(user);
+    dom.btnOpenDashboard.hidden = !showDashboard;
+    dom.mobDashboardBtn.hidden = !showDashboard;
+    const utilityCell = dom.btnOpenDashboard.closest('.rams-cell');
+    if (utilityCell) utilityCell.hidden = onDashboard || prejoin;
+    dom.appGrid.classList.toggle('is-prejoin', prejoin);
 
     if (hosted && user) {
       dom.stripAccountCell.hidden = false;
@@ -1183,15 +1364,20 @@
 
     const onHostedHome = hosted && !IS_ROOM_ROUTE;
     dom.appGrid.classList.toggle('is-hosted-home', onHostedHome);
-    dom.btnOpenSources.hidden = onHostedHome;
-    dom.btnOpenPair.hidden = onHostedHome;
-    dom.btnOpenAgent.hidden = onHostedHome;
-    dom.btnOpenHistory.hidden = onHostedHome;
-    dom.mobSourcesBtn.hidden = onHostedHome;
-    dom.mobHistoryBtn.hidden = onHostedHome;
-    dom.mobPairBtn.hidden = onHostedHome;
-    dom.mobAgentBtn.hidden = onHostedHome;
-    dom.mobRailToggle.hidden = onHostedHome;
+    const noPanels = onHostedHome || prejoin;
+    dom.btnOpenSources.hidden = noPanels;
+    dom.btnOpenPair.hidden = noPanels;
+    dom.btnOpenAgent.hidden = noPanels;
+    dom.btnOpenHistory.hidden = noPanels;
+    dom.mobSourcesBtn.hidden = noPanels;
+    dom.mobHistoryBtn.hidden = noPanels;
+    dom.mobPairBtn.hidden = noPanels;
+    dom.mobAgentBtn.hidden = noPanels;
+    dom.mobRailToggle.hidden = noPanels;
+    if (prejoin) {
+      dom.ramsRail.classList.remove('mob-open');
+      dom.mobRailToggle.classList.remove('open');
+    }
     dom.stripTimerCell.hidden = onHostedHome;
   }
 
@@ -1233,8 +1419,8 @@
       meta.className = 'rams-room-meta';
       const parts = [
         'ID: ' + rm.id,
-        'BRAIN: ' + String(rm.brain_mode || 'agent').toUpperCase(),
-        'POLICY: ' + String(rm.target_policy || 'weakest_active').toUpperCase(),
+        'QUESTIONS: ' + choiceLabel(BRAIN_MODES, rm.brain_mode || 'agent').toUpperCase(),
+        'NEXT: ' + choiceLabel(TARGET_POLICIES, rm.target_policy || 'weakest_active').toUpperCase(),
         rm.allow_guests === false ? 'AUTH ONLY' : 'GUESTS OK'
       ];
       if (rm.state) parts.push('STATE: ' + enumLabel(rm.state));
@@ -1256,7 +1442,13 @@
       copyBtn.type = 'button';
       copyBtn.className = 'rams-mini-btn';
       copyBtn.dataset.copyRoomId = String(rm.id);
-      copyBtn.textContent = 'COPY GUEST LINK';
+      if (rm.allow_guests === false) {
+        copyBtn.dataset.authOnly = '1';
+        copyBtn.textContent = 'COPY SIGN-IN LINK';
+        copyBtn.title = 'Guests are blocked in this room: people need an account to open this link.';
+      } else {
+        copyBtn.textContent = 'COPY GUEST LINK';
+      }
 
       actions.appendChild(openBtn);
       actions.appendChild(copyBtn);
@@ -1267,6 +1459,7 @@
         delBtn.type = 'button';
         delBtn.className = 'rams-mini-btn';
         delBtn.dataset.deleteRoomId = String(rm.id);
+        delBtn.dataset.roomTitle = String(rm.title || rm.id);
         delBtn.textContent = 'DELETE';
         actions.appendChild(delBtn);
       }
@@ -1354,8 +1547,34 @@
     });
   }
 
+  // Guest uploads need guests: while ALLOW GUESTS is off, uploads are unticked and disabled.
+  function syncCreateRoomGuests() {
+    const guests = dom.createRoomAllowGuests.checked;
+    dom.createRoomAllowGuestUploads.disabled = !guests;
+    if (!guests) dom.createRoomAllowGuestUploads.checked = false;
+  }
+
+  // Explains the create-room choices and makes the default one that works on this server:
+  // without a server AI, only the coding-agent mode can produce questions.
+  function syncCreateRoomChoices() {
+    const hasAI = Boolean(app.globalMeta && app.globalMeta.has_fallback_llm);
+    Array.from(dom.createRoomBrain.options).forEach((opt) => {
+      const needsAI = opt.value !== 'agent';
+      opt.disabled = needsAI && !hasAI;
+      opt.textContent = choiceLabel(BRAIN_MODES, opt.value) + (opt.disabled ? ' (server has no AI configured)' : '');
+    });
+    if (dom.createRoomBrain.selectedOptions[0] && dom.createRoomBrain.selectedOptions[0].disabled) {
+      dom.createRoomBrain.value = 'agent';
+    }
+    const brain = BRAIN_MODES[dom.createRoomBrain.value];
+    dom.createRoomBrainHint.textContent = brain ? brain.hint : '';
+    const policy = TARGET_POLICIES[dom.createRoomPolicy.value];
+    dom.createRoomPolicyHint.textContent = policy ? policy.hint : '';
+  }
+
   async function loadHostedDashboard() {
     if (!app.globalMeta || !app.globalMeta.user) return;
+    syncCreateRoomChoices();
     try {
       const res = await apiGlobal('/rooms');
       const rooms = Array.isArray(res) ? res : ((res && (res.rooms || res.items)) || []);
@@ -1392,32 +1611,55 @@
     dom.actionsRevealed.hidden = true;
 
     const user = app.globalMeta && app.globalMeta.user;
-    dom.stripSession.textContent = 'GRIND HOSTED // CONTROL SURFACE';
+    dom.stripSession.textContent = 'LOCKIN HOSTED // CONTROL SURFACE';
     dom.stripConstraint.textContent = 'HOSTED MODE';
 
     if (!user) {
-      dom.stripTopic.textContent = 'ACCOUNT AUTHENTICATION';
-      dom.authPanel.hidden = false;
+      // Signed out: a product landing page; the auth form appears once asked for, or straight
+      // away when a room sent the visitor here to sign in (?next=).
+      const inviteRequired = Boolean(app.globalMeta && app.globalMeta.invite_required);
+      const authOpen = Boolean(app.authOpen) || new URLSearchParams(window.location.search).has('next');
+      dom.stripSession.textContent = 'LOCKIN // MULTIPLAYER STUDY ROOMS';
+      dom.stripTopic.textContent = authOpen ? 'SIGN UP OR LOG IN' : 'WELCOME';
+      dom.stripConstraint.textContent = inviteRequired ? 'INVITE ONLY' : 'OPEN SIGN-UP';
+      dom.landingPanel.hidden = authOpen;
+      dom.landingSignupBtn.textContent = inviteRequired ? 'GOT A REFERRAL CODE? SIGN UP' : 'SIGN UP';
+      dom.authPanel.hidden = !authOpen;
       dom.dashboardPanel.hidden = true;
-      dom.regInviteWrap.hidden = !Boolean(app.globalMeta && app.globalMeta.invite_required);
+      dom.regInviteWrap.hidden = !inviteRequired;
+      dom.regInviteCode.required = inviteRequired;
       setAuthTab(app.authTab);
     } else {
+      dom.landingPanel.hidden = true;
       dom.stripTopic.textContent = 'ROOMS & MASTERY DASHBOARD';
       dom.authPanel.hidden = true;
       dom.dashboardPanel.hidden = false;
+      if (maybeRedirectNextAfterAuth()) return; // arrived via ?next= while already signed in
       dom.dashUserBadge.textContent = 'SIGNED IN AS ' + String(user.display_name || user.username || user.id).toUpperCase();
       loadHostedDashboard();
     }
   }
 
-  function maybeRedirectNextAfterAuth() {
-    const params = new URLSearchParams(window.location.search);
-    const nextUrl = params.get('next');
-    if (nextUrl && nextUrl.startsWith('/') && !nextUrl.startsWith('//')) {
-      window.location.href = nextUrl;
-      return true;
+  // ?next must resolve to a same-origin path; "/\\host" and "//host" otherwise become off-site URLs.
+  function safeNextTarget() {
+    const next = new URLSearchParams(window.location.search).get('next');
+    if (!next || next.charAt(0) !== '/' || next.indexOf('\\') !== -1) return null;
+    try {
+      const u = new URL(next, window.location.origin);
+      // The normalized path can still be protocol-relative ("/.//evil.com" -> "//evil.com").
+      if (u.origin !== window.location.origin || u.pathname.charAt(0) !== '/' || u.pathname.charAt(1) === '/') return null;
+      if (u.pathname === window.location.pathname) return null; // would reload this page forever
+      return u.pathname + u.search + u.hash;
+    } catch (_) {
+      return null;
     }
-    return false;
+  }
+
+  function maybeRedirectNextAfterAuth() {
+    const target = safeNextTarget();
+    if (!target) return false;
+    window.location.replace(window.location.origin + target);
+    return true;
   }
 
   // --------------------------------------------------------------------------
@@ -1715,7 +1957,7 @@
       who.className = 'rams-qa-who' +
         (senderType === 'ai' || senderType === 'agent' ? ' is-ai' : '') +
         (msg.is_dispute ? ' is-dispute' : '');
-      const senderName = String(msg.sender_name || (senderType === 'ai' ? 'GRIND AI' : 'PLAYER')).toUpperCase();
+      const senderName = String(msg.sender_name || (senderType === 'ai' ? 'LOCKIN AI' : 'PLAYER')).toUpperCase();
       who.textContent = msg.is_dispute ? ('[DISPUTE] ' + senderName) : senderName;
 
       const body = document.createElement('span');
@@ -1880,19 +2122,41 @@
       brainOnline = false;
     }
 
-    dom.brainLed.className = 'led ' + (brainOnline ? 'ok' : 'err');
-    dom.brainStatusText.className = brainOnline ? 'rams-status-ok' : 'rams-status-err';
-    dom.brainStatusText.textContent = (brainOnline ? 'ONLINE' : 'OFFLINE') + ' // BUF ' + pad2(bufCount);
+    // A room whose agent has never sent a heartbeat is waiting, not broken.
+    const neverConnected = Boolean(state) && brainMode !== 'api' && !brainOnline && !state.last_agent_heartbeat;
+    if (neverConnected) {
+      dom.brainLed.className = 'led';
+      dom.brainStatusText.className = '';
+      dom.brainStatusText.textContent = 'WAITING // BUF ' + pad2(bufCount);
+      dom.brainStatusText.title = 'Waiting for the agent to connect';
+    } else {
+      dom.brainLed.className = 'led ' + (brainOnline ? 'ok' : 'err');
+      dom.brainStatusText.className = brainOnline ? 'rams-status-ok' : 'rams-status-err';
+      dom.brainStatusText.textContent = (brainOnline ? 'ONLINE' : 'OFFLINE') + ' // BUF ' + pad2(bufCount);
+      dom.brainStatusText.title = '';
+    }
     dom.brainMetaLine.textContent = 'MODE: ' + brainMode.toUpperCase() + ' · /r/' + ROOM_ID;
+    dom.waitingSub.textContent = brainMode === 'agent'
+      ? (isRoomHost()
+        ? 'This room\'s questions come from your coding agent. Use COPY AGENT PROMPT and paste it into the agent to start.'
+        : 'Waiting for the host\'s coding agent to send the next question.')
+      : 'The built-in AI is writing the next question. Upload notes under SOURCES to focus it on your material.';
 
     const hasFallback = Boolean((meta && meta.has_fallback_llm) || (state && state.has_fallback_llm));
-    if (!brainOnline && getMe()) { // the replay action needs a joined device cookie (#48)
+    const canFallback = hasFallback && isRoomHost();
+    // the replay action needs a joined device cookie (#48)
+    if (!brainOnline && getMe() && (!neverConnected || spacedDue > 0 || canFallback)) {
       dom.brainOfflineWarn.hidden = false;
-      dom.brainOfflineMsg.textContent = spacedDue > 0
-        ? ('BRAIN OFFLINE — ' + spacedDue + ' SPACED-REP ITEM(S) DUE FOR ZERO-COST REPLAY.')
-        : 'BRAIN OFFLINE — NO RECENT HEARTBEAT. SPACED-REP REPLAY AVAILABLE WHEN ITEMS ARE DUE.';
-      dom.btnPlaySpacedRep.hidden = false;
-      dom.btnFallbackApi.hidden = !hasFallback || !isRoomHost();
+      dom.brainOfflineWarn.classList.toggle('is-waiting', neverConnected);
+      const due = spacedDue > 0 ? (spacedDue + ' SPACED-REP ITEM(S) DUE FOR ZERO-COST REPLAY.') : '';
+      if (neverConnected) {
+        dom.brainOfflineMsg.textContent = (isRoomHost() ? 'WAITING FOR YOUR AGENT TO CONNECT.' : 'WAITING FOR THE HOST\'S AGENT TO CONNECT.') +
+          (due ? ' ' + due : '');
+      } else {
+        dom.brainOfflineMsg.textContent = 'BRAIN OFFLINE — ' + (due || (brainMode === 'api' ? 'THE BUILT-IN AI IS NOT RUNNING.' : 'NO RECENT HEARTBEAT.'));
+      }
+      dom.btnPlaySpacedRep.hidden = spacedDue <= 0;
+      dom.btnFallbackApi.hidden = !canFallback;
     } else {
       dom.brainOfflineWarn.hidden = true;
       dom.btnFallbackApi.hidden = true;
@@ -2046,12 +2310,24 @@
 
   function renderState(state) {
     if (isHostedMode() && !IS_ROOM_ROUTE) return;
+    if (app.roomGone || app.authRequired) return;
 
     app.roomState = state;
     if (state) {
       const tr = state.timer_remaining !== undefined ? state.timer_remaining : state.timer_remaining_sec;
-      app.timerRemaining = (tr !== undefined && tr !== null) ? Number(tr) : null;
+      const next = (tr !== undefined && tr !== null) ? Number(tr) : null;
+      const qid = getQuestion(state) ? getQuestion(state).id : null;
+      if (next !== null && app.timerRemaining !== null && qid && qid === app.timerQid) {
+        // The clock only runs while ACTIVE; a paused room's timer stays put between syncs.
+        const elapsed = app.timerPhase === 'ACTIVE' ? Math.floor((Date.now() - (app.timerSyncedAt || Date.now())) / 1000) : 0;
+        const added = next - (app.timerRemaining - elapsed);
+        if (added >= 10) showToast('+' + Math.round(added / 5) * 5 + 'S ADDED TO THE CLOCK', 'ok');
+      }
+      app.timerRemaining = next;
+      app.timerQid = qid;
+      app.timerPhase = String(state.state || '').toUpperCase();
       app.timerSyncedAt = Date.now();
+      if (dom.btnAddTime) dom.btnAddTime.hidden = next === null;
     }
 
     dom.hostedView.hidden = true;
@@ -2219,15 +2495,7 @@
       dom.actionsActive.hidden = true;
       dom.actionsRevealed.hidden = false;
 
-      const players = (state && (state.players || state.members || state.squad)) || [];
-      const activePlayers = players.filter((p) => !(p.is_idle || p.idle));
-      const voted = activePlayers.filter((p) => Boolean(p.voted_next));
-      const myPlayer = me ? players.find((p) => String(p.id || p.user_id) === String(me.id)) : null;
-      const iVoted = Boolean(myPlayer && myPlayer.voted_next);
-      dom.voteNextLabel.textContent = (iVoted ? 'VOTED NEXT ' : 'VOTE NEXT ') +
-        '(' + voted.length + '/' + Math.max(1, activePlayers.length) + ')';
-      const buf = Number((state && (state.buffer_count ?? state.buffered_count)) || 0);
-      dom.actBufferMeta.textContent = 'BUFFER: ' + pad2(buf) + ' READY';
+      renderVoteNext(state);
     } else {
       dom.revealPanel.hidden = true;
       dom.actionsRevealed.hidden = true;
@@ -2240,6 +2508,27 @@
       const everyoneLocked = roomActive.length > 0 && roomActive.every((p) => Boolean(p.is_locked_in || p.locked_in));
       dom.btnReveal.disabled = phase === 'GRADING' || everyoneLocked;
     }
+  }
+
+  // VOTE NEXT label and wait state. While a Why reply streams the server holds the advance
+  // (up to the clarify timeout), so the button says so instead of looking hung.
+  function renderVoteNext(state) {
+    const me = getMe();
+    const players = (state && (state.players || state.members || state.squad)) || [];
+    const activePlayers = players.filter((p) => !(p.is_idle || p.idle));
+    const voted = activePlayers.filter((p) => Boolean(p.voted_next));
+    const myPlayer = me ? players.find((p) => String(p.id || p.user_id) === String(me.id)) : null;
+    const iVoted = Boolean(myPlayer && myPlayer.voted_next);
+    const waiting = Boolean(state && state.clarify_streaming);
+    dom.voteNextLabel.textContent = (iVoted ? 'VOTED NEXT ' : 'VOTE NEXT ') +
+      '(' + voted.length + '/' + Math.max(1, activePlayers.length) + ')' +
+      (waiting && iVoted ? ' · WAITING ON WHY' : '');
+    dom.btnVoteNext.classList.toggle('is-waiting', waiting);
+    dom.btnVoteNext.setAttribute('aria-busy', waiting ? 'true' : 'false');
+    const buf = Number((state && (state.buffer_count ?? state.buffered_count)) || 0);
+    dom.actBufferMeta.textContent = waiting
+      ? 'WHY REPLY IN PROGRESS · NEXT QUESTION WAITS FOR IT (UP TO 60S)'
+      : 'BUFFER: ' + pad2(buf) + ' READY';
   }
 
   // --------------------------------------------------------------------------
@@ -2314,7 +2603,7 @@
     const origin = window.location.origin;
     const agentMdUrl = meta.agent_md_url || (origin + ROOT_PREFIX + '/agent.md');
     const roomUrl = meta.room_url || (origin + API_BASE);
-    const token = meta.agent_token || meta.token || '<ROOM_TOKEN>';
+    const token = app.agentToken || '<ROOM_TOKEN>';
 
     if (meta.agent_prompt_template) {
       return String(meta.agent_prompt_template)
@@ -2334,17 +2623,67 @@
     ].join('\n');
   }
 
+  // The server stores only a hash of the agent token, so a usable prompt needs a fresh
+  // token: rotating invalidates the previous one (any running agent must be re-pasted).
+  function disarmAgentPromptCopy() {
+    const a = app.rotateArmed;
+    if (!a) return;
+    clearTimeout(a.timer);
+    a.btn.textContent = a.orig;
+    app.rotateArmed = null;
+  }
+
+  // Rotating disconnects a running agent, so once an agent has been seen the first click only arms the button.
+  function requestAgentPromptCopy(btn) {
+    if (app.rotateArmed && app.rotateArmed.btn === btn) {
+      disarmAgentPromptCopy();
+      copyAgentPromptWithNewToken();
+      return;
+    }
+    disarmAgentPromptCopy();
+    const st = app.roomState || {};
+    if (!st.brain_online && !st.last_agent_heartbeat) {
+      copyAgentPromptWithNewToken();
+      return;
+    }
+    const orig = btn.textContent;
+    btn.textContent = 'CONFIRM: DISCONNECTS RUNNING AGENT';
+    showToast('A NEW AGENT PROMPT ISSUES A NEW TOKEN AND DISCONNECTS THE AGENT RUNNING NOW. CLICK AGAIN TO CONFIRM.', 'warn');
+    app.rotateArmed = { btn: btn, orig: orig, timer: setTimeout(disarmAgentPromptCopy, 8000) };
+  }
+
+  async function copyAgentPromptWithNewToken() {
+    if (app.rotatingToken) return;
+    app.rotatingToken = true;
+    try {
+      const res = await apiRequest('/agent-token/rotate', { method: 'POST' });
+      app.agentToken = (res && res.agent_token) || '';
+      app.tokenRevealed = false;
+      renderAgentPanel();
+      await copyText(buildAgentPromptText(), 'AGENT PROMPT (NEW TOKEN ISSUED, RE-PASTE INTO ANY RUNNING AGENT)');
+    } catch (err) {
+      showToast('NEW AGENT TOKEN FAILED: ' + err.message, 'err');
+    } finally {
+      app.rotatingToken = false;
+    }
+  }
+
   function openAgentPanel() {
+    renderAgentPanel();
+    openPanel(dom.panelAgent);
+  }
+
+  function renderAgentPanel() {
     const meta = app.meta || {};
     const origin = window.location.origin;
     const agentMdUrl = meta.agent_md_url || (origin + ROOT_PREFIX + '/agent.md');
     const roomUrl = meta.room_url || (origin + API_BASE);
-    const rawToken = meta.agent_token || meta.token || '';
+    const rawToken = app.agentToken;
 
     dom.agentMdUrl.textContent = agentMdUrl;
     dom.agentRoomUrl.textContent = roomUrl;
     if (!rawToken) {
-      dom.agentTokenVal.textContent = 'HOST ONLY / UNAVAILABLE';
+      dom.agentTokenVal.textContent = 'HIDDEN (STORED AS HASH) // COPY PROMPT ISSUES A NEW ONE';
       dom.btnToggleToken.disabled = true;
       dom.btnCopyToken.disabled = true;
     } else {
@@ -2354,7 +2693,6 @@
       dom.btnToggleToken.textContent = app.tokenRevealed ? 'HIDE' : 'REVEAL';
     }
     dom.agentPromptPreview.textContent = buildAgentPromptText();
-    openPanel(dom.panelAgent);
   }
 
   // --------------------------------------------------------------------------
@@ -2437,17 +2775,29 @@
 
       meta.appendChild(name);
       meta.appendChild(sub);
+      if (src.approved === false) {
+        const pendingHint = document.createElement('div');
+        pendingHint.className = 'micro';
+        pendingHint.textContent = 'The host must approve this source before questions use it.';
+        meta.appendChild(pendingHint);
+      }
 
       const actions = document.createElement('div');
       actions.className = 'rams-source-actions';
 
-      const toggleBtn = document.createElement('button');
-      toggleBtn.type = 'button';
-      toggleBtn.className = 'rams-mini-btn';
-      toggleBtn.dataset.toggleSourceId = String(src.id);
-      toggleBtn.dataset.nextEnabled = src.enabled === false ? '1' : '0';
-      toggleBtn.textContent = src.enabled === false ? 'ENABLE' : 'DISABLE';
-      actions.appendChild(toggleBtn);
+      // Enable/disable and delete: host or the source's uploader (mirrors the server's canManageSource).
+      const me = getMe();
+      const canManage = host || Boolean(me && src.uploaded_by && String(src.uploaded_by) === String(me.id));
+
+      if (canManage) {
+        const toggleBtn = document.createElement('button');
+        toggleBtn.type = 'button';
+        toggleBtn.className = 'rams-mini-btn';
+        toggleBtn.dataset.toggleSourceId = String(src.id);
+        toggleBtn.dataset.nextEnabled = src.enabled === false ? '1' : '0';
+        toggleBtn.textContent = src.enabled === false ? 'ENABLE' : 'DISABLE';
+        actions.appendChild(toggleBtn);
+      }
 
       if (host && src.approved === false) {
         const approveBtn = document.createElement('button');
@@ -2458,12 +2808,15 @@
         actions.appendChild(approveBtn);
       }
 
-      const delBtn = document.createElement('button');
-      delBtn.type = 'button';
-      delBtn.className = 'rams-mini-btn';
-      delBtn.dataset.deleteSourceId = String(src.id);
-      delBtn.textContent = 'DELETE';
-      actions.appendChild(delBtn);
+      if (canManage) {
+        const delBtn = document.createElement('button');
+        delBtn.type = 'button';
+        delBtn.className = 'rams-mini-btn';
+        delBtn.dataset.deleteSourceId = String(src.id);
+        delBtn.dataset.sourceName = String(src.filename || src.id);
+        delBtn.textContent = 'DELETE';
+        actions.appendChild(delBtn);
+      }
 
       row.appendChild(meta);
       row.appendChild(actions);
@@ -2490,18 +2843,189 @@
     await refreshSourcesList();
   }
 
-  function setSelectedSourceFile(file) {
-    app.selectedSourceFile = file || null;
-    if (file) {
-      dom.sourcesSelectedFile.textContent = file.name + ' (' + formatBytes(file.size) + ')';
+  // --------------------------------------------------------------------------
+  // Sources upload: multi-file, folder drop and .zip, with a per-file status list
+  // --------------------------------------------------------------------------
+  const SOURCE_NO_FILE_TEXT = 'NO FILE SELECTED (.PDF, .PPTX, .DOCX, .MD, .TXT, CODE, .ZIP)';
+  const SOURCE_MAX_FILE_BYTES = 25 * 1024 * 1024; // mirrors library.MaxUploadBytes
+  const SOURCE_MAX_QUEUE = 500;                   // files accepted per batch (mirrors the server's zip entry cap)
+  const SOURCE_UPLOAD_CONCURRENCY = 2;
+  const SOURCE_WALK_SKIP_DIRS = new Set(['node_modules', '.git', '__macosx']);
+
+  // The file input's accept attribute is the single allow-list; the server enforces the same types.
+  function sourceExt(name) {
+    const i = String(name || '').lastIndexOf('.');
+    return i < 0 ? '' : String(name).slice(i).toLowerCase();
+  }
+
+  const sourceAcceptedExts = (function () {
+    const set = new Set();
+    String(dom.sourcesFileInput.getAttribute('accept') || '').split(',').forEach((e) => {
+      e = e.trim().toLowerCase();
+      if (e) set.add(e);
+    });
+    return set;
+  })();
+
+  function sourceDisplayName(file) {
+    return file.__relPath || file.webkitRelativePath || file.name;
+  }
+
+  function setSelectedSourceFiles(files) {
+    const list = Array.from(files || []).filter(Boolean);
+    app.selectedSourceFiles = list;
+    app.selectedSourceFile = list[0] || null; // legacy single-file handle
+    if (list.length === 0) {
+      dom.sourcesSelectedFile.textContent = SOURCE_NO_FILE_TEXT;
+    } else if (list.length === 1) {
+      dom.sourcesSelectedFile.textContent = sourceDisplayName(list[0]) + ' (' + formatBytes(list[0].size) + ')';
     } else {
-      dom.sourcesSelectedFile.textContent = 'NO FILE SELECTED (.PDF, .PPTX, .DOCX, .MD, .TXT, CODE)';
+      const total = list.reduce((n, f) => n + f.size, 0);
+      dom.sourcesSelectedFile.textContent = list.length + ' FILES SELECTED (' + formatBytes(total) + ')';
+    }
+    // A new selection replaces the previous run's result list.
+    dom.sourcesUploadList.textContent = '';
+    dom.sourcesUploadList.hidden = true;
+    dom.sourcesUploadStatus.hidden = true;
+  }
+
+  // Single-file entry point kept for existing callers (e.g. room setup embedding the control).
+  function setSelectedSourceFile(file) {
+    setSelectedSourceFiles(file ? [file] : []);
+  }
+
+  // Read a FileSystemDirectoryReader to exhaustion (it returns batches of <=100).
+  function readAllEntries(reader) {
+    return new Promise((resolve, reject) => {
+      const all = [];
+      const next = () => reader.readEntries((batch) => {
+        if (!batch.length) { resolve(all); return; }
+        all.push.apply(all, batch);
+        next();
+      }, reject);
+      next();
+    });
+  }
+
+  function entryToFile(entry) {
+    return new Promise((resolve, reject) => entry.file(resolve, reject));
+  }
+
+  async function walkDroppedEntry(entry, out, budget) {
+    if (out.length >= budget.max) { budget.truncated = true; return; }
+    if (entry.isFile) {
+      try {
+        const f = await entryToFile(entry);
+        f.__relPath = String(entry.fullPath || entry.name).replace(/^\/+/, '');
+        out.push(f);
+      } catch (_) { /* unreadable entry: ignore */ }
+    } else if (entry.isDirectory) {
+      if (SOURCE_WALK_SKIP_DIRS.has(String(entry.name).toLowerCase())) return;
+      let children = [];
+      try { children = await readAllEntries(entry.createReader()); } catch (_) { return; }
+      for (const c of children) await walkDroppedEntry(c, out, budget);
     }
   }
 
+  // Collect dropped files, recursing into dropped folders. Entries must be grabbed synchronously
+  // from the DataTransfer inside the drop event, before the first await.
+  async function collectDroppedFiles(dt) {
+    const items = dt && dt.items ? Array.from(dt.items) : [];
+    const entries = items
+      .filter((it) => it.kind === 'file' && typeof it.webkitGetAsEntry === 'function')
+      .map((it) => it.webkitGetAsEntry())
+      .filter(Boolean);
+    const plain = dt && dt.files ? Array.from(dt.files) : [];
+    if (!entries.length) return { files: plain, truncated: false };
+    const out = [];
+    const budget = { max: SOURCE_MAX_QUEUE + 1, truncated: false };
+    for (const e of entries) await walkDroppedEntry(e, out, budget);
+    return { files: out.length ? out : plain, truncated: budget.truncated };
+  }
+
+  // Map a server rejection to a short skip reason, or '' when it is a real failure.
+  function classifySourceError(err) {
+    const msg = String((err && err.message) || '');
+    const status = err && err.status;
+    if (/nothing from this zip/i.test(msg)) return ''; // zip aborted and rolled back: a failure, shown verbatim
+    if (status === 409 || /duplicate/i.test(msg)) return 'DUPLICATE';
+    if (/quota/i.test(msg)) return 'OVER QUOTA';
+    if (status === 413 || /exceeds 25 MiB|too large/i.test(msg)) return 'TOO LARGE';
+    if (/unsupported file type/i.test(msg)) return 'UNSUPPORTED TYPE';
+    return '';
+  }
+
+  const ZIP_SKIP_LABELS = {
+    unsupported_type: 'UNSUPPORTED TYPE',
+    duplicate: 'DUPLICATE',
+    over_quota: 'OVER QUOTA',
+    too_large: 'TOO LARGE',
+    unsafe_path: 'UNSAFE PATH',
+    nested_archive: 'NESTED ARCHIVE',
+    encrypted: 'ENCRYPTED',
+    system_file: 'OS METADATA FILE',
+    symlink: 'SYMLINK',
+    empty: 'EMPTY FILE'
+  };
+
+  function renderUploadList(rows) {
+    const list = dom.sourcesUploadList;
+    list.hidden = false;
+    list.textContent = '';
+    rows.forEach((row) => {
+      const el = document.createElement('div');
+      el.className = 'rams-upload-row' + (row.child ? ' child' : '') + ' st-' + row.status;
+      const name = document.createElement('span');
+      name.className = 'rams-upload-name';
+      name.textContent = row.name;
+      name.title = row.name;
+      const st = document.createElement('span');
+      st.className = 'rams-upload-state micro';
+      const label = { queued: 'QUEUED', uploading: 'UPLOADING', done: 'DONE', skipped: 'SKIPPED', failed: 'FAILED' }[row.status];
+      st.textContent = label + (row.note ? ' \u2014 ' + row.note : '');
+      el.appendChild(name);
+      el.appendChild(st);
+      list.appendChild(el);
+    });
+  }
+
+  async function uploadOneSourceFile(item, tag) {
+    const file = item.file;
+    const fd = new FormData();
+    fd.append('file', file, file.name);
+    fd.append('tag', tag);
+    const warnings = [];
+    const lower = file.name.toLowerCase();
+
+    if (lower.endsWith('.pdf')) {
+      const pdf = await extractPdfPages(file, (p, total) => {
+        item.note = 'EXTRACTING PAGE ' + p + ' / ' + total;
+        item.onChange();
+      });
+      if (pdf.pages.length === 0) {
+        throw new Error('NONE OF THE ' + pdf.totalPages + ' PDF PAGES HAS EXTRACTABLE TEXT (SCANNED?). UPLOAD A TEXT-LAYER PDF.');
+      }
+      if (pdf.emptyPages * 2 > pdf.totalPages) {
+        warnings.push(pdf.emptyPages + ' OF ' + pdf.totalPages + ' PDF PAGES HAD NO EXTRACTABLE TEXT (SCANNED?) AND WERE SKIPPED');
+      }
+      fd.append('extracted_pages', JSON.stringify(pdf.pages));
+    }
+    item.note = lower.endsWith('.zip') ? 'UNPACKING' : 'UPLOADING & INDEXING';
+    item.onChange();
+    const created = await apiRequest('/sources', { method: 'POST', body: fd });
+    if (created && Array.isArray(created.warnings)) {
+      created.warnings.forEach((w) => warnings.push(String(w).toUpperCase()));
+    }
+    return { created, warnings };
+  }
+
+  // Upload the current selection (one or many files, .zip included). Same entry point and
+  // signature as the original single-file control; callers set the selection first.
   async function uploadSelectedSource() {
-    const file = app.selectedSourceFile;
-    if (!file) {
+    const files = (app.selectedSourceFiles && app.selectedSourceFiles.length)
+      ? app.selectedSourceFiles
+      : (app.selectedSourceFile ? [app.selectedSourceFile] : []);
+    if (!files.length) {
       showToast('SELECT A FILE FIRST', 'warn');
       return;
     }
@@ -2510,48 +3034,96 @@
     dom.btnSourceUpload.disabled = true;
     dom.sourcesUploadStatus.hidden = false;
 
-    try {
-      const fd = new FormData();
-      fd.append('file', file);
-      fd.append('tag', tag);
-      const warnings = [];
-
-      if (file.name.toLowerCase().endsWith('.pdf')) {
-        dom.sourcesUploadStatus.textContent = 'LOADING PDF.JS EXTRACTOR...';
-        const pdf = await extractPdfPages(file, (p, total) => {
-          dom.sourcesUploadStatus.textContent = 'EXTRACTING PDF PAGE ' + p + ' / ' + total + '...';
-        });
-        if (pdf.pages.length === 0) {
-          throw new Error('NONE OF THE ' + pdf.totalPages + ' PDF PAGES HAS EXTRACTABLE TEXT (SCANNED?). UPLOAD A TEXT-LAYER PDF.');
-        }
-        if (pdf.emptyPages * 2 > pdf.totalPages) {
-          warnings.push(pdf.emptyPages + ' OF ' + pdf.totalPages + ' PDF PAGES HAD NO EXTRACTABLE TEXT (SCANNED?) AND WERE SKIPPED');
-        }
-        fd.append('extracted_pages', JSON.stringify(pdf.pages));
+    // Build the queue; types the server would reject are filtered here, before any upload.
+    const items = files.map((file, i) => {
+      const item = { file, name: sourceDisplayName(file), status: 'queued', note: '', children: [], onChange: null };
+      const ext = sourceExt(file.name);
+      if (i >= SOURCE_MAX_QUEUE) {
+        item.status = 'skipped'; item.note = 'TOO MANY FILES (MAX ' + SOURCE_MAX_QUEUE + ')';
+      } else if (!sourceAcceptedExts.has(ext) && ext !== '.zip') {
+        item.status = 'skipped'; item.note = 'UNSUPPORTED TYPE';
+      } else if (file.size > SOURCE_MAX_FILE_BYTES) {
+        item.status = 'skipped'; item.note = 'TOO LARGE (' + formatBytes(file.size) + ' > 25 MB)';
+      } else if (file.size === 0) {
+        item.status = 'skipped'; item.note = 'EMPTY FILE';
       }
+      return item;
+    });
 
-      dom.sourcesUploadStatus.textContent = 'UPLOADING & INDEXING IN FTS5...';
-      const created = await apiRequest('/sources', {
-        method: 'POST',
-        body: fd
+    const counts = { uploaded: 0, skipped: 0, failed: 0 };
+    const rerender = () => {
+      const rows = [];
+      items.forEach((it) => {
+        rows.push({ name: it.name, status: it.status, note: it.note });
+        it.children.forEach((c) => rows.push(Object.assign({ child: true }, c)));
       });
-      if (created && Array.isArray(created.warnings)) {
-        created.warnings.forEach((w) => warnings.push(String(w).toUpperCase()));
-      }
+      renderUploadList(rows);
+      const doneN = items.filter((it) => it.status !== 'queued' && it.status !== 'uploading').length;
+      dom.sourcesUploadStatus.textContent = 'UPLOADING ' + doneN + ' / ' + items.length + '...';
+    };
+    items.forEach((it) => { it.onChange = rerender; });
+    rerender();
 
-      setSelectedSourceFile(null);
-      dom.sourcesFileInput.value = '';
-      if (warnings.length) {
-        dom.sourcesUploadStatus.textContent = 'UPLOADED WITH WARNINGS: ' + warnings.join('; ');
-        showToast('SOURCE UPLOADED — ' + warnings[0], 'warn');
-      } else {
-        dom.sourcesUploadStatus.hidden = true;
-        showToast('SOURCE UPLOADED & INDEXED', 'ok');
+    let cursor = 0;
+    async function worker() {
+      while (cursor < items.length) {
+        const item = items[cursor++];
+        if (item.status !== 'queued') continue;
+        item.status = 'uploading';
+        item.note = '';
+        rerender();
+        try {
+          const { created, warnings } = await uploadOneSourceFile(item, tag);
+          item.status = 'done';
+          item.note = '';
+          if (created && created.archive) {
+            const added = Array.isArray(created.added) ? created.added : [];
+            const skipped = Array.isArray(created.skipped) ? created.skipped : [];
+            item.note = added.length + ' ADDED, ' + skipped.length + ' SKIPPED';
+            added.forEach((a) => item.children.push({ name: a.entry || a.filename, status: 'done', note: '' }));
+            skipped.forEach((s) => item.children.push({
+              name: s.name, status: 'skipped', note: ZIP_SKIP_LABELS[s.code] || String(s.reason || s.code || '').toUpperCase()
+            }));
+            counts.uploaded += added.length;
+            counts.skipped += skipped.length;
+          } else {
+            counts.uploaded++;
+            if (warnings.length) item.note = warnings.join('; ');
+          }
+        } catch (err) {
+          const reason = classifySourceError(err);
+          if (reason) {
+            item.status = 'skipped'; item.note = reason; counts.skipped++;
+          } else {
+            item.status = 'failed'; item.note = String((err && err.message) || 'UPLOAD FAILED').toUpperCase(); counts.failed++;
+          }
+        }
+        rerender();
       }
+    }
+
+    try {
+      items.forEach((it) => { if (it.status === 'skipped') counts.skipped++; });
+      const workers = [];
+      for (let i = 0; i < SOURCE_UPLOAD_CONCURRENCY; i++) workers.push(worker());
+      await Promise.all(workers);
+
+      let summary = counts.uploaded + ' UPLOADED, ' + counts.skipped + ' SKIPPED';
+      if (counts.failed) summary += ', ' + counts.failed + ' FAILED';
+      dom.sourcesUploadStatus.textContent = summary;
+      showToast(summary, counts.failed ? 'err' : (counts.uploaded ? 'ok' : 'warn'));
+
+      setSelectedSourceFiles([]);
+      // setSelectedSourceFiles clears the result list; draw the final state again.
+      const rows = [];
+      items.forEach((it) => {
+        rows.push({ name: it.name, status: it.status, note: it.note });
+        it.children.forEach((c) => rows.push(Object.assign({ child: true }, c)));
+      });
+      renderUploadList(rows);
+      dom.sourcesUploadStatus.hidden = false;
+      dom.sourcesFileInput.value = '';
       await refreshSourcesList();
-    } catch (err) {
-      dom.sourcesUploadStatus.textContent = 'UPLOAD FAILED: ' + err.message;
-      showToast('SOURCE UPLOAD FAILED: ' + err.message, 'err');
     } finally {
       dom.btnSourceUpload.disabled = false;
     }
@@ -2799,7 +3371,14 @@
       });
       if (!res.ok) {
         const txt = await res.text().catch(() => '');
-        throw new Error(txt || ('HTTP ' + res.status));
+        let detail = txt;
+        try {
+          const obj = JSON.parse(txt);
+          detail = (obj && (obj.error || obj.message)) || txt;
+        } catch (_) {
+          // plain text body
+        }
+        throw new Error(detail || ('HTTP ' + res.status));
       }
       const disp = res.headers.get('content-disposition') || '';
       const fnMatch = disp.match(/filename="?([^"]+)"?/i);
@@ -2823,8 +3402,17 @@
   async function handleImportPackFile(file) {
     if (!file) return;
     try {
-      const txt = await file.text();
-      const parsed = JSON.parse(txt);
+      let parsed;
+      try {
+        parsed = JSON.parse(await file.text());
+      } catch (_) {
+        showToast("That file isn't valid JSON", 'err');
+        return;
+      }
+      if (!parsed || !Array.isArray(parsed.questions)) {
+        showToast('Not a LockIn pack', 'err');
+        return;
+      }
       await apiRequest('/import', {
         method: 'POST',
         body: parsed
@@ -2868,7 +3456,12 @@
     const q = getQuestion(app.roomState);
     if (!q || app.lockedIn) return;
     if (!hasLockableDraft(q)) {
-      showToast('PICK OR ENTER AN ANSWER FIRST', 'warn');
+      const isNumeric = q && String(q.type || q.q_type || 'single').toLowerCase() === 'numeric';
+      if (isNumeric && dom.numericInput.value.trim()) {
+        showToast('ENTER A NUMBER OR A FRACTION LIKE 3/4', 'err');
+      } else {
+        showToast('PICK OR ENTER AN ANSWER FIRST', 'warn');
+      }
       return;
     }
     if (app.numericDebounceId) {
@@ -2929,13 +3522,25 @@
   async function skipQuestion() {
     const q = getQuestion(app.roomState);
     if (!q) return;
+    if (!confirm('Reveal the answer for everyone now? Unanswered players get no credit.')) return;
     try {
       await apiRequest('/skip', {
         method: 'POST',
         body: { question_id: q.id }
       });
     } catch (err) {
-      showToast('SKIP FAILED: ' + err.message, 'err');
+      showToast('REVEAL FOR ALL FAILED: ' + err.message, 'err');
+    }
+  }
+
+  async function addTime() {
+    dom.btnAddTime.disabled = true;
+    try {
+      await apiRequest('/add-time', { method: 'POST', body: { seconds: 30 } });
+    } catch (err) {
+      showToast('COULDN\'T ADD TIME: ' + err.message, 'err');
+    } finally {
+      dom.btnAddTime.disabled = false;
     }
   }
 
@@ -3000,6 +3605,7 @@
     const raw = String((err && err.message) || err || '');
     const detail = raw.replace(/^auth:\s*/i, '').replace(/^username or password validation failed:?\s*/i, '').trim();
     if (err && err.status === 429) return 'TOO MANY ATTEMPTS, TRY AGAIN SHORTLY';
+    if (/invalid invite code/i.test(detail)) return 'That referral code isn\'t right. Check it with the person who invited you.';
     if (!detail) return 'USERNAME: 3-32 CHARS (A-Z 0-9 _ . -); PASSWORD: AT LEAST 8 CHARS';
     return detail.charAt(0).toUpperCase() + detail.slice(1);
   }
@@ -3022,14 +3628,18 @@
 
   async function addDirective(text, remaining) {
     const clean = String(text || '').trim();
-    if (!clean) return;
+    if (!clean) {
+      showToast('Type a directive first', 'warn');
+      return;
+    }
     try {
       await apiRequest('/directives', {
         method: 'POST',
         body: { text: clean, remaining: remaining }
       });
       dom.directiveInput.value = '';
-      showToast('DIRECTIVE APPLIED (5S BUFFER DEBOUNCE)', 'ok');
+      const brainMode = String((app.roomState && app.roomState.brain_mode) || (app.meta && app.meta.brain_mode) || 'agent').toLowerCase();
+      showToast(brainMode === 'agent' ? 'DIRECTIVE ADDED' : 'DIRECTIVE ADDED · QUEUED QUESTIONS REGENERATE IN 5S', 'ok');
     } catch (err) {
       showToast('DIRECTIVE ERROR: ' + err.message, 'err');
     }
@@ -3078,6 +3688,7 @@
         if (q && String(app.roomState.state).toUpperCase() === 'REVEALED') {
           renderClarifyList(dom.clarifyList, app.roomState.clarify);
           dom.clarifyStreaming.hidden = !app.roomState.clarify_streaming;
+          renderVoteNext(app.roomState);
         }
       }
     } else if (eventName === 'directives' && payload) {
@@ -3107,6 +3718,14 @@
       es = new EventSource(url);
       es.onopen = () => {
         app.sseConnected = true;
+        checkUiBuild();
+      };
+      es.onerror = () => {
+        if (app.roomGone) {
+          es.close();
+          return;
+        }
+        probeRoomAlive();
       };
       ['state', 'clarify', 'directives', 'sources', 'toast'].forEach((evName) => {
         es.addEventListener(evName, (ev) => {
@@ -3326,8 +3945,11 @@
         await fetchGlobalMeta();
         if (isHostedMode() && !IS_ROOM_ROUTE) {
           renderHostedView();
+          showToast('SIGNED OUT', 'ok');
         } else {
-          window.location.reload();
+          // In a room, leave for the home page rather than reloading into a bare join gate.
+          try { window.sessionStorage.setItem('lockin_flash', 'SIGNED OUT'); } catch (_) { /* private mode */ }
+          window.location.href = (ROOT_PREFIX || '') + '/';
         }
       } catch (err) {
         showToast('LOGOUT FAILED: ' + err.message, 'err');
@@ -3335,6 +3957,26 @@
     });
 
     dom.authTabLogin.addEventListener('click', () => setAuthTab('login'));
+    const openAuth = (tab) => {
+      app.authOpen = true;
+      app.authTab = tab;
+      renderHostedView();
+      window.scrollTo(0, 0);
+      const first = tab === 'register'
+        ? (dom.regInviteWrap.hidden ? $('reg-username') : dom.regInviteCode)
+        : $('login-username');
+      if (first) first.focus({ preventScroll: true });
+    };
+    dom.landingSignupBtn.addEventListener('click', () => openAuth('register'));
+    dom.landingLoginBtn.addEventListener('click', () => openAuth('login'));
+    $('auth-back-btn').addEventListener('click', () => {
+      app.authOpen = false;
+      if (new URLSearchParams(window.location.search).has('next')) {
+        window.history.replaceState(null, '', window.location.pathname);
+      }
+      renderHostedView();
+      window.scrollTo(0, 0);
+    });
     dom.authTabRegister.addEventListener('click', () => setAuthTab('register'));
 
     dom.loginForm.addEventListener('submit', async (e) => {
@@ -3388,10 +4030,35 @@
       }
     });
 
+    const setCreateRoomError = (msg) => {
+      dom.createRoomError.textContent = msg || '';
+      dom.createRoomError.hidden = !msg;
+    };
+    // Reject < and > before submit: checked as the user types and again on submit.
+    const checkCreateRoomTitle = () => {
+      if (/[<>]/.test(dom.createRoomTitle.value)) {
+        setCreateRoomError("Room titles can't contain < or >.");
+        return false;
+      }
+      setCreateRoomError('');
+      return true;
+    };
+    dom.createRoomTitle.addEventListener('input', checkCreateRoomTitle);
+    dom.createRoomAllowGuests.addEventListener('change', syncCreateRoomGuests);
+    syncCreateRoomGuests();
+
     dom.createRoomForm.addEventListener('submit', async (e) => {
       e.preventDefault();
       const title = dom.createRoomTitle.value.trim();
-      if (!title) return;
+      if (!title) {
+        setCreateRoomError('Enter a room title.');
+        dom.createRoomTitle.focus();
+        return;
+      }
+      if (!checkCreateRoomTitle()) {
+        dom.createRoomTitle.focus();
+        return;
+      }
       try {
         const res = await apiGlobal('/rooms', {
           method: 'POST',
@@ -3404,6 +4071,7 @@
           }
         });
         dom.createRoomTitle.value = '';
+        setCreateRoomError('');
         showToast('ROOM CREATED: ' + ((res && (res.id || (res.room && res.room.id))) || title), 'ok');
         await loadHostedDashboard();
       } catch (err) {
@@ -3412,6 +4080,8 @@
     });
 
     dom.btnRefreshRooms.addEventListener('click', loadHostedDashboard);
+    dom.createRoomBrain.addEventListener('change', syncCreateRoomChoices);
+    dom.createRoomPolicy.addEventListener('change', syncCreateRoomChoices);
 
     dom.roomsList.addEventListener('click', async (e) => {
       const openBtn = e.target.closest('[data-open-room-id]');
@@ -3424,12 +4094,13 @@
       if (copyBtn) {
         const rid = copyBtn.dataset.copyRoomId;
         const url = window.location.origin + ROOT_PREFIX + '/r/' + encodeURIComponent(rid);
-        copyText(url, 'GUEST ROOM LINK');
+        copyText(url, copyBtn.dataset.authOnly ? 'ROOM LINK (SIGN-IN REQUIRED TO OPEN IT)' : 'GUEST ROOM LINK');
         return;
       }
       const delBtn = e.target.closest('[data-delete-room-id]');
       if (delBtn) {
         const rid = delBtn.dataset.deleteRoomId;
+        if (!confirm('Delete room "' + delBtn.dataset.roomTitle + '"? This removes its history for everyone.')) return;
         try {
           await apiGlobal('/rooms/' + encodeURIComponent(rid), { method: 'DELETE' });
           showToast('ROOM DELETED', 'ok');
@@ -3445,7 +4116,7 @@
     dom.mobPairBtn.addEventListener('click', () => openPanel(dom.panelPair));
     dom.btnOpenAgent.addEventListener('click', openAgentPanel);
     dom.mobAgentBtn.addEventListener('click', openAgentPanel);
-    dom.waitingAgentBtn.addEventListener('click', openAgentPanel);
+    dom.waitingAgentBtn.addEventListener('click', () => requestAgentPromptCopy(dom.waitingAgentBtn));
     dom.btnOpenSources.addEventListener('click', openSourcesPanel);
     dom.mobSourcesBtn.addEventListener('click', openSourcesPanel);
     dom.btnRailOpenSources.addEventListener('click', openSourcesPanel);
@@ -3470,8 +4141,7 @@
     // Sources dropzone & upload
     dom.btnSourcesBrowse.addEventListener('click', () => dom.sourcesFileInput.click());
     dom.sourcesFileInput.addEventListener('change', () => {
-      const f = dom.sourcesFileInput.files && dom.sourcesFileInput.files[0];
-      setSelectedSourceFile(f || null);
+      setSelectedSourceFiles(dom.sourcesFileInput.files);
     });
     dom.sourcesDropzone.addEventListener('dragover', (e) => {
       e.preventDefault();
@@ -3480,11 +4150,13 @@
     dom.sourcesDropzone.addEventListener('dragleave', () => {
       dom.sourcesDropzone.classList.remove('drag-over');
     });
-    dom.sourcesDropzone.addEventListener('drop', (e) => {
+    dom.sourcesDropzone.addEventListener('drop', async (e) => {
       e.preventDefault();
       dom.sourcesDropzone.classList.remove('drag-over');
-      const f = e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files[0];
-      if (f) setSelectedSourceFile(f);
+      const { files, truncated } = await collectDroppedFiles(e.dataTransfer);
+      if (!files.length) return;
+      setSelectedSourceFiles(files);
+      if (truncated) showToast('FOLDER HAS MORE THAN ' + SOURCE_MAX_QUEUE + ' FILES; EXTRA FILES WILL BE SKIPPED', 'warn');
     });
     dom.btnSourceUpload.addEventListener('click', uploadSelectedSource);
     dom.btnRefreshSources.addEventListener('click', refreshSourcesList);
@@ -3525,6 +4197,7 @@
       const delBtn = e.target.closest('[data-delete-source-id]');
       if (delBtn) {
         const sid = delBtn.dataset.deleteSourceId;
+        if (!confirm('Delete source "' + delBtn.dataset.sourceName + '"? Its indexed text is removed.')) return;
         try {
           await apiRequest('/sources/' + encodeURIComponent(sid), { method: 'DELETE' });
           showToast('SOURCE REMOVED', 'ok');
@@ -3536,9 +4209,9 @@
     });
 
     // History exports & pack import
-    dom.btnExportMd.addEventListener('click', () => downloadExport('misses-md', 'grind-misses.md'));
-    dom.btnExportTex.addEventListener('click', () => downloadExport('misses-tex', 'grind-cheatsheet.tex'));
-    dom.btnExportPack.addEventListener('click', () => downloadExport('pack-json', 'grind-pack.json'));
+    dom.btnExportMd.addEventListener('click', () => downloadExport('misses-md', 'lockin-misses.md'));
+    dom.btnExportTex.addEventListener('click', () => downloadExport('misses-tex', 'lockin-cheatsheet.tex'));
+    dom.btnExportPack.addEventListener('click', () => downloadExport('pack-json', 'lockin-pack.json'));
     dom.btnImportPack.addEventListener('click', () => dom.importPackInput.click());
     dom.importPackInput.addEventListener('change', () => {
       const f = dom.importPackInput.files && dom.importPackInput.files[0];
@@ -3550,7 +4223,7 @@
       e.preventDefault();
       const name = dom.joinNameInput.value.trim();
       if (!name) {
-        setJoinError('Enter a display name (letters, numbers or spaces).');
+        setJoinError('Enter a display name (up to 40 characters).');
         dom.joinNameInput.focus();
         return;
       }
@@ -3570,9 +4243,10 @@
     dom.joinNameInput.addEventListener('input', () => setJoinError(''));
 
     async function claimPairCode(codeRaw) {
-      const code = String(codeRaw || '').trim();
-      if (!/^\d{4}$/.test(code)) {
-        showToast('ENTER A VALID 4-DIGIT CODE', 'warn');
+      const code = String(codeRaw || '').trim().toUpperCase();
+      // Server alphabet (internal/auth): A-Z without I and O, digits 2-9; six characters.
+      if (!/^[A-HJ-NP-Z2-9]{6}$/.test(code)) {
+        showToast('ENTER THE 6-CHARACTER PAIR CODE (LETTERS AND DIGITS)', 'warn');
         return;
       }
       try {
@@ -3581,6 +4255,8 @@
           body: { code }
         });
         closeAllPanels();
+        await fetchGlobalMeta().catch(() => {}); // a paired device is room-only: refresh header/DASHBOARD
+        renderHostedChrome();
         await bootstrapRoomState();
         if (typeof app.reconnectSse === 'function') app.reconnectSse();
         showToast('DEVICE PAIRED SUCCESSFULLY', 'ok');
@@ -3588,6 +4264,13 @@
         showToast('PAIR CLAIM FAILED: ' + err.message, 'err');
       }
     }
+
+    [dom.joinPairInput, dom.pairClaimInput].forEach((inp) => {
+      inp.addEventListener('input', () => {
+        const up = inp.value.toUpperCase().replace(/[^A-Z0-9]/g, '');
+        if (up !== inp.value) inp.value = up;
+      });
+    });
 
     dom.joinPairForm.addEventListener('submit', (e) => {
       e.preventDefault();
@@ -3628,15 +4311,14 @@
     dom.btnCopyAgentMd.addEventListener('click', () => copyText(dom.agentMdUrl.textContent, 'AGENT SPEC URL'));
     dom.btnCopyRoomUrl.addEventListener('click', () => copyText(dom.agentRoomUrl.textContent, 'ROOM URL'));
     dom.btnCopyToken.addEventListener('click', () => {
-      const tok = (app.meta && (app.meta.agent_token || app.meta.token)) || '';
-      copyText(tok, 'ROOM TOKEN');
+      copyText(app.agentToken, 'ROOM TOKEN');
     });
     dom.btnToggleToken.addEventListener('click', () => {
       app.tokenRevealed = !app.tokenRevealed;
       openAgentPanel();
     });
-    dom.btnCopyAgentPrompt.addEventListener('click', () => copyText(buildAgentPromptText(), 'AGENT PROMPT'));
-    dom.btnRailCopyPrompt.addEventListener('click', () => copyText(buildAgentPromptText(), 'AGENT PROMPT'));
+    dom.btnCopyAgentPrompt.addEventListener('click', () => requestAgentPromptCopy(dom.btnCopyAgentPrompt));
+    dom.btnRailCopyPrompt.addEventListener('click', () => requestAgentPromptCopy(dom.btnRailCopyPrompt));
 
     // Option switches (delegated)
     dom.optionsList.addEventListener('click', (e) => {
@@ -3763,6 +4445,7 @@
     dom.btnLockin.addEventListener('click', lockInCurrent);
     dom.btnReveal.addEventListener('click', submitAndReveal);
     dom.btnSkip.addEventListener('click', skipQuestion);
+    dom.btnAddTime.addEventListener('click', addTime);
     dom.btnChangeAnswer.addEventListener('click', unlockCurrent);
     dom.btnVoteNext.addEventListener('click', () => advanceNext(false));
     dom.btnForceNext.addEventListener('click', () => advanceNext(true));
@@ -3784,7 +4467,11 @@
       e.preventDefault();
       const q = getQuestion(app.roomState);
       const content = dom.clarifyInput.value.trim();
-      if (!q || !content) return;
+      if (!content) {
+        showToast('Type a question first', 'warn');
+        return;
+      }
+      if (!q) return;
       try {
         await apiRequest('/clarify', {
           method: 'POST',
@@ -3926,6 +4613,84 @@
     }
   }
 
+  function isAuthRequiredError(err) {
+    return Boolean(err) && (err.status === 403 || /sign in/i.test(String(err.message || '')));
+  }
+
+  function hideRoomStages() {
+    dom.waitingStage.hidden = true;
+    dom.questionStage.hidden = true;
+    dom.optionsList.hidden = true;
+    dom.numericScope.hidden = true;
+    dom.shortScope.hidden = true;
+    dom.orderingScope.hidden = true;
+    dom.gradingBanner.hidden = true;
+    dom.revealPanel.hidden = true;
+    dom.actionsActive.hidden = true;
+    dom.actionsRevealed.hidden = true;
+    dom.brainOfflineWarn.hidden = true;
+  }
+
+  // Signed-out visitor on a room that disallows guests: show the sign-in gate, nothing else.
+  function showAuthRequiredGate() {
+    app.authRequired = true;
+    hideRoomStages();
+    dom.hostedView.hidden = true;
+    dom.joinGate.hidden = false;
+    dom.joinRoomTitle.textContent = ((app.meta && app.meta.title) || ROOM_ID).toUpperCase();
+    dom.joinGuestWrap.hidden = true;
+    dom.joinAuthRequired.hidden = false;
+    dom.joinHostedHint.hidden = true;
+    renderTopStrip(null, null);
+  }
+
+  // The room was deleted (API/SSE answered 404): say so and offer the way out.
+  function showRoomGone() {
+    if (app.roomGone) return;
+    app.roomGone = true;
+    app.roomState = null;
+    app.timerRemaining = null;
+    hideRoomStages();
+    closeAllPanels();
+    dom.hostedView.hidden = true;
+    dom.joinGate.hidden = true;
+    dom.roomGone.hidden = false;
+    dom.roomGoneLink.href = (ROOT_PREFIX || '') + '/';
+    dom.stripSession.textContent = 'ROOM // UNAVAILABLE';
+    dom.stripTopic.textContent = ROOM_ID.toUpperCase();
+    dom.stripConstraint.textContent = 'DELETED';
+    dom.stripTimerLabel.textContent = 'STANDBY';
+    dom.stripPausedTag.hidden = true;
+    dom.stripClock.classList.add('is-idle');
+    dom.stripClock.textContent = '--:--';
+    renderHostedChrome();
+  }
+
+  let lastRoomProbe = 0;
+  // After an SSE error: a cheap meta request tells a deleted room (404) from a network blip.
+  function probeRoomAlive() {
+    const now = Date.now();
+    if (app.roomGone || app.authRequired || document.hidden || now - lastRoomProbe < 4000) return;
+    lastRoomProbe = now;
+    apiRequest('/meta').catch(() => { /* 404 is handled in requestJSON */ });
+  }
+
+  // A 401 on a dashboard call means the session ended elsewhere (e.g. logout in another tab).
+  let staleSessionBusy = false;
+  async function handleStaleSession() {
+    if (staleSessionBusy || IS_ROOM_ROUTE) return;
+    staleSessionBusy = true;
+    try {
+      await fetchGlobalMeta();
+      if (!(app.globalMeta && app.globalMeta.user)) {
+        renderHostedView();
+        showToast('SESSION ENDED. SIGN IN AGAIN.', 'warn');
+      }
+    } finally {
+      staleSessionBusy = false;
+    }
+  }
+
   async function bootstrapRoomState() {
     refreshRailSourcesCount();
     try {
@@ -3936,6 +4701,11 @@
         return;
       }
     } catch (err) {
+      if (app.roomGone) return;
+      if (isAuthRequiredError(err)) {
+        showAuthRequiredGate();
+        return;
+      }
       showToast('META LOAD ERROR: ' + err.message, 'err');
     }
 
@@ -3943,6 +4713,11 @@
       const state = await apiRequest('/snapshot');
       if (state) renderState(state);
     } catch (err) {
+      if (app.roomGone) return;
+      if (isAuthRequiredError(err)) {
+        showAuthRequiredGate();
+        return;
+      }
       if (app.meta) {
         renderState({
           room_id: ROOM_ID,
@@ -3962,14 +4737,38 @@
     bindEvents();
     setInterval(renderClock, 1000);
 
-    await fetchGlobalMeta();
-    if (isHostedMode() && !IS_ROOM_ROUTE) {
-      renderHostedView();
-      return;
+    try {
+      const flash = window.sessionStorage.getItem('lockin_flash');
+      if (flash) {
+        window.sessionStorage.removeItem('lockin_flash');
+        showToast(flash, 'ok');
+      }
+    } catch (_) {
+      // sessionStorage unavailable
+    }
+
+    try {
+      await fetchGlobalMeta();
+      if (isHostedMode() && !IS_ROOM_ROUTE) {
+        renderHostedView();
+        initUiBuildWatch();
+        return;
+      }
+      renderHostedChrome(); // join-gate chrome from the first paint, before the room answers
+    } finally {
+      // The grid stays hidden (style.css) until we know whether / is the hosted dashboard or
+      // the room; otherwise the room layout flashes before the dashboard replaces it.
+      dom.appGrid.classList.add('is-ready');
     }
 
     await bootstrapRoomState();
     initSseTransport();
+    initUiBuildWatch();
+    // The event stream of a deleted room can stay open without ever erroring, so also poll.
+    setInterval(probeRoomAlive, 20000);
+    document.addEventListener('visibilitychange', () => {
+      if (document.visibilityState === 'visible') probeRoomAlive();
+    });
   }
 
   if (document.readyState === 'loading') {
