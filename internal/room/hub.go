@@ -38,6 +38,8 @@ const (
 	defaultTickInterval        = 1 * time.Second
 	defaultClarifyTimeout      = 60 * time.Second
 	defaultDisconnectGrace     = 15 * time.Second
+	defaultBroadcastInterval   = 150 * time.Millisecond
+	defaultMaxPlayers          = 100
 	defaultLongQuestionGrace   = 60 * time.Second
 	maxDirectiveRemaining      = 100
 	directiveRateWindow        = 1 * time.Minute
@@ -50,6 +52,10 @@ var (
 	ErrNoSpacedRep  = errors.New("room: no spaced-repetition questions due")
 	ErrBadInput     = errors.New("room: invalid request payload")
 	ErrNotFound     = errors.New("room: resource not found")
+	ErrRoomFull     = errors.New("room: player limit reached")
+
+	// ErrAnswerLocked rejects answer changes after lock-in until the player unlocks (409).
+	ErrAnswerLocked = fmt.Errorf("%w: answer is locked in (unlock to change it)", ErrInvalidState)
 )
 
 // ValidationRejectedError carries structured 422 validation errors on /push.
@@ -75,6 +81,8 @@ type Config struct {
 	ClarifyTimeout      time.Duration // how long an unanswered Ask Why blocks vote-to-next (default 60s)
 	DisconnectGrace     time.Duration // dropped SSE stream counts as idle only after this (default 15s; <0 disables)
 	LongQuestionGrace   time.Duration // extra blur grace on numeric/short_answer while ACTIVE (default 60s; <0 disables)
+	MaxPlayers          int           // max members per room (default 100; <0 unlimited); existing members may always rejoin
+	BroadcastInterval   time.Duration // min gap between coalesced SSE state broadcasts (default 150ms; <0 broadcasts every change immediately)
 	RNG                 *rand.Rand
 	NowFunc             func() time.Time
 	OnUserActivity      func(roomID string)
@@ -134,11 +142,14 @@ type HistoryItem struct {
 
 // HistoryDetail returns full revealed question review + clarifies for history inspection.
 type HistoryDetail struct {
-	Question    question.RevealedQuestionDTO `json:"question"`
-	Clarify     []db.ClarifyRow              `json:"clarify"`
-	MyScore     *float64                     `json:"my_score,omitempty"`
-	Submissions []SubmissionView             `json:"submissions,omitempty"`
-	Revisions   []db.QuestionRevisionRow     `json:"revisions,omitempty"`
+	Question question.RevealedQuestionDTO `json:"question"`
+	Clarify  []db.ClarifyRow              `json:"clarify"`
+	MyScore  *float64                     `json:"my_score,omitempty"`
+	// MySubmission is the caller's own answer (nil if they did not answer); an ungraded
+	// short_answer here can still be self-graded via POST /self-grade with this question_id.
+	MySubmission *SubmissionView          `json:"my_submission,omitempty"`
+	Submissions  []SubmissionView         `json:"submissions,omitempty"`
+	Revisions    []db.QuestionRevisionRow `json:"revisions,omitempty"`
 }
 
 // DirectiveDTO serializes an active room steering directive cleanly.
@@ -153,28 +164,33 @@ type DirectiveDTO struct {
 // PublicRoomState is serialized to browsers via /meta, /snapshot, and SSE.
 // Question uses PublicQuestionDTO while ACTIVE/GRADING/PAUSED so answers never leak on wire.
 type PublicRoomState struct {
-	RoomID             string           `json:"room_id"`
-	Title              string           `json:"title"`
-	BrainMode          string           `json:"brain_mode"`
-	TargetPolicy       string           `json:"target_policy"`
-	AllowGuests        bool             `json:"allow_guests"`
-	AllowGuestUploads  bool             `json:"allow_guest_uploads"`
-	State              string           `json:"state"`
-	TimerRemaining     *int             `json:"timer_remaining"`
-	BufferCount        int              `json:"buffer_count"`
-	SpacedRepDue       int              `json:"spaced_rep_due"`
-	BrainOnline        bool             `json:"brain_online"`
-	LastAgentHeartbeat int64            `json:"last_agent_heartbeat,omitempty"`
-	ClarifyStreaming   bool             `json:"clarify_streaming"`
-	SelfGradeRequired  bool             `json:"self_grade_required,omitempty"`
-	Me                 *UserView        `json:"me,omitempty"`
-	Question           any              `json:"question,omitempty"`
-	MySubmission       *SubmissionView  `json:"my_submission,omitempty"`
-	Submissions        []SubmissionView `json:"submissions,omitempty"`
-	Players            []PlayerSnapshot `json:"players"`
-	Directives         []DirectiveDTO   `json:"directives"`
-	Clarify            []db.ClarifyRow  `json:"clarify,omitempty"`
-	History            []HistoryItem    `json:"history"`
+	RoomID             string    `json:"room_id"`
+	Title              string    `json:"title"`
+	BrainMode          string    `json:"brain_mode"`
+	TargetPolicy       string    `json:"target_policy"`
+	AllowGuests        bool      `json:"allow_guests"`
+	AllowGuestUploads  bool      `json:"allow_guest_uploads"`
+	State              string    `json:"state"`
+	TimerRemaining     *int      `json:"timer_remaining"`
+	BufferCount        int       `json:"buffer_count"`
+	SpacedRepDue       int       `json:"spaced_rep_due"`
+	BrainOnline        bool      `json:"brain_online"`
+	LastAgentHeartbeat int64     `json:"last_agent_heartbeat,omitempty"`
+	ClarifyStreaming   bool      `json:"clarify_streaming"`
+	SelfGradeRequired  bool      `json:"self_grade_required,omitempty"`
+	Me                 *UserView `json:"me,omitempty"`
+	// Per-caller capabilities (mirroring the server-side checks) so the UI never offers
+	// controls that would be rejected. Local loopback operators are hosts via /meta is_host.
+	IsHost       bool             `json:"is_host"`
+	CanUpload    bool             `json:"can_upload"`
+	CanSteer     bool             `json:"can_steer"`
+	Question     any              `json:"question,omitempty"`
+	MySubmission *SubmissionView  `json:"my_submission,omitempty"`
+	Submissions  []SubmissionView `json:"submissions,omitempty"`
+	Players      []PlayerSnapshot `json:"players"`
+	Directives   []DirectiveDTO   `json:"directives"`
+	Clarify      []db.ClarifyRow  `json:"clarify,omitempty"`
+	History      []HistoryItem    `json:"history"`
 }
 
 // UntrustedText marks user-generated text passed to an AI agent inside boundary tags.
@@ -305,21 +321,129 @@ type AnswerInput struct {
 	Order      []string `json:"order,omitempty"`
 }
 
-// SSEClient represents a subscribed SSE stream receiver.
+// maxPendingSSEEvents bounds the per-client queue of non-state events (clarify, directives, ...).
+const maxPendingSSEEvents = 64
+
+type queuedSSEEvent struct {
+	id  uint64
+	msg SSEMessage
+}
+
+// SSEClient represents a subscribed SSE stream receiver. State snapshots are "latest wins"
+// (a single slot that is overwritten); other events go through a small FIFO queue and are
+// delivered ahead of the pending state.
 type SSEClient struct {
 	userID string
-	ch     chan SSEMessage
+	out    chan SSEMessage
+	notify chan struct{} // cap 1: new data pending
+	done   chan struct{}
+	stop   sync.Once
+
+	mu       sync.Mutex
+	state    SSEMessage
+	hasState bool
+	stateSeq uint64
+	events   []queuedSSEEvent
+	eventSeq uint64
+}
+
+func newSSEClient(userID string) *SSEClient {
+	c := &SSEClient{
+		userID: userID,
+		out:    make(chan SSEMessage),
+		notify: make(chan struct{}, 1),
+		done:   make(chan struct{}),
+	}
+	go c.pump()
+	return c
 }
 
 // Events returns the read-only SSE event channel for this subscriber.
 func (c *SSEClient) Events() <-chan SSEMessage {
-	return c.ch
+	return c.out
+}
+
+func (c *SSEClient) wake() {
+	select {
+	case c.notify <- struct{}{}:
+	default:
+	}
+}
+
+func (c *SSEClient) push(msg SSEMessage) {
+	c.mu.Lock()
+	if msg.Event == "state" {
+		c.state, c.hasState = msg, true
+		c.stateSeq++
+	} else {
+		if len(c.events) >= maxPendingSSEEvents {
+			c.events = c.events[1:] // slow consumer: drop oldest
+		}
+		c.eventSeq++
+		c.events = append(c.events, queuedSSEEvent{id: c.eventSeq, msg: msg})
+	}
+	c.mu.Unlock()
+	c.wake()
+}
+
+func (c *SSEClient) close() {
+	c.stop.Do(func() { close(c.done) })
+}
+
+// pump moves pending messages to the unbuffered out channel. It re-evaluates on every new
+// push while blocked on a slow reader, so the state eventually sent is always the latest.
+func (c *SSEClient) pump() {
+	for {
+		c.mu.Lock()
+		var (
+			msg     SSEMessage
+			isEvent bool
+			id      uint64
+			ok      bool
+		)
+		switch {
+		case len(c.events) > 0:
+			msg, isEvent, id, ok = c.events[0].msg, true, c.events[0].id, true
+		case c.hasState:
+			msg, id, ok = c.state, c.stateSeq, true
+		}
+		c.mu.Unlock()
+
+		if !ok {
+			select {
+			case <-c.notify:
+				continue
+			case <-c.done:
+				return
+			}
+		}
+		select {
+		case c.out <- msg:
+			c.mu.Lock()
+			if isEvent {
+				if len(c.events) > 0 && c.events[0].id == id {
+					c.events = c.events[1:]
+					if len(c.events) == 0 {
+						c.events = nil
+					}
+				}
+			} else if c.stateSeq == id {
+				c.hasState = false
+				c.state = SSEMessage{}
+			}
+			c.mu.Unlock()
+		case <-c.notify:
+		case <-c.done:
+			return
+		}
+	}
 }
 
 type playerRuntime struct {
 	userID      string
 	displayName string
 	role        string
+	guestUser   bool // users.is_guest (anonymous device identity, incl. local-mode players)
 	sseConns    int
 	online      bool
 	blurred     bool
@@ -350,6 +474,9 @@ type Hub struct {
 	currentTurnCounted bool
 	dirChanged         bool
 	flushTimer         *time.Timer
+	stateDirty         bool        // SSE state broadcast pending (coalesced)
+	bcastTimer         *time.Timer // scheduled flush of pending state broadcast
+	lastBroadcast      time.Time   // wall-clock time of the last state flush
 	lastAgentHB        time.Time
 	brainOnline        bool
 	engineOnline       bool
@@ -404,6 +531,12 @@ func NewHub(database *db.DB, cfg Config) (*Hub, error) {
 	}
 	if cfg.ClarifyTimeout <= 0 {
 		cfg.ClarifyTimeout = defaultClarifyTimeout
+	}
+	if cfg.MaxPlayers == 0 {
+		cfg.MaxPlayers = defaultMaxPlayers
+	}
+	if cfg.BroadcastInterval == 0 {
+		cfg.BroadcastInterval = defaultBroadcastInterval
 	}
 	switch {
 	case cfg.DisconnectGrace == 0:
@@ -465,6 +598,7 @@ func (h *Hub) hydrateLocked() error {
 			userID:      m.UserID,
 			displayName: m.DisplayName,
 			role:        m.Role,
+			guestUser:   m.IsGuest,
 			online:      false,
 			blurred:     true,
 		}
@@ -528,6 +662,13 @@ func (h *Hub) Close() {
 	if h.flushTimer != nil {
 		h.flushTimer.Stop()
 		h.flushTimer = nil
+	}
+	if h.bcastTimer != nil {
+		h.bcastTimer.Stop()
+		h.bcastTimer = nil
+	}
+	for c := range h.sseSubs {
+		c.close()
 	}
 	for ch := range h.waiters {
 		close(ch)
@@ -635,22 +776,44 @@ func (h *Hub) onTick() {
 type sseDispatch struct {
 	client *SSEClient
 	msg    SSEMessage
-	state  *PublicRoomState
 }
 
 func deliverSSE(items []sseDispatch) {
 	for _, it := range items {
-		msg := it.msg
-		if it.state != nil {
-			raw, _ := json.Marshal(it.state)
-			msg = SSEMessage{Event: "state", Data: raw}
-		}
-		select {
-		case it.client.ch <- msg:
-		default:
-			// Slow consumer buffer full; drop stale snapshot safely.
-		}
+		it.client.push(it.msg)
 	}
+}
+
+// scheduleStateBroadcastLocked marks the room state dirty. With coalescing enabled the
+// actual broadcast runs at most once per BroadcastInterval (the first change after a quiet
+// period goes out immediately).
+func (h *Hub) scheduleStateBroadcastLocked() {
+	if h.closed {
+		return
+	}
+	h.stateDirty = true
+	if h.bcastTimer != nil {
+		return
+	}
+	delay := h.cfg.BroadcastInterval - time.Since(h.lastBroadcast)
+	if delay < 0 {
+		delay = 0
+	}
+	h.bcastTimer = time.AfterFunc(delay, h.flushState)
+}
+
+func (h *Hub) flushState() {
+	h.mu.Lock()
+	h.bcastTimer = nil
+	if h.closed || !h.stateDirty {
+		h.mu.Unlock()
+		return
+	}
+	h.stateDirty = false
+	h.lastBroadcast = time.Now()
+	msgs := h.buildAllClientStatesLocked()
+	h.mu.Unlock()
+	deliverSSE(msgs)
 }
 
 func hasAnswerContent(sub question.AnswerSubmission) bool {
@@ -844,6 +1007,13 @@ func (h *Hub) JoinWithRole(displayName, role string, claimHostIfVacant bool) (*U
 		}
 	}
 
+	if !(claimHostIfVacant && !h.hasHostLocked()) { // a vacant host seat can always be claimed
+		if err := h.checkCapacityLocked(user); err != nil {
+			h.mu.Unlock()
+			return nil, err
+		}
+	}
+
 	if user == nil {
 		if claimHostIfVacant && !h.hasHostLocked() {
 			role = "host"
@@ -862,6 +1032,7 @@ func (h *Hub) JoinWithRole(displayName, role string, claimHostIfVacant bool) (*U
 	}
 
 	pr := h.ensurePlayerLocked(user.ID, user.DisplayName, role)
+	pr.guestUser = user.IsGuest
 	pr.online = true
 	pr.blurred = false
 	h.dbCacheValid = false
@@ -872,6 +1043,23 @@ func (h *Hub) JoinWithRole(displayName, role string, claimHostIfVacant bool) (*U
 	deliverSSE(msgs)
 	h.emitUserActivity()
 	return &UserView{ID: user.ID, DisplayName: user.DisplayName, Role: role}, nil
+}
+
+// checkCapacityLocked rejects a join that would add a new member beyond MaxPlayers.
+// user is nil for a brand-new account; existing members may always rejoin.
+func (h *Hub) checkCapacityLocked(user *db.User) error {
+	if h.cfg.MaxPlayers < 0 {
+		return nil
+	}
+	if user != nil {
+		if _, ok := h.players[user.ID]; ok {
+			return nil
+		}
+	}
+	if len(h.players) >= h.cfg.MaxPlayers {
+		return fmt.Errorf("%w: this room already has %d players", ErrRoomFull, h.cfg.MaxPlayers)
+	}
+	return nil
 }
 
 func (h *Hub) hasHostLocked() bool {
@@ -917,12 +1105,19 @@ func (h *Hub) JoinAccount(user *db.User, role string) (*UserView, error) {
 		h.mu.Unlock()
 		return nil, fmt.Errorf("%w: invalid role %q", ErrBadInput, cleanRole)
 	}
+	if cleanRole != "host" {
+		if err := h.checkCapacityLocked(user); err != nil {
+			h.mu.Unlock()
+			return nil, err
+		}
+	}
 
 	if err := h.db.UpsertRoomMember(h.cfg.RoomID, user.ID, cleanRole); err != nil {
 		h.mu.Unlock()
 		return nil, err
 	}
 	pr := h.ensurePlayerLocked(user.ID, user.DisplayName, cleanRole)
+	pr.guestUser = user.IsGuest
 	pr.online = true
 	pr.blurred = false
 	h.dbCacheValid = false
@@ -990,10 +1185,7 @@ func (h *Hub) RefreshMember(user *db.User) {
 // SubscribeSSE registers a live SSE stream for userID (which may be empty for pre-join lobby)
 // and returns the client handle plus an initial state snapshot event.
 func (h *Hub) SubscribeSSE(userID string) (*SSEClient, SSEMessage) {
-	c := &SSEClient{
-		userID: userID,
-		ch:     make(chan SSEMessage, 16),
-	}
+	c := newSSEClient(userID)
 
 	var msgs []sseDispatch
 	h.mu.Lock()
@@ -1010,7 +1202,7 @@ func (h *Hub) SubscribeSSE(userID string) (*SSEClient, SSEMessage) {
 	msgs = h.buildPerClientStateLocked()
 	h.mu.Unlock()
 
-	// Broadcast updated online/idle state to sibling clients.
+	// Broadcast updated online/idle state to sibling clients (no-op when coalescing).
 	deliverSSE(excludeClient(msgs, c))
 	if userID != "" {
 		h.emitUserActivity()
@@ -1026,6 +1218,7 @@ func (h *Hub) UnsubscribeSSE(c *SSEClient) {
 
 	h.mu.Lock()
 	delete(h.sseSubs, c)
+	c.close()
 	if c.userID != "" {
 		if pr, ok := h.players[c.userID]; ok {
 			if pr.sseConns > 0 {
@@ -1171,6 +1364,10 @@ func (h *Hub) SaveDraft(userID string, in AnswerInput) error {
 		h.mu.Unlock()
 		return ErrNotFound
 	}
+	if pr.isLockedIn {
+		h.mu.Unlock()
+		return ErrAnswerLocked
+	}
 
 	sub := parseAnswerInput(in)
 	rawAns, err := json.Marshal(sub)
@@ -1182,7 +1379,7 @@ func (h *Hub) SaveDraft(userID string, in AnswerInput) error {
 		QuestionID: h.currentRow.ID,
 		UserID:     userID,
 		AnswerJSON: string(rawAns),
-		IsLockedIn: pr.isLockedIn,
+		IsLockedIn: false,
 	}); err != nil {
 		h.mu.Unlock()
 		return err
@@ -1222,6 +1419,16 @@ func (h *Hub) LockIn(userID string, in AnswerInput) error {
 	if hasAnswerContent(parsed) || len(in.Selected) > 0 || len(in.Choices) > 0 || len(in.Order) > 0 || in.Value != "" || in.Text != "" || in.Choice != "" {
 		sub = parsed
 	}
+	if pr.isLockedIn {
+		// Re-locking is idempotent; changing a locked answer requires Unlock first.
+		cur, _ := json.Marshal(pr.sub)
+		next, _ := json.Marshal(sub)
+		h.mu.Unlock()
+		if string(cur) != string(next) {
+			return ErrAnswerLocked
+		}
+		return nil
+	}
 	rawAns, err := json.Marshal(sub)
 	if err != nil {
 		h.mu.Unlock()
@@ -1251,6 +1458,53 @@ func (h *Hub) LockIn(userID string, in AnswerInput) error {
 		}
 	}
 
+	msgs := h.buildPerClientStateLocked()
+	h.mu.Unlock()
+
+	deliverSSE(msgs)
+	h.emitUserActivity()
+	return nil
+}
+
+// Unlock reopens a locked-in answer for editing during ACTIVE/PAUSED. The stored answer is
+// kept as a draft (silent failsafe) until the player locks in again.
+func (h *Hub) Unlock(userID string, qID int64) error {
+	h.mu.Lock()
+	if h.currentRow == nil || (h.room.State != StateActive && h.room.State != StatePaused) {
+		h.mu.Unlock()
+		return ErrInvalidState
+	}
+	if qID != 0 && qID != h.currentRow.ID {
+		h.mu.Unlock()
+		return ErrInvalidState
+	}
+	pr, ok := h.players[userID]
+	if !ok {
+		h.mu.Unlock()
+		return ErrNotFound
+	}
+	if !pr.isLockedIn {
+		h.mu.Unlock()
+		return nil
+	}
+	rawAns, err := json.Marshal(pr.sub)
+	if err != nil {
+		h.mu.Unlock()
+		return err
+	}
+	if err := h.db.UpsertSubmission(&db.SubmissionInput{
+		QuestionID: h.currentRow.ID,
+		UserID:     userID,
+		AnswerJSON: string(rawAns),
+		IsLockedIn: false,
+	}); err != nil {
+		h.mu.Unlock()
+		return err
+	}
+	pr.online = true
+	pr.blurred = false
+	pr.isLockedIn = false
+	h.maybeResumeFromPausedLocked()
 	msgs := h.buildPerClientStateLocked()
 	h.mu.Unlock()
 
@@ -2989,22 +3243,28 @@ func (h *Hub) GetHistoryDetail(userID string, qID int64) (*HistoryDetail, error)
 	revs, _ := h.db.ListQuestionRevisions(qID)
 
 	var myScore *float64
+	var mySub *SubmissionView
 	views := make([]SubmissionView, 0, len(subs))
 	for _, s := range subs {
 		v := submissionRowToView(s)
-		if userID != "" && s.UserID == userID && s.Score != nil {
-			sc := *s.Score
-			myScore = &sc
+		if userID != "" && s.UserID == userID {
+			mine := v
+			mySub = &mine
+			if s.Score != nil {
+				sc := *s.Score
+				myScore = &sc
+			}
 		}
 		views = append(views, v)
 	}
 
 	return &HistoryDetail{
-		Question:    pay.ToRevealedDTO(row.ID, seq, row.IsSpacedReplay),
-		Clarify:     clarify,
-		MyScore:     myScore,
-		Submissions: views,
-		Revisions:   revs,
+		Question:     pay.ToRevealedDTO(row.ID, seq, row.IsSpacedReplay),
+		Clarify:      clarify,
+		MyScore:      myScore,
+		MySubmission: mySub,
+		Submissions:  views,
+		Revisions:    revs,
 	}, nil
 }
 
@@ -3154,6 +3414,7 @@ func (h *Hub) personalizeSharedStateLocked(sb sharedStateBase, userID string) Pu
 	if userID != "" {
 		if pr, ok := h.players[userID]; ok {
 			st.Me = &UserView{ID: pr.userID, DisplayName: pr.displayName, Role: pr.role}
+			st.IsHost, st.CanUpload, st.CanSteer = h.capabilitiesLocked(pr)
 		}
 		if sb.isRevealed {
 			if sv, ok := sb.revealedSubsMap[userID]; ok {
@@ -3176,18 +3437,78 @@ func (h *Hub) personalizeSharedStateLocked(sb sharedStateBase, userID string) Pu
 	return st
 }
 
+// capabilitiesLocked mirrors the server's upload (handleUploadSource) and directive
+// (guestMayPostUntrusted) gates for a member.
+func (h *Hub) capabilitiesLocked(pr *playerRuntime) (isHost, canUpload, canSteer bool) {
+	isHost = pr.role == "host"
+	guestTrusted := h.room.AllowGuestUploads
+	canUpload = isHost || guestTrusted || (pr.role != "guest" && !pr.guestUser)
+	canSteer = pr.role != "guest" || guestTrusted
+	return isHost, canUpload, canSteer
+}
+
+// buildPerClientStateLocked is called after every state change. With coalescing (default) it
+// only marks the state dirty and returns nil; the flush builds and delivers all snapshots.
+// With BroadcastInterval < 0 it returns the per-client snapshots for immediate delivery.
 func (h *Hub) buildPerClientStateLocked() []sseDispatch {
 	if len(h.sseSubs) == 0 {
 		return nil
 	}
+	if h.cfg.BroadcastInterval >= 0 {
+		h.scheduleStateBroadcastLocked()
+		return nil
+	}
+	return h.buildAllClientStatesLocked()
+}
+
+// stateWireShared is PublicRoomState minus the per-user fields (shadowed to nil + omitempty),
+// so the shared part can be marshaled once per flush.
+type stateWireShared struct {
+	PublicRoomState
+	Me           *UserView       `json:"me,omitempty"`
+	IsHost       *bool           `json:"is_host,omitempty"`
+	CanUpload    *bool           `json:"can_upload,omitempty"`
+	CanSteer     *bool           `json:"can_steer,omitempty"`
+	MySubmission *SubmissionView `json:"my_submission,omitempty"`
+	History      []HistoryItem   `json:"history,omitempty"`
+}
+
+type stateWirePersonal struct {
+	Me           *UserView       `json:"me,omitempty"`
+	IsHost       bool            `json:"is_host"`
+	CanUpload    bool            `json:"can_upload"`
+	CanSteer     bool            `json:"can_steer"`
+	MySubmission *SubmissionView `json:"my_submission,omitempty"`
+	History      []HistoryItem   `json:"history"`
+}
+
+// buildAllClientStatesLocked marshals the shared snapshot once and splices a small per-user
+// section (me, capabilities, my_submission, history scores) onto it for each subscriber. The result is
+// byte-equivalent (modulo key order) to marshaling a personalized PublicRoomState.
+func (h *Hub) buildAllClientStatesLocked() []sseDispatch {
+	if len(h.sseSubs) == 0 {
+		return nil
+	}
 	sb := h.buildSharedBaseLocked()
+	shared, err := json.Marshal(stateWireShared{PublicRoomState: sb.base})
+	if err != nil || len(shared) < 2 {
+		return nil
+	}
+	shared = shared[:len(shared)-1] // drop closing '}'
+	perUser := make(map[string][]byte)
 	out := make([]sseDispatch, 0, len(h.sseSubs))
 	for client := range h.sseSubs {
-		st := h.personalizeSharedStateLocked(sb, client.userID)
-		out = append(out, sseDispatch{
-			client: client,
-			state:  &st,
-		})
+		data, ok := perUser[client.userID]
+		if !ok {
+			st := h.personalizeSharedStateLocked(sb, client.userID)
+			personal, _ := json.Marshal(stateWirePersonal{Me: st.Me, IsHost: st.IsHost, CanUpload: st.CanUpload, CanSteer: st.CanSteer, MySubmission: st.MySubmission, History: st.History})
+			data = make([]byte, 0, len(shared)+len(personal))
+			data = append(data, shared...)
+			data = append(data, ',')
+			data = append(data, personal[1:]...)
+			perUser[client.userID] = data
+		}
+		out = append(out, sseDispatch{client: client, msg: SSEMessage{Event: "state", Data: data}})
 	}
 	return out
 }

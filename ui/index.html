@@ -41,7 +41,7 @@
           <span class="micro" id="strip-timer-label">REMAINING</span>
           <div class="rams-timer-wrap">
             <span class="rams-state-tag paused" id="strip-paused-tag" hidden>PAUSED</span>
-            <span class="rams-timer tabnum is-idle" id="strip-clock">--:--</span>
+            <span class="rams-timer tabnum is-idle" id="strip-clock" role="timer" aria-live="off">--:--</span>
           </div>
         </div>
         <div class="rams-cell hide-mob">
@@ -62,17 +62,26 @@
             <button type="button" class="rams-seg-btn" id="btn-open-history">HISTORY</button>
           </div>
         </div>
-        <div class="rams-cell hide-mob" id="strip-account-cell" hidden>
+        <div class="rams-cell" id="strip-account-cell" hidden>
           <span class="micro" id="strip-user-label">USER: --</span>
           <button type="button" class="rams-mini-btn" id="btn-logout">LOGOUT</button>
         </div>
       </header>
+
+      <!-- Brain-offline banner (both layouts; toggled by renderRail) -->
+      <div class="rams-offline-warn" id="brain-offline-warn" hidden>
+        <div id="brain-offline-msg">BRAIN OFFLINE — NO RECENT HEARTBEAT. SPACED-REP REPLAY AVAILABLE.</div>
+        <button type="button" class="rams-rail-btn" id="btn-play-spaced-rep">PLAY SPACED-REP REPLAY</button>
+        <button type="button" class="rams-rail-btn" id="btn-fallback-api" hidden>SWITCH TO API FALLBACK</button>
+      </div>
 
       <!-- Inline Toast / Status Notification Bar -->
       <div class="rams-toast-bar" id="toast-bar" hidden>
         <span id="toast-msg"></span>
         <button type="button" class="rams-toast-close" id="toast-close">DISMISS</button>
       </div>
+      <!-- Screen-reader announcements (toast, verdict, timer thresholds); always rendered so updates are announced -->
+      <div class="sr-only" id="sr-live" role="status" aria-live="polite" aria-atomic="true"></div>
 
       <!-- Hosted Control Surface (Dashboard & Auth at / when hosted === true) -->
       <section class="rams-hosted-view" id="hosted-view" hidden>
@@ -110,7 +119,7 @@
             </label>
             <label class="rams-field">
               <span class="micro">PASSWORD</span>
-              <input type="password" id="reg-password" maxlength="128" autocomplete="new-password" placeholder="minimum 8 characters" required />
+              <input type="password" id="reg-password" minlength="8" maxlength="128" autocomplete="new-password" placeholder="minimum 8 characters" required />
             </label>
             <label class="rams-field">
               <span class="micro">DISPLAY NAME (OPTIONAL)</span>
@@ -273,14 +282,15 @@
       </section>
 
       <!-- Option Switches (single & multiple) -->
-      <div class="rams-options" id="options-list" hidden></div>
+      <div class="rams-options" id="options-list" role="group" aria-label="Answer options" hidden></div>
 
       <!-- Numeric Input Scope -->
       <section class="rams-numeric-scope" id="numeric-scope" hidden>
         <form id="numeric-form" class="rams-numeric-row">
           <input type="text" inputmode="decimal" class="rams-numeric-input" id="numeric-input" placeholder="Enter numeric value..." autocomplete="off" />
           <span class="rams-numeric-unit" id="numeric-unit" hidden></span>
-          <button type="submit" class="rams-numeric-btn" id="numeric-lock-btn">LOCK IN</button>
+          <!-- Enter submits the form; the actuator bar carries the only visible LOCK IN -->
+          <button type="submit" class="rams-numeric-btn" id="numeric-lock-btn" hidden tabindex="-1">LOCK IN</button>
         </form>
         <div class="rams-numeric-hints">
           <span class="micro" id="numeric-fraction-hint" hidden>FRACTIONS ACCEPTED (E.G. 3/8)</span>
@@ -299,7 +309,7 @@
       <!-- Ordering Input Scope -->
       <section class="rams-ordering-scope" id="ordering-scope" hidden>
         <div class="rams-ordering-head">
-          <span class="micro">ORDERING // DRAG ROWS OR USE ARROWS (01 = FIRST)</span>
+          <span class="micro">ORDERING // <span class="kbd-hint">DRAG ROWS OR </span>USE ARROWS (01 = FIRST)</span>
         </div>
         <div class="rams-options" id="ordering-list"></div>
       </section>
@@ -320,7 +330,13 @@
           <button type="button" class="rams-dispute-btn" id="btn-dispute-key">DISPUTE KEY</button>
         </div>
 
-        <!-- Self-Grade Bar (shown when self_grade_required or ungraded short_answer) -->
+        <div class="rams-rev-canonical" id="rev-canonical" hidden>
+          <div id="rev-answer-line"></div>
+          <div class="rams-rev-conv" id="rev-conv-note" hidden></div>
+          <ul class="rams-rubric-list" id="rev-rubric" hidden></ul>
+        </div>
+
+        <!-- Self-Grade Bar (ungraded short_answer; sits below the rubric/sample answer it depends on) -->
         <div class="rams-self-grade" id="self-grade-bar" hidden>
           <span class="micro">SELF-GRADE REQUIRED // SCORE YOUR RESPONSE</span>
           <div class="rams-seg-group" id="self-grade-group">
@@ -328,12 +344,6 @@
             <button type="button" class="rams-seg-btn" data-self-grade="0.5">0.5 PARTIAL</button>
             <button type="button" class="rams-seg-btn" data-self-grade="1">1.0 FULL</button>
           </div>
-        </div>
-
-        <div class="rams-rev-canonical" id="rev-canonical" hidden>
-          <div id="rev-answer-line"></div>
-          <div class="rams-rev-conv" id="rev-conv-note" hidden></div>
-          <ul class="rams-rubric-list" id="rev-rubric" hidden></ul>
         </div>
         <div class="rams-rev-body">
           <div id="rev-explanation"></div>
@@ -359,8 +369,9 @@
       <!-- Bottom Physical Actuator Bar -->
       <div class="rams-actions" id="actions-active" hidden>
         <button type="button" class="rams-act primary" id="btn-lockin">
-          <span class="led on"></span> LOCK IN [ENTER]
+          <span class="led on"></span> LOCK IN <span class="kbd-hint">[ENTER]</span>
         </button>
+        <button type="button" class="rams-act" id="btn-change-answer" hidden>CHANGE ANSWER</button>
         <button type="button" class="rams-act" id="btn-reveal">SUBMIT &amp; REVEAL</button>
         <button type="button" class="rams-act dim-act" id="btn-skip">SKIP</button>
         <span class="rams-act-meta tabnum" id="act-draft-meta">DRAFT: NONE // KEYS 1-5</span>
@@ -368,7 +379,7 @@
 
       <div class="rams-actions" id="actions-revealed" hidden>
         <button type="button" class="rams-act ok-act" id="btn-vote-next">
-          <span class="led ok"></span> <span id="vote-next-label">VOTE NEXT [N]</span>
+          <span class="led ok"></span> <span id="vote-next-label">VOTE NEXT</span> <span class="kbd-hint">[N]</span>
         </button>
         <button type="button" class="rams-act" id="btn-force-next">FORCE NEXT</button>
         <span class="rams-act-meta tabnum" id="act-buffer-meta">BUFFER: 00 READY</span>
@@ -388,18 +399,13 @@
         </div>
         <div class="rams-brain-meta" id="brain-meta-line">MODE: --</div>
         <button type="button" class="rams-rail-btn" id="btn-rail-copy-prompt">COPY AGENT PROMPT</button>
-        <div class="rams-offline-warn" id="brain-offline-warn" hidden>
-          <div id="brain-offline-msg">BRAIN OFFLINE — NO RECENT HEARTBEAT. SPACED-REP REPLAY AVAILABLE.</div>
-          <button type="button" class="rams-rail-btn" id="btn-play-spaced-rep">PLAY SPACED-REP REPLAY</button>
-          <button type="button" class="rams-rail-btn" id="btn-fallback-api" hidden>SWITCH TO API FALLBACK</button>
-        </div>
       </section>
 
       <!-- Zone 2: Squad Telemetry -->
       <section class="rams-zone">
         <div class="rams-zone-head">
           <span class="micro">SQUAD TELEMETRY</span>
-          <span class="micro tabnum" id="squad-locked-count">0/0 LOCKED</span>
+          <span class="micro tabnum" id="squad-locked-count" aria-live="polite">0/0 LOCKED</span>
         </div>
         <div id="squad-list">
           <div class="rams-empty-note">NO ACTIVE PLAYERS</div>
@@ -415,7 +421,8 @@
         <div class="rams-chips">
           <button type="button" class="rams-chip" data-directive-chip="Shorter prompts">Shorter</button>
           <button type="button" class="rams-chip" data-directive-chip="Harder questions">Harder</button>
-          <button type="button" class="rams-chip" data-directive-chip="Numeric only">Numeric</button>
+          <button type="button" class="rams-chip" data-directive-chip="Numeric only">Numeric only</button>
+          <button type="button" class="rams-chip" data-directive-chip="Drill my most recent missed topic">Drill last miss</button>
         </div>
         <form id="directive-form" class="rams-input-line">
           <input type="text" id="directive-input" placeholder="e.g. next 5 numeric..." autocomplete="off" />
@@ -451,9 +458,9 @@
   <div class="rams-panel-backdrop" id="panel-backdrop" hidden>
 
     <!-- Pair Device Panel -->
-    <section class="rams-panel" id="panel-pair" hidden>
+    <section class="rams-panel" id="panel-pair" role="dialog" aria-modal="true" aria-labelledby="pair-panel-title" tabindex="-1" hidden>
       <div class="rams-panel-head">
-        <span class="micro">PAIR DEVICE // 4-DIGIT HANDOFF</span>
+        <span class="micro" id="pair-panel-title">PAIR DEVICE // 4-DIGIT HANDOFF</span>
         <button type="button" class="rams-panel-close" id="close-pair-btn">CLOSE</button>
       </div>
       <div class="rams-panel-body">
@@ -480,9 +487,9 @@
     </section>
 
     <!-- Agent Prompt Panel -->
-    <section class="rams-panel" id="panel-agent" hidden>
+    <section class="rams-panel" id="panel-agent" role="dialog" aria-modal="true" aria-labelledby="agent-panel-title" tabindex="-1" hidden>
       <div class="rams-panel-head">
-        <span class="micro">AGENT BRIDGE // REMOTE PROMPT</span>
+        <span class="micro" id="agent-panel-title">AGENT BRIDGE // REMOTE PROMPT</span>
         <button type="button" class="rams-panel-close" id="close-agent-btn">CLOSE</button>
       </div>
       <div class="rams-panel-body">
@@ -515,9 +522,9 @@
     </section>
 
     <!-- Room Library (Sources) Panel -->
-    <section class="rams-panel" id="panel-sources" hidden>
+    <section class="rams-panel" id="panel-sources" role="dialog" aria-modal="true" aria-labelledby="sources-panel-title" tabindex="-1" hidden>
       <div class="rams-panel-head">
-        <span class="micro">ROOM LIBRARY // DOCUMENT SOURCES</span>
+        <span class="micro" id="sources-panel-title">ROOM LIBRARY // DOCUMENT SOURCES</span>
         <button type="button" class="rams-panel-close" id="close-sources-btn">CLOSE</button>
       </div>
       <div class="rams-panel-body">
@@ -563,7 +570,7 @@
     </section>
 
     <!-- History & Clarify Thread Panel -->
-    <section class="rams-panel" id="panel-history" hidden>
+    <section class="rams-panel" id="panel-history" role="dialog" aria-modal="true" aria-labelledby="history-panel-title" tabindex="-1" hidden>
       <div class="rams-panel-head">
         <span class="micro" id="history-panel-title">SESSION HISTORY // PAST QUESTIONS</span>
         <div class="rams-panel-head-actions">
@@ -590,7 +597,18 @@
           <h2 class="rams-h1" id="hist-detail-title"></h2>
           <div class="rams-prompt" id="hist-detail-prompt"></div>
           <div class="rams-scope" id="hist-detail-visual" hidden></div>
+          <div class="rams-options" id="hist-detail-options" aria-label="Answer options" hidden></div>
+          <div class="rams-options" id="hist-detail-ordering" aria-label="Ordering review" hidden></div>
+          <div class="rams-rev-canonical" id="hist-detail-mine" hidden></div>
           <div class="rams-rev-canonical" id="hist-detail-answer" hidden></div>
+          <div class="rams-self-grade" id="hist-self-grade-bar" hidden>
+            <span class="micro">SELF-GRADE REQUIRED // SCORE YOUR RESPONSE</span>
+            <div class="rams-seg-group" id="hist-self-grade-group">
+              <button type="button" class="rams-seg-btn" data-hist-self-grade="0">0.0 MISS</button>
+              <button type="button" class="rams-seg-btn" data-hist-self-grade="0.5">0.5 PARTIAL</button>
+              <button type="button" class="rams-seg-btn" data-hist-self-grade="1">1.0 FULL</button>
+            </div>
+          </div>
           <div class="rams-rev-body">
             <div id="hist-detail-explanation"></div>
             <div class="micro rams-src-ref" id="hist-detail-source" hidden></div>

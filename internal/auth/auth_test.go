@@ -393,7 +393,7 @@ func TestHashAndVerifyPassword(t *testing.T) {
 	if h1 == h2 {
 		t.Fatalf("expected distinct random salts to produce distinct hashes: %q", h1)
 	}
-	if !strings.HasPrefix(h1, "$argon2id$v=19$m=65536,t=2,p=2$") {
+	if !strings.HasPrefix(h1, "$argon2id$v=19$m=19456,t=2,p=1$") {
 		t.Fatalf("unexpected PHC hash prefix: %q", h1)
 	}
 

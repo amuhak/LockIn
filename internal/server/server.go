@@ -49,6 +49,8 @@ const (
 	maxImportBytes    = 2 << 20 // 2 MiB
 	sseKeepalive      = 15 * time.Second
 	loginRateLimit    = 10 // attempts per minute, per client IP and per username
+	joinRateLimit     = 60 // new-member joins per minute, per client IP
+	registerRateLimit = 10 // attempts per minute, per client IP
 	defaultAppVersion = "0.4.0"
 )
 
@@ -69,6 +71,7 @@ type Options struct {
 	ExtractorCmd       string
 	AutoApproveUploads bool
 	Version            string
+	JoinRateLimit      int // new-member joins per minute per client IP (0 = default 60, <0 unlimited)
 }
 
 type cachedAsset struct {
@@ -325,6 +328,7 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("POST /api/r/{id}/presence", s.handlePresence)
 	s.mux.HandleFunc("POST /api/r/{id}/draft", s.handleDraft)
 	s.mux.HandleFunc("POST /api/r/{id}/lockin", s.handleLockIn)
+	s.mux.HandleFunc("POST /api/r/{id}/unlock", s.handleUnlock)
 	s.mux.HandleFunc("POST /api/r/{id}/submit", s.handleSubmitOrReveal)
 	s.mux.HandleFunc("POST /api/r/{id}/reveal", s.handleSubmitOrReveal)
 	s.mux.HandleFunc("POST /api/r/{id}/skip", s.handleSkip)
@@ -657,6 +661,10 @@ func (s *Server) handleAuthRegister(w http.ResponseWriter, r *http.Request) {
 		writeErrorJSON(w, r, http.StatusNotFound, "account registration is only enabled in hosted mode")
 		return
 	}
+	if !s.auth.AllowRate("register:ip:"+remoteIP(r), registerRateLimit, time.Minute) {
+		writeErrorJSON(w, r, http.StatusTooManyRequests, auth.ErrRateLimited.Error())
+		return
+	}
 	var req struct {
 		Username    string `json:"username"`
 		DisplayName string `json:"display_name"`
@@ -677,6 +685,8 @@ func (s *Server) handleAuthRegister(w http.ResponseWriter, r *http.Request) {
 			writeErrorJSON(w, r, http.StatusConflict, err.Error())
 		case errors.Is(err, auth.ErrWeakAuthInput):
 			writeErrorJSON(w, r, http.StatusBadRequest, err.Error())
+		case errors.Is(err, auth.ErrBusy):
+			writeBusy(w, r)
 		default:
 			writeErrorJSON(w, r, http.StatusInternalServerError, err.Error())
 		}
@@ -718,6 +728,10 @@ func (s *Server) handleAuthLogin(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		if errors.Is(err, auth.ErrInvalidCredentials) {
 			writeErrorJSON(w, r, http.StatusUnauthorized, err.Error())
+			return
+		}
+		if errors.Is(err, auth.ErrBusy) {
+			writeBusy(w, r)
 			return
 		}
 		writeErrorJSON(w, r, http.StatusInternalServerError, err.Error())
@@ -1226,11 +1240,38 @@ func (s *Server) handleJoin(w http.ResponseWriter, r *http.Request) {
 	if s.opts.Hosted {
 		joinRole = "guest"
 	}
+	// A device that already belongs to this room rejoins as the same user (no new member, so
+	// it neither counts against the room cap nor the per-IP join rate limit).
+	if cookieUser != nil && hub.HasPlayer(cookieUser.ID) {
+		userView, err := hub.JoinAccount(cookieUser, "")
+		if err != nil {
+			writeRoomErrJSON(w, r, err)
+			return
+		}
+		writeJSON(w, r, http.StatusOK, map[string]any{
+			"me":         userView,
+			"room_state": hub.Snapshot(userView.ID),
+		})
+		return
+	}
+	if limit := s.opts.JoinRateLimit; limit >= 0 {
+		if limit == 0 {
+			limit = joinRateLimit
+		}
+		if !s.auth.AllowRate("join:ip:"+remoteIP(r), limit, time.Minute) {
+			w.Header().Set("Retry-After", "60")
+			writeErrorJSON(w, r, http.StatusTooManyRequests, "too many joins from your network; try again in a minute")
+			return
+		}
+	}
 	userView, err := hub.JoinWithRole(req.DisplayName, joinRole, s.isTrustedLocalOperator(r))
 	if err != nil {
 		status := http.StatusInternalServerError
-		if errors.Is(err, room.ErrBadInput) {
+		switch {
+		case errors.Is(err, room.ErrBadInput):
 			status = http.StatusBadRequest
+		case errors.Is(err, room.ErrRoomFull):
+			status = http.StatusConflict
 		}
 		writeErrorJSON(w, r, status, err.Error())
 		return
@@ -1426,6 +1467,30 @@ func (s *Server) handleDraft(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err := hub.SaveDraft(user.ID, in); err != nil {
+		writeRoomErrJSON(w, r, err)
+		return
+	}
+	writeJSON(w, r, http.StatusOK, map[string]any{"ok": true})
+}
+
+// handleUnlock reopens the caller's locked-in answer for editing (CHANGE ANSWER).
+func (s *Server) handleUnlock(w http.ResponseWriter, r *http.Request) {
+	_, hub, ok := s.resolveHub(w, r)
+	if !ok {
+		return
+	}
+	user, _, ok := s.requireRoomMemberOrOwner(w, r, hub)
+	if !ok {
+		return
+	}
+	var req struct {
+		QuestionID int64 `json:"question_id"`
+	}
+	if err := decodeJSONBody(r, &req, maxAPIBodyBytes); err != nil {
+		writeErrorJSON(w, r, http.StatusBadRequest, err.Error())
+		return
+	}
+	if err := hub.Unlock(user.ID, req.QuestionID); err != nil {
 		writeRoomErrJSON(w, r, err)
 		return
 	}
@@ -2617,7 +2682,7 @@ func writeRoomErrJSON(w http.ResponseWriter, r *http.Request, err error) {
 	switch {
 	case errors.Is(err, room.ErrRateLimited):
 		writeErrorJSON(w, r, http.StatusTooManyRequests, err.Error())
-	case errors.Is(err, room.ErrInvalidState):
+	case errors.Is(err, room.ErrInvalidState), errors.Is(err, room.ErrRoomFull):
 		writeErrorJSON(w, r, http.StatusConflict, err.Error())
 	case errors.Is(err, room.ErrNoSpacedRep), errors.Is(err, room.ErrNotFound):
 		writeErrorJSON(w, r, http.StatusNotFound, err.Error())
@@ -2626,6 +2691,12 @@ func writeRoomErrJSON(w http.ResponseWriter, r *http.Request, err error) {
 	default:
 		writeErrorJSON(w, r, http.StatusInternalServerError, err.Error())
 	}
+}
+
+// writeBusy answers 503 with Retry-After when the Argon2 limiter is saturated.
+func writeBusy(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Retry-After", "1")
+	writeErrorJSON(w, r, http.StatusServiceUnavailable, auth.ErrBusy.Error())
 }
 
 func writeErrorJSON(w http.ResponseWriter, r *http.Request, status int, msg string) {
