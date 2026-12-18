@@ -445,6 +445,67 @@
     return n + (Number(n) === 1 ? ' SOURCE' : ' SOURCES');
   }
 
+  // --------------------------------------------------------------------------
+  // New-build detection: a server restart with a different UI build keeps old
+  // tabs on the old script (SSE reconnects, the page does not reload). Compare
+  // this script's ETag at load with the server's now and offer a reload.
+  // --------------------------------------------------------------------------
+  const UI_SCRIPT_URL = (document.currentScript && document.currentScript.src) || '';
+  let uiBuildTag = null;
+  let uiBuildChecking = false;
+
+  async function fetchUiBuildTag() {
+    if (!UI_SCRIPT_URL) return null;
+    const res = await fetch(UI_SCRIPT_URL, { method: 'HEAD', cache: 'no-store', credentials: 'same-origin' });
+    if (!res.ok) return null;
+    return res.headers.get('ETag');
+  }
+
+  async function checkUiBuild() {
+    if (uiBuildChecking || document.getElementById('update-bar')) return;
+    uiBuildChecking = true;
+    try {
+      const tag = await fetchUiBuildTag();
+      if (!tag) return;
+      if (uiBuildTag === null) {
+        uiBuildTag = tag;
+      } else if (tag !== uiBuildTag) {
+        showUpdateBar();
+      }
+    } catch (_) {
+      // Offline or server restarting: the next check retries.
+    } finally {
+      uiBuildChecking = false;
+    }
+  }
+
+  function showUpdateBar() {
+    if (document.getElementById('update-bar')) return;
+    const bar = document.createElement('div');
+    bar.id = 'update-bar';
+    bar.className = 'rams-update-bar';
+    bar.setAttribute('role', 'status');
+    const msg = document.createElement('span');
+    msg.textContent = 'A NEW VERSION OF GRIND IS AVAILABLE';
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'rams-mini-btn';
+    btn.textContent = 'RELOAD';
+    btn.addEventListener('click', () => window.location.reload());
+    bar.appendChild(msg);
+    bar.appendChild(btn);
+    document.body.appendChild(bar);
+    announce('A new version of Grind is available. Reload to update.');
+  }
+
+  function initUiBuildWatch() {
+    checkUiBuild();
+    setInterval(checkUiBuild, 120000);
+    document.addEventListener('visibilitychange', () => {
+      if (document.visibilityState === 'visible') checkUiBuild();
+    });
+  }
+
   function showToast(msg, kind) {
     if (!msg) return;
     announce(msg);
@@ -548,7 +609,10 @@
       return;
     }
     const raw = String(text);
-    const pattern = /\$\$([\s\S]+?)\$\$|\$([^\n$]+?)\$|`([^`\n]+?)`|\*\*([^\n*]+?)\*\*/g;
+    // Inline $...$ follows Pandoc's rule so prices stay text ("$6 each ... for $1"): the opening $
+    // is followed by a non-space, the closing $ is preceded by a non-space and not followed by a
+    // digit. \$ is a literal dollar sign.
+    const pattern = /\\(\$)|\$\$([\s\S]+?)\$\$|\$(?=\S)([^\n$]*?\S)\$(?!\d)|`([^`\n]+?)`|\*\*([^\n*]+?)\*\*/g;
     let out = '';
     let lastIndex = 0;
     let match;
@@ -558,13 +622,15 @@
         out += formatPlainText(raw.slice(lastIndex, match.index));
       }
       if (match[1] !== undefined) {
-        out += renderMathSnippet(match[1], true);
+        out += '$';
       } else if (match[2] !== undefined) {
-        out += renderMathSnippet(match[2], false);
+        out += renderMathSnippet(match[2], true);
       } else if (match[3] !== undefined) {
-        out += '<code>' + escapeHtml(match[3]) + '</code>';
+        out += renderMathSnippet(match[3], false);
       } else if (match[4] !== undefined) {
-        out += '<strong>' + escapeHtml(match[4]) + '</strong>';
+        out += '<code>' + escapeHtml(match[4]) + '</code>';
+      } else if (match[5] !== undefined) {
+        out += '<strong>' + escapeHtml(match[5]) + '</strong>';
       }
       lastIndex = pattern.lastIndex;
     }
@@ -3061,7 +3127,7 @@
         body: { text: clean, remaining: remaining }
       });
       dom.directiveInput.value = '';
-      showToast('DIRECTIVE APPLIED (5S BUFFER DEBOUNCE)', 'ok');
+      showToast('DIRECTIVE ADDED · QUEUED QUESTIONS REGENERATE IN 5S', 'ok');
     } catch (err) {
       showToast('DIRECTIVE ERROR: ' + err.message, 'err');
     }
@@ -3139,6 +3205,7 @@
       es = new EventSource(url);
       es.onopen = () => {
         app.sseConnected = true;
+        checkUiBuild();
       };
       ['state', 'clarify', 'directives', 'sources', 'toast'].forEach((evName) => {
         es.addEventListener(evName, (ev) => {
@@ -4001,6 +4068,7 @@
 
     await bootstrapRoomState();
     initSseTransport();
+    initUiBuildWatch();
   }
 
   if (document.readyState === 'loading') {
