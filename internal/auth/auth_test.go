@@ -545,6 +545,48 @@ func TestAuthenticatePassword(t *testing.T) {
 	}
 }
 
+// Unknown users and password-less accounts must cost one verification, like real users.
+func TestAuthenticatePasswordVerifiesOnEveryPath(t *testing.T) {
+	mgr, d := setupAuthManager(t)
+	if _, err := mgr.RegisterAccount("erin", "Erin", "correct-password-1", "", ""); err != nil {
+		t.Fatalf("RegisterAccount: %v", err)
+	}
+	if _, err := d.CreateAccountUser("nopass2", "NoPass", ""); err != nil {
+		t.Fatalf("CreateAccountUser: %v", err)
+	}
+	cases := []struct {
+		name, user, pass string
+	}{
+		{"known user, right password", "erin", "correct-password-1"},
+		{"known user, wrong password", "erin", "wrong-password-1"},
+		{"unknown user", "nobody-here", "correct-password-1"},
+		{"user without password hash", "nopass2", "correct-password-1"},
+	}
+	for _, c := range cases {
+		before := mgr.verifyCalls.Load()
+		_, err := mgr.AuthenticatePassword(c.user, c.pass)
+		if got := mgr.verifyCalls.Load() - before; got != 1 {
+			t.Errorf("%s: %d verifications, want 1", c.name, got)
+		}
+		if c.name != "known user, right password" && !errors.Is(err, ErrInvalidCredentials) {
+			t.Errorf("%s: err=%v, want ErrInvalidCredentials", c.name, err)
+		}
+	}
+}
+
+func TestDummyPasswordHashMatchesRealParams(t *testing.T) {
+	params, _, _, err := parseArgon2idHash(dummyPasswordHash())
+	if err != nil {
+		t.Fatalf("dummy hash does not parse: %v", err)
+	}
+	if params.memory != argon2Memory || params.time != argon2Time || params.threads != argon2Threads {
+		t.Fatalf("dummy params %+v differ from current hash params", params)
+	}
+	if dummyPasswordHash() != dummyPasswordHash() {
+		t.Fatal("dummy hash must be generated once")
+	}
+}
+
 func TestClearDeviceCookie(t *testing.T) {
 	mgr, _ := setupAuthManager(t)
 

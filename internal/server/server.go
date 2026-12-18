@@ -61,7 +61,6 @@ type Options struct {
 	DefaultRoomID      string
 	Manager            *room.Manager
 	UIDir              string
-	RawRoomToken       string
 	TokenHash          string
 	TrustNames         bool
 	SSEKeepalive       time.Duration
@@ -72,7 +71,8 @@ type Options struct {
 	ExtractorCmd       string
 	AutoApproveUploads bool
 	Version            string
-	JoinRateLimit      int // new-member joins per minute per client IP (0 = default 60, <0 unlimited)
+	JoinRateLimit      int  // new-member joins per minute per client IP (0 = default 60, <0 unlimited)
+	NoTrustProxy       bool // ignore X-Forwarded-For from loopback peers when keying per-IP rate limits
 }
 
 type cachedAsset struct {
@@ -321,6 +321,7 @@ func (s *Server) registerRoutes() {
 
 	// Player API (multi-room aware)
 	s.mux.HandleFunc("GET /api/r/{id}/meta", s.handleMeta)
+	s.mux.HandleFunc("POST /api/r/{id}/agent-token/rotate", s.handleRotateAgentToken)
 	s.mux.HandleFunc("GET /api/r/{id}/snapshot", s.handleSnapshot)
 	s.mux.HandleFunc("POST /api/r/{id}/join", s.handleJoin)
 	s.mux.HandleFunc("POST /api/r/{id}/pair/create", s.handlePairCreate)
@@ -529,37 +530,6 @@ func (s *Server) isRoomManageAuthorized(user *db.User, hub *room.Hub) bool {
 	return snap.Me != nil && snap.Me.Role == "host"
 }
 
-func (s *Server) saveRoomToken(roomID, rawToken string) {
-	if s.db == nil || roomID == "" || rawToken == "" {
-		return
-	}
-	_, _ = s.db.SQL().Exec(
-		`INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value`,
-		"room_token_"+roomID, rawToken,
-	)
-}
-
-func (s *Server) deleteRoomToken(roomID string) {
-	if s.db == nil || roomID == "" {
-		return
-	}
-	_, _ = s.db.SQL().Exec(`DELETE FROM settings WHERE key = ?`, "room_token_"+roomID)
-}
-
-func (s *Server) loadRoomToken(roomID string) string {
-	if roomID == s.defaultRoomID() && s.opts.RawRoomToken != "" {
-		return s.opts.RawRoomToken
-	}
-	if s.db == nil || roomID == "" {
-		return ""
-	}
-	var raw string
-	if err := s.db.SQL().QueryRow(`SELECT value FROM settings WHERE key = ?`, "room_token_"+roomID).Scan(&raw); err == nil {
-		return raw
-	}
-	return ""
-}
-
 func toUserDTO(u *db.User) *userDTO {
 	if u == nil {
 		return nil
@@ -662,7 +632,7 @@ func (s *Server) handleAuthRegister(w http.ResponseWriter, r *http.Request) {
 		writeErrorJSON(w, r, http.StatusNotFound, "account registration is only enabled in hosted mode")
 		return
 	}
-	if !s.auth.AllowRate("register:ip:"+remoteIP(r), registerRateLimit, time.Minute) {
+	if !s.auth.AllowRate("register:ip:"+s.clientIP(r), registerRateLimit, time.Minute) {
 		writeErrorJSON(w, r, http.StatusTooManyRequests, auth.ErrRateLimited.Error())
 		return
 	}
@@ -719,7 +689,7 @@ func (s *Server) handleAuthLogin(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Per-client-IP and per-username sliding windows bound online password guessing.
-	if !s.auth.AllowRate("login:ip:"+remoteIP(r), loginRateLimit, time.Minute) ||
+	if !s.auth.AllowRate("login:ip:"+s.clientIP(r), loginRateLimit, time.Minute) ||
 		!s.auth.AllowRate("login:user:"+strings.ToLower(strings.TrimSpace(req.Username)), loginRateLimit, time.Minute) {
 		writeErrorJSON(w, r, http.StatusTooManyRequests, auth.ErrRateLimited.Error())
 		return
@@ -883,7 +853,6 @@ func (s *Server) handleCreateRoom(w http.ResponseWriter, r *http.Request) {
 
 	ownerID := user.ID
 	var hub *room.Hub
-	var roomID string
 	for attempt := 0; attempt < 5; attempt++ {
 		slug, slugErr := generateRoomSlug(title)
 		if slugErr != nil {
@@ -902,7 +871,6 @@ func (s *Server) handleCreateRoom(w http.ResponseWriter, r *http.Request) {
 		})
 		if createErr == nil {
 			hub = h
-			roomID = slug
 			break
 		}
 		if errors.Is(createErr, db.ErrConflict) {
@@ -916,7 +884,6 @@ func (s *Server) handleCreateRoom(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	s.saveRoomToken(roomID, rawTok)
 	if _, err := hub.JoinAccount(user, "host"); err != nil {
 		writeRoomErrJSON(w, r, err)
 		return
@@ -926,7 +893,13 @@ func (s *Server) handleCreateRoom(w http.ResponseWriter, r *http.Request) {
 	}
 
 	meta := hub.RoomMetaSnapshot()
-	writeJSON(w, r, http.StatusCreated, toRoomDTO(meta, user.ID))
+	// The raw agent token exists only here: it is stored hashed and never shown again
+	// (rotate via POST /api/r/{id}/agent-token/rotate).
+	w.Header().Set("Cache-Control", "no-store")
+	writeJSON(w, r, http.StatusCreated, struct {
+		roomDTO
+		AgentToken string `json:"agent_token"`
+	}{toRoomDTO(meta, user.ID), rawTok})
 }
 
 func (s *Server) handleUpdateRoomSettings(w http.ResponseWriter, r *http.Request) {
@@ -1029,7 +1002,6 @@ func (s *Server) handleDeleteRoom(w http.ResponseWriter, r *http.Request) {
 	for _, src := range sources {
 		_ = s.libStore.DeleteFile(src.StoragePath)
 	}
-	s.deleteRoomToken(roomID)
 	writeJSON(w, r, http.StatusOK, map[string]any{"ok": true})
 }
 
@@ -1132,12 +1104,6 @@ func (s *Server) handleMeta(w http.ResponseWriter, r *http.Request) {
 		isHost = true
 	}
 
-	rawToken := s.loadRoomToken(roomID)
-	tokForPrompt := ""
-	if isHost {
-		tokForPrompt = rawToken
-	}
-
 	resp := map[string]any{
 		"room_id":               roomID,
 		"title":                 snap.Title,
@@ -1152,13 +1118,38 @@ func (s *Server) handleMeta(w http.ResponseWriter, r *http.Request) {
 		"is_host":               isHost,
 		"agent_md_url":          agent.AgentMDURL(baseURL, roomID),
 		"room_url":              baseURL + "/api/r/" + roomID,
-		"agent_prompt_template": agent.BuildAgentPrompt(baseURL, roomID, tokForPrompt),
+		"agent_prompt_template": agent.BuildAgentPrompt(baseURL, roomID, ""),
 		"room_state":            snap,
 	}
-	if isHost && rawToken != "" {
-		resp["agent_token"] = rawToken
-	}
 	writeJSON(w, r, http.StatusOK, resp)
+}
+
+// handleRotateAgentToken issues a fresh agent bearer token (host only), stores only its
+// hash, and returns the raw token exactly once. The previous token stops working at once.
+func (s *Server) handleRotateAgentToken(w http.ResponseWriter, r *http.Request) {
+	roomID, hub, ok := s.resolveHub(w, r)
+	if !ok {
+		return
+	}
+	user, _, _ := s.auth.AuthenticateRequest(r)
+	if !s.isTrustedLocalOperator(r) && !s.isRoomHost(user, hub) {
+		writeErrorJSON(w, r, http.StatusForbidden, "only the room host may rotate the agent token")
+		return
+	}
+	rawTok, tokHash, err := auth.GenerateRoomToken()
+	if err != nil {
+		writeErrorJSON(w, r, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if _, err := s.mgr.UpdateRoomSettings(roomID, nil, nil, nil, nil, nil, &tokHash, nil); err != nil {
+		writeRoomErrJSON(w, r, err)
+		return
+	}
+	w.Header().Set("Cache-Control", "no-store")
+	writeJSON(w, r, http.StatusOK, map[string]any{
+		"agent_token":  rawTok,
+		"agent_prompt": agent.BuildAgentPrompt(requestBaseURL(r), roomID, rawTok),
+	})
 }
 
 func (s *Server) handleSnapshot(w http.ResponseWriter, r *http.Request) {
@@ -1259,7 +1250,7 @@ func (s *Server) handleJoin(w http.ResponseWriter, r *http.Request) {
 		if limit == 0 {
 			limit = joinRateLimit
 		}
-		if !s.auth.AllowRate("join:ip:"+remoteIP(r), limit, time.Minute) {
+		if !s.auth.AllowRate("join:ip:"+s.clientIP(r), limit, time.Minute) {
 			w.Header().Set("Retry-After", "60")
 			writeErrorJSON(w, r, http.StatusTooManyRequests, "too many joins from your network; try again in a minute")
 			return
@@ -1323,7 +1314,7 @@ func (s *Server) handlePairClaim(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	targetUID, err := s.auth.ClaimPairCodeWithLimit(roomID, req.Code, remoteIP(r))
+	targetUID, err := s.auth.ClaimPairCodeWithLimit(roomID, req.Code, s.clientIP(r))
 	if err != nil {
 		if errors.Is(err, auth.ErrRateLimited) {
 			writeErrorJSON(w, r, http.StatusTooManyRequests, err.Error())
@@ -2830,14 +2821,40 @@ func requestBaseURL(r *http.Request) string {
 	return scheme + "://" + host
 }
 
-// remoteIP returns the TCP peer IP. Forwarding headers are deliberately ignored: they are
-// client-controlled and the server has no trusted-proxy configuration.
+// remoteIP returns the TCP peer IP, ignoring forwarding headers.
 func remoteIP(r *http.Request) string {
 	host, _, err := net.SplitHostPort(r.RemoteAddr)
 	if err != nil {
 		host = r.RemoteAddr
 	}
 	return strings.TrimSpace(host)
+}
+
+// clientIP is the identity used for per-IP rate limits only. When the TCP peer is
+// loopback (a local reverse proxy such as nginx or Tailscale Funnel) and proxy trust is
+// on, it is the rightmost X-Forwarded-For entry, i.e. the address the proxy appended;
+// earlier entries are client-supplied. It falls back to the peer IP when the header is
+// absent or unparseable. It must never feed an authorization decision: forwarded
+// headers never grant host/local-operator trust (see isTrustedLocalOperator).
+func (s *Server) clientIP(r *http.Request) string {
+	peer := remoteIP(r)
+	if s.opts.NoTrustProxy || !isLoopbackRemote(r.RemoteAddr) {
+		return peer
+	}
+	vals := r.Header.Values("X-Forwarded-For")
+	if len(vals) == 0 {
+		return peer
+	}
+	parts := strings.Split(vals[len(vals)-1], ",")
+	entry := strings.TrimSpace(parts[len(parts)-1])
+	if host, _, err := net.SplitHostPort(entry); err == nil {
+		entry = host
+	}
+	entry = strings.Trim(entry, "[]")
+	if ip := net.ParseIP(entry); ip != nil {
+		return ip.String()
+	}
+	return peer
 }
 
 func isLoopbackRemote(remoteAddr string) bool {

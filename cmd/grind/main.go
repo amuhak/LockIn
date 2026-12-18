@@ -135,8 +135,9 @@ type serveConfig struct {
 	VerifierAPIKey     string
 	VerifierModel      string
 	LLMMaxConcurrency  int
-	MaxPlayers         int // per-room member cap; 0 = unlimited
-	JoinRateLimit      int // new-member joins per minute per client IP; 0 = unlimited
+	MaxPlayers         int  // per-room member cap; 0 = unlimited
+	NoTrustProxy       bool // ignore X-Forwarded-For from loopback peers (rate-limit IPs)
+	JoinRateLimit      int  // new-member joins per minute per client IP; 0 = unlimited
 }
 
 func parseServeConfig(args []string, getenv func(string) string) (*serveConfig, error) {
@@ -173,6 +174,10 @@ func parseServeConfig(args []string, getenv func(string) string) (*serveConfig, 
 	if err != nil {
 		return nil, err
 	}
+	defNoTrustProxy, err := envBool(getenv, "GRIND_NO_TRUST_PROXY", false)
+	if err != nil {
+		return nil, err
+	}
 
 	envDB := strings.TrimSpace(getenv("GRIND_DB"))
 	envUploads := strings.TrimSpace(getenv("GRIND_UPLOADS_DIR"))
@@ -205,6 +210,7 @@ func parseServeConfig(args []string, getenv func(string) string) (*serveConfig, 
 	fsFlags.IntVar(&cfg.LLMMaxConcurrency, "llm-max-concurrency", defLLMConcurrency, "Max concurrent outbound LLM requests across rooms (env: GRIND_LLM_MAX_CONCURRENCY)")
 	fsFlags.IntVar(&cfg.MaxPlayers, "max-players", defMaxPlayers, "Max players per room, 0 = unlimited (env: GRIND_MAX_PLAYERS)")
 	fsFlags.IntVar(&cfg.JoinRateLimit, "join-rate-limit", defJoinRate, "Max new joins per minute per client IP, 0 = unlimited (env: GRIND_JOIN_RATE_LIMIT)")
+	fsFlags.BoolVar(&cfg.NoTrustProxy, "no-trust-proxy", defNoTrustProxy, "Do not trust X-Forwarded-For from loopback proxies when rate-limiting by IP (env: GRIND_NO_TRUST_PROXY)")
 
 	if err := fsFlags.Parse(args); err != nil {
 		return nil, err
@@ -403,13 +409,15 @@ func runServe(args []string) error {
 			return fmt.Errorf("load default room: %w", err)
 		}
 	}
+	if err := scrubLegacyRoomTokens(database); err != nil {
+		return err
+	}
 
 	srv, err := server.NewMulti(database, authMgr, mgr, server.Options{
 		RoomID:             cfg.RoomID,
 		DefaultRoomID:      cfg.RoomID,
 		Manager:            mgr,
 		UIDir:              cfg.UIDir,
-		RawRoomToken:       rawToken,
 		TokenHash:          tokHash,
 		TrustNames:         cfg.TrustNames,
 		Hosted:             cfg.Hosted,
@@ -420,6 +428,7 @@ func runServe(args []string) error {
 		AutoApproveUploads: cfg.AutoApproveUploads,
 		Version:            version,
 		JoinRateLimit:      unlimitedIfZero(cfg.JoinRateLimit),
+		NoTrustProxy:       cfg.NoTrustProxy,
 	})
 	if err != nil {
 		return fmt.Errorf("init http server: %w", err)
@@ -534,7 +543,9 @@ func printServeBanner(cfg *serveConfig, rawToken string, hasLLM bool) {
 	if !cfg.Hosted {
 		fmt.Printf("  Room URL    : %s/api/r/%s\n", baseURL, cfg.RoomID)
 		if rawToken != "" {
-			fmt.Printf("  Room Token  : %s\n", rawToken)
+			fmt.Printf("  Room Token  : %s  (shown once; stored hashed)\n", rawToken)
+		} else {
+			fmt.Printf("  Room Token  : (stored hashed; use COPY AGENT PROMPT in the UI to issue a new one)\n")
 		}
 		fmt.Printf("  Room Policy : brain=%s target=%s\n", cfg.BrainMode, cfg.TargetPolicy)
 	}
@@ -545,43 +556,56 @@ func printServeBanner(cfg *serveConfig, rawToken string, hasLLM bool) {
 	fmt.Printf("  Verifier    : %s\n\n", verifierStatus)
 
 	if !cfg.Hosted {
-		fmt.Println("=== COPY-PASTE CODING-AGENT PROMPT ===")
-		fmt.Println(agent.BuildAgentPrompt(baseURL, cfg.RoomID, rawToken))
-		fmt.Println("======================================")
+		if rawToken != "" {
+			fmt.Println("=== COPY-PASTE CODING-AGENT PROMPT ===")
+			fmt.Println(agent.BuildAgentPrompt(baseURL, cfg.RoomID, rawToken))
+			fmt.Println("======================================")
+		}
 	}
 }
 
-func resolveRoomToken(database *db.DB, roomID, override string) (string, string, error) {
-	settingKey := "room_token_" + roomID
+// resolveRoomToken returns the default room's agent token and its hash. Only the hash is
+// persisted (rooms.agent_token_hash), so rawToken is non-empty only when it is known right
+// now: freshly generated, passed via --room-token, or migrated from a legacy plaintext
+// row (shown one last time). Otherwise rawToken is "" and the stored hash is reused.
+func resolveRoomToken(database *db.DB, roomID, override string) (rawToken, hash string, err error) {
 	if override != "" {
-		hash := auth.HashToken(override)
-		_, _ = database.SQL().Exec(
-			`INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value`,
-			settingKey, override,
-		)
-		return override, hash, nil
+		return override, auth.HashToken(override), nil
 	}
 
-	var stored string
-	err := database.SQL().QueryRow(`SELECT value FROM settings WHERE key = ?`, settingKey).Scan(&stored)
-	if err == nil && stored != "" {
-		return stored, auth.HashToken(stored), nil
+	var legacy string
+	err = database.SQL().QueryRow(`SELECT value FROM settings WHERE key = ?`, legacyRoomTokenKey(roomID)).Scan(&legacy)
+	if err == nil && legacy != "" {
+		return legacy, auth.HashToken(legacy), nil
 	}
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
-		return "", "", fmt.Errorf("read stored token: %w", err)
+		return "", "", fmt.Errorf("read legacy token: %w", err)
+	}
+
+	rm, err := database.GetRoom(roomID)
+	if err == nil && rm.AgentTokenHash != nil && *rm.AgentTokenHash != "" {
+		return "", *rm.AgentTokenHash, nil
+	}
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return "", "", fmt.Errorf("read room: %w", err)
 	}
 
 	raw, hash, err := auth.GenerateRoomToken()
 	if err != nil {
 		return "", "", fmt.Errorf("generate token: %w", err)
 	}
-	if _, err := database.SQL().Exec(
-		`INSERT INTO settings (key, value) VALUES (?, ?)`,
-		settingKey, raw,
-	); err != nil {
-		return "", "", fmt.Errorf("persist room token: %w", err)
-	}
 	return raw, hash, nil
+}
+
+func legacyRoomTokenKey(roomID string) string { return "room_token_" + roomID }
+
+// scrubLegacyRoomTokens deletes plaintext agent tokens that older versions kept in the
+// settings table. The matching hashes already live in rooms.agent_token_hash.
+func scrubLegacyRoomTokens(database *db.DB) error {
+	if _, err := database.SQL().Exec(`DELETE FROM settings WHERE key LIKE 'room\_token\_%' ESCAPE '\'`); err != nil {
+		return fmt.Errorf("remove legacy plaintext room tokens: %w", err)
+	}
+	return nil
 }
 
 func runEjectUI(args []string) error {

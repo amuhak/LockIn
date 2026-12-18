@@ -65,7 +65,6 @@ func setupTestServer(t *testing.T, trustNames bool, cfg room.Config) *testEnv {
 	}
 	srv, err := New(database, authMgr, hub, Options{
 		RoomID:       roomID,
-		RawRoomToken: rawTok,
 		TokenHash:    tokHash,
 		TrustNames:   trustNames,
 		SSEKeepalive: 5 * time.Second,
@@ -1078,7 +1077,8 @@ func TestServerHostedMultiRoomSSEAndFallbackAPI(t *testing.T) {
 		t.Fatalf("create room A failed: %d %s", rA.StatusCode, string(rawA))
 	}
 	var roomA struct {
-		ID string `json:"id"`
+		ID         string `json:"id"`
+		AgentToken string `json:"agent_token"`
 	}
 	_ = json.Unmarshal(rawA, &roomA)
 
@@ -1089,7 +1089,8 @@ func TestServerHostedMultiRoomSSEAndFallbackAPI(t *testing.T) {
 		t.Fatalf("create room B failed: %d %s", rB.StatusCode, string(rawB))
 	}
 	var roomB struct {
-		ID string `json:"id"`
+		ID         string `json:"id"`
+		AgentToken string `json:"agent_token"`
 	}
 	_ = json.Unmarshal(rawB, &roomB)
 
@@ -1111,13 +1112,13 @@ func TestServerHostedMultiRoomSSEAndFallbackAPI(t *testing.T) {
 
 	// 5. Per-room agent token isolation + multi-room SSE isolation
 	_, rawMetaA := doReq(t, userClient, "GET", ts.URL+"/api/r/"+roomA.ID+"/meta", nil, nil)
-	_, rawMetaB := doReq(t, userClient, "GET", ts.URL+"/api/r/"+roomB.ID+"/meta", nil, nil)
 	var metaA, metaB struct {
 		AgentToken string `json:"agent_token"`
 		AgentMDURL string `json:"agent_md_url"`
 	}
 	_ = json.Unmarshal(rawMetaA, &metaA)
-	_ = json.Unmarshal(rawMetaB, &metaB)
+	// Tokens come from the one-time create responses, never from /meta.
+	metaA.AgentToken, metaB.AgentToken = roomA.AgentToken, roomB.AgentToken
 	if metaA.AgentToken == "" || metaB.AgentToken == "" || metaA.AgentToken == metaB.AgentToken {
 		t.Fatalf("expected distinct non-empty tokens per room, got A=%q B=%q", metaA.AgentToken, metaB.AgentToken)
 	}

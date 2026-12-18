@@ -21,7 +21,7 @@ func newUIDirServer(t *testing.T, uiDir string) *Server {
 	if err != nil {
 		t.Fatal(err)
 	}
-	rawTok, tokHash, err := auth.GenerateRoomToken()
+	_, tokHash, err := auth.GenerateRoomToken()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -41,10 +41,9 @@ func newUIDirServer(t *testing.T, uiDir string) *Server {
 		_ = database.Close()
 	})
 	srv, err := New(database, authMgr, hub, Options{
-		RoomID:       "default",
-		UIDir:        uiDir,
-		RawRoomToken: rawTok,
-		TokenHash:    tokHash,
+		RoomID:    "default",
+		UIDir:     uiDir,
+		TokenHash: tokHash,
 	})
 	if err != nil {
 		t.Fatal(err)
