@@ -486,6 +486,23 @@
     return escapeHtml(segment).replace(/\r?\n/g, '<br>');
   }
 
+  // Display math cannot wrap: shrink it to fit a narrow scope (floor 55%; below that it scrolls).
+  function fitLatexScope(div) {
+    div.style.fontSize = '';
+    const avail = div.clientWidth;
+    if (!avail || div.scrollWidth <= avail) return;
+    const base = parseFloat(getComputedStyle(div).fontSize) || 16;
+    let size = base;
+    for (let i = 0; i < 3 && div.scrollWidth > avail && size > base * 0.55; i++) {
+      size = Math.max(base * 0.55, size * (avail / div.scrollWidth) * 0.98);
+      div.style.fontSize = size.toFixed(2) + 'px';
+    }
+  }
+
+  window.addEventListener('resize', () => {
+    document.querySelectorAll('.rams-latex-scope').forEach(fitLatexScope);
+  });
+
   function renderMathSnippet(expr, displayMode) {
     if (window.katex && typeof window.katex.renderToString === 'function') {
       try {
@@ -806,6 +823,7 @@
         div.appendChild(pre);
       }
       container.appendChild(div);
+      requestAnimationFrame(() => fitLatexScope(div));
     } else if (vType === 'mermaid') {
       const slot = document.createElement('div');
       slot.className = 'rams-mermaid-slot';
