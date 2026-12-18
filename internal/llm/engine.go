@@ -561,7 +561,7 @@ const generationSystemPrompt = `You are Grind's adaptive question generator. Out
 
 JSON RULES:
 1. Reasoning-First: place "explanation" BEFORE "correct", "answer", "correct_order", or "sample_answer" in the JSON object so you derive the full solution before committing to the answer.
-2. Escape LaTeX backslashes properly in JSON strings (e.g. "\\frac{1}{2}", "\\alpha") and balance $...$ / $$...$$ delimiters.
+2. Escape LaTeX backslashes properly in JSON strings (e.g. "\\frac{1}{2}", "\\alpha") and balance $...$ / $$...$$ delimiters. Write a literal dollar sign (prices, money) as \\$, never a bare $.
 3. Supported "type" values:
    - "single": {"title","skill","difficulty","type":"single","timer_sec":75,"prompt","visual"?:...,"options":[{"id":"A","text":...},...],"explanation":...,"correct":["A"],"source_ref"?:...}
    - "multiple": same plus "exact_count": N, "scoring": "partial_half"|"exact", "correct": ["A","C"]
