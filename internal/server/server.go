@@ -50,6 +50,7 @@ const (
 	sseKeepalive      = 15 * time.Second
 	loginRateLimit    = 10 // attempts per minute, per client IP and per username
 	joinRateLimit     = 60 // new-member joins per minute, per client IP
+	registerRateLimit = 10 // attempts per minute, per client IP
 	defaultAppVersion = "0.4.0"
 )
 
@@ -659,6 +660,10 @@ func (s *Server) handleAuthRegister(w http.ResponseWriter, r *http.Request) {
 		writeErrorJSON(w, r, http.StatusNotFound, "account registration is only enabled in hosted mode")
 		return
 	}
+	if !s.auth.AllowRate("register:ip:"+remoteIP(r), registerRateLimit, time.Minute) {
+		writeErrorJSON(w, r, http.StatusTooManyRequests, auth.ErrRateLimited.Error())
+		return
+	}
 	var req struct {
 		Username    string `json:"username"`
 		DisplayName string `json:"display_name"`
@@ -679,6 +684,8 @@ func (s *Server) handleAuthRegister(w http.ResponseWriter, r *http.Request) {
 			writeErrorJSON(w, r, http.StatusConflict, err.Error())
 		case errors.Is(err, auth.ErrWeakAuthInput):
 			writeErrorJSON(w, r, http.StatusBadRequest, err.Error())
+		case errors.Is(err, auth.ErrBusy):
+			writeBusy(w, r)
 		default:
 			writeErrorJSON(w, r, http.StatusInternalServerError, err.Error())
 		}
@@ -720,6 +727,10 @@ func (s *Server) handleAuthLogin(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		if errors.Is(err, auth.ErrInvalidCredentials) {
 			writeErrorJSON(w, r, http.StatusUnauthorized, err.Error())
+			return
+		}
+		if errors.Is(err, auth.ErrBusy) {
+			writeBusy(w, r)
 			return
 		}
 		writeErrorJSON(w, r, http.StatusInternalServerError, err.Error())
@@ -2655,6 +2666,12 @@ func writeRoomErrJSON(w http.ResponseWriter, r *http.Request, err error) {
 	default:
 		writeErrorJSON(w, r, http.StatusInternalServerError, err.Error())
 	}
+}
+
+// writeBusy answers 503 with Retry-After when the Argon2 limiter is saturated.
+func writeBusy(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Retry-After", "1")
+	writeErrorJSON(w, r, http.StatusServiceUnavailable, auth.ErrBusy.Error())
 }
 
 func writeErrorJSON(w http.ResponseWriter, r *http.Request, status int, msg string) {
