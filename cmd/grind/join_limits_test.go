@@ -22,3 +22,18 @@ func TestParseServeConfigJoinLimits(t *testing.T) {
 		t.Fatal("negative --max-players should be rejected")
 	}
 }
+
+func TestNoTrustProxyFlagAndEnv(t *testing.T) {
+	cfg, err := parseServeConfig(nil, mapGetenv(nil))
+	if err != nil || cfg.NoTrustProxy {
+		t.Fatalf("default should trust proxy: %+v %v", cfg, err)
+	}
+	cfg, err = parseServeConfig([]string{"--no-trust-proxy"}, mapGetenv(nil))
+	if err != nil || !cfg.NoTrustProxy {
+		t.Fatalf("--no-trust-proxy not honored: %+v %v", cfg, err)
+	}
+	cfg, err = parseServeConfig(nil, mapGetenv(map[string]string{"GRIND_NO_TRUST_PROXY": "true"}))
+	if err != nil || !cfg.NoTrustProxy {
+		t.Fatalf("GRIND_NO_TRUST_PROXY not honored: %+v %v", cfg, err)
+	}
+}

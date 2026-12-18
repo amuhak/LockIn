@@ -72,7 +72,8 @@ type Options struct {
 	ExtractorCmd       string
 	AutoApproveUploads bool
 	Version            string
-	JoinRateLimit      int // new-member joins per minute per client IP (0 = default 60, <0 unlimited)
+	JoinRateLimit      int  // new-member joins per minute per client IP (0 = default 60, <0 unlimited)
+	NoTrustProxy       bool // ignore X-Forwarded-For from loopback peers when keying per-IP rate limits
 }
 
 type cachedAsset struct {
@@ -662,7 +663,7 @@ func (s *Server) handleAuthRegister(w http.ResponseWriter, r *http.Request) {
 		writeErrorJSON(w, r, http.StatusNotFound, "account registration is only enabled in hosted mode")
 		return
 	}
-	if !s.auth.AllowRate("register:ip:"+remoteIP(r), registerRateLimit, time.Minute) {
+	if !s.auth.AllowRate("register:ip:"+s.clientIP(r), registerRateLimit, time.Minute) {
 		writeErrorJSON(w, r, http.StatusTooManyRequests, auth.ErrRateLimited.Error())
 		return
 	}
@@ -719,7 +720,7 @@ func (s *Server) handleAuthLogin(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Per-client-IP and per-username sliding windows bound online password guessing.
-	if !s.auth.AllowRate("login:ip:"+remoteIP(r), loginRateLimit, time.Minute) ||
+	if !s.auth.AllowRate("login:ip:"+s.clientIP(r), loginRateLimit, time.Minute) ||
 		!s.auth.AllowRate("login:user:"+strings.ToLower(strings.TrimSpace(req.Username)), loginRateLimit, time.Minute) {
 		writeErrorJSON(w, r, http.StatusTooManyRequests, auth.ErrRateLimited.Error())
 		return
@@ -1259,7 +1260,7 @@ func (s *Server) handleJoin(w http.ResponseWriter, r *http.Request) {
 		if limit == 0 {
 			limit = joinRateLimit
 		}
-		if !s.auth.AllowRate("join:ip:"+remoteIP(r), limit, time.Minute) {
+		if !s.auth.AllowRate("join:ip:"+s.clientIP(r), limit, time.Minute) {
 			w.Header().Set("Retry-After", "60")
 			writeErrorJSON(w, r, http.StatusTooManyRequests, "too many joins from your network; try again in a minute")
 			return
@@ -1323,7 +1324,7 @@ func (s *Server) handlePairClaim(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	targetUID, err := s.auth.ClaimPairCodeWithLimit(roomID, req.Code, remoteIP(r))
+	targetUID, err := s.auth.ClaimPairCodeWithLimit(roomID, req.Code, s.clientIP(r))
 	if err != nil {
 		if errors.Is(err, auth.ErrRateLimited) {
 			writeErrorJSON(w, r, http.StatusTooManyRequests, err.Error())
@@ -2830,14 +2831,40 @@ func requestBaseURL(r *http.Request) string {
 	return scheme + "://" + host
 }
 
-// remoteIP returns the TCP peer IP. Forwarding headers are deliberately ignored: they are
-// client-controlled and the server has no trusted-proxy configuration.
+// remoteIP returns the TCP peer IP, ignoring forwarding headers.
 func remoteIP(r *http.Request) string {
 	host, _, err := net.SplitHostPort(r.RemoteAddr)
 	if err != nil {
 		host = r.RemoteAddr
 	}
 	return strings.TrimSpace(host)
+}
+
+// clientIP is the identity used for per-IP rate limits only. When the TCP peer is
+// loopback (a local reverse proxy such as nginx or Tailscale Funnel) and proxy trust is
+// on, it is the rightmost X-Forwarded-For entry, i.e. the address the proxy appended;
+// earlier entries are client-supplied. It falls back to the peer IP when the header is
+// absent or unparseable. It must never feed an authorization decision: forwarded
+// headers never grant host/local-operator trust (see isTrustedLocalOperator).
+func (s *Server) clientIP(r *http.Request) string {
+	peer := remoteIP(r)
+	if s.opts.NoTrustProxy || !isLoopbackRemote(r.RemoteAddr) {
+		return peer
+	}
+	vals := r.Header.Values("X-Forwarded-For")
+	if len(vals) == 0 {
+		return peer
+	}
+	parts := strings.Split(vals[len(vals)-1], ",")
+	entry := strings.TrimSpace(parts[len(parts)-1])
+	if host, _, err := net.SplitHostPort(entry); err == nil {
+		entry = host
+	}
+	entry = strings.Trim(entry, "[]")
+	if ip := net.ParseIP(entry); ip != nil {
+		return ip.String()
+	}
+	return peer
 }
 
 func isLoopbackRemote(remoteAddr string) bool {

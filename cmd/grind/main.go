@@ -135,8 +135,9 @@ type serveConfig struct {
 	VerifierAPIKey     string
 	VerifierModel      string
 	LLMMaxConcurrency  int
-	MaxPlayers         int // per-room member cap; 0 = unlimited
-	JoinRateLimit      int // new-member joins per minute per client IP; 0 = unlimited
+	MaxPlayers         int  // per-room member cap; 0 = unlimited
+	NoTrustProxy       bool // ignore X-Forwarded-For from loopback peers (rate-limit IPs)
+	JoinRateLimit      int  // new-member joins per minute per client IP; 0 = unlimited
 }
 
 func parseServeConfig(args []string, getenv func(string) string) (*serveConfig, error) {
@@ -173,6 +174,10 @@ func parseServeConfig(args []string, getenv func(string) string) (*serveConfig, 
 	if err != nil {
 		return nil, err
 	}
+	defNoTrustProxy, err := envBool(getenv, "GRIND_NO_TRUST_PROXY", false)
+	if err != nil {
+		return nil, err
+	}
 
 	envDB := strings.TrimSpace(getenv("GRIND_DB"))
 	envUploads := strings.TrimSpace(getenv("GRIND_UPLOADS_DIR"))
@@ -205,6 +210,7 @@ func parseServeConfig(args []string, getenv func(string) string) (*serveConfig, 
 	fsFlags.IntVar(&cfg.LLMMaxConcurrency, "llm-max-concurrency", defLLMConcurrency, "Max concurrent outbound LLM requests across rooms (env: GRIND_LLM_MAX_CONCURRENCY)")
 	fsFlags.IntVar(&cfg.MaxPlayers, "max-players", defMaxPlayers, "Max players per room, 0 = unlimited (env: GRIND_MAX_PLAYERS)")
 	fsFlags.IntVar(&cfg.JoinRateLimit, "join-rate-limit", defJoinRate, "Max new joins per minute per client IP, 0 = unlimited (env: GRIND_JOIN_RATE_LIMIT)")
+	fsFlags.BoolVar(&cfg.NoTrustProxy, "no-trust-proxy", defNoTrustProxy, "Do not trust X-Forwarded-For from loopback proxies when rate-limiting by IP (env: GRIND_NO_TRUST_PROXY)")
 
 	if err := fsFlags.Parse(args); err != nil {
 		return nil, err
@@ -420,6 +426,7 @@ func runServe(args []string) error {
 		AutoApproveUploads: cfg.AutoApproveUploads,
 		Version:            version,
 		JoinRateLimit:      unlimitedIfZero(cfg.JoinRateLimit),
+		NoTrustProxy:       cfg.NoTrustProxy,
 	})
 	if err != nil {
 		return fmt.Errorf("init http server: %w", err)
