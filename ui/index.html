@@ -23,6 +23,7 @@
       <button type="button" id="mob-history-btn">LOG</button>
       <button type="button" id="mob-pair-btn">PAIR</button>
       <button type="button" id="mob-agent-btn">AGENT</button>
+      <button type="button" id="mob-settings-btn" hidden>SET</button>
       <button type="button" id="mob-pol-btn">2AM</button>
     </div>
 
@@ -181,36 +182,9 @@
                 <input type="text" id="create-room-title" maxlength="80" placeholder="e.g. CS 3251 Midterm Cram" required />
               </label>
               <p class="micro rams-status-err rams-field-wide" id="create-room-error" role="alert" hidden></p>
-              <label class="rams-field">
-                <span class="micro">WHO WRITES THE QUESTIONS</span>
-                <select id="create-room-brain" aria-describedby="create-room-brain-hint">
-                  <option value="api">Built-in AI</option>
-                  <option value="agent">Your coding agent</option>
-                  <option value="hybrid">Built-in AI + your coding agent</option>
-                </select>
-                <span class="rams-field-hint" id="create-room-brain-hint"></span>
-              </label>
-              <label class="rams-field">
-                <span class="micro">WHAT TO PRACTICE NEXT</span>
-                <select id="create-room-policy" aria-describedby="create-room-policy-hint">
-                  <option value="weakest_active">Weakest skill in the room</option>
-                  <option value="rotating_focus">Take turns</option>
-                  <option value="group_average">Lowest group average</option>
-                </select>
-                <span class="rams-field-hint" id="create-room-policy-hint"></span>
-              </label>
-              <div class="rams-check-row rams-field-wide">
-                <label class="rams-check">
-                  <input type="checkbox" id="create-room-allow-guests" checked />
-                  <span class="micro">ALLOW GUESTS</span>
-                </label>
-                <label class="rams-check">
-                  <input type="checkbox" id="create-room-allow-guest-uploads" />
-                  <span class="micro">ALLOW GUEST UPLOADS</span>
-                </label>
-              </div>
               <div class="rams-form-actions">
                 <button type="submit" class="rams-act primary" id="btn-create-room">CREATE ROOM</button>
+                <span class="rams-field-hint">Next you choose question types, difficulty, timing and sources.</span>
               </div>
             </form>
           </div>
@@ -295,6 +269,110 @@
         <h1>THIS ROOM WAS DELETED</h1>
         <p class="rams-join-desc">The host removed it, or the link is wrong.</p>
         <a class="rams-act primary rams-act-link" id="room-gone-link" href="/">BACK TO LOCKIN</a>
+      </section>
+
+      <!-- Room setup (host): nothing is generated or served until START -->
+      <section class="rams-setup" id="setup-stage" hidden>
+        <div class="rams-setup-head">
+          <div class="micro" id="setup-kicker">ROOM SETUP // NOTHING STARTS UNTIL YOU PRESS START</div>
+          <h1 class="rams-waiting-title" id="setup-title">Set up this room</h1>
+          <p class="rams-waiting-sub" id="setup-sub">Choose how questions are written and asked. Every choice saves as you make it and can be changed later from SETTINGS.</p>
+        </div>
+
+        <div id="setup-form-slot">
+          <div class="rams-setup-form" id="setup-form">
+            <section class="rams-setup-sec" aria-labelledby="setup-h-basics">
+              <h2 class="rams-setup-h micro" id="setup-h-basics">ROOM BASICS</h2>
+              <div class="rams-form-grid">
+                <label class="rams-field">
+                  <span class="micro">WHO WRITES THE QUESTIONS</span>
+                  <select id="setup-brain" aria-describedby="setup-brain-hint">
+                    <option value="api">Built-in AI</option>
+                    <option value="agent">Your coding agent</option>
+                    <option value="hybrid">Built-in AI + your coding agent</option>
+                  </select>
+                  <span class="rams-field-hint" id="setup-brain-hint"></span>
+                </label>
+                <label class="rams-field">
+                  <span class="micro">WHAT TO PRACTICE NEXT</span>
+                  <select id="setup-policy" aria-describedby="setup-policy-hint">
+                    <option value="weakest_active">Weakest skill in the room</option>
+                    <option value="rotating_focus">Take turns</option>
+                    <option value="group_average">Lowest group average</option>
+                  </select>
+                  <span class="rams-field-hint" id="setup-policy-hint"></span>
+                </label>
+                <div class="rams-check-row rams-field-wide">
+                  <label class="rams-check">
+                    <input type="checkbox" id="setup-allow-guests" />
+                    <span class="micro">ALLOW GUESTS</span>
+                  </label>
+                  <label class="rams-check">
+                    <input type="checkbox" id="setup-allow-guest-uploads" />
+                    <span class="micro">ALLOW GUEST UPLOADS</span>
+                  </label>
+                </div>
+              </div>
+            </section>
+
+            <section class="rams-setup-sec" aria-labelledby="setup-h-types">
+              <h2 class="rams-setup-h micro" id="setup-h-types">QUESTION TYPES <span id="setup-types-count"></span></h2>
+              <div class="rams-setup-opts" id="setup-types">
+                <label class="rams-setup-opt"><input type="checkbox" data-q-type="single" /><span class="rams-setup-opt-t">SINGLE CHOICE</span><span class="rams-setup-opt-d">Pick the one right option</span></label>
+                <label class="rams-setup-opt"><input type="checkbox" data-q-type="multiple" /><span class="rams-setup-opt-t">MULTIPLE CHOICE</span><span class="rams-setup-opt-d">Pick every right option</span></label>
+                <label class="rams-setup-opt"><input type="checkbox" data-q-type="numeric" /><span class="rams-setup-opt-t">NUMERIC</span><span class="rams-setup-opt-d">Work it out, type a number</span></label>
+                <label class="rams-setup-opt"><input type="checkbox" data-q-type="short_answer" /><span class="rams-setup-opt-t">SHORT ANSWER</span><span class="rams-setup-opt-d">Write a sentence, graded on a rubric</span></label>
+                <label class="rams-setup-opt"><input type="checkbox" data-q-type="ordering" /><span class="rams-setup-opt-t">ORDERING</span><span class="rams-setup-opt-d">Put the steps in order</span></label>
+              </div>
+            </section>
+
+            <section class="rams-setup-sec" aria-labelledby="setup-h-diff">
+              <h2 class="rams-setup-h micro" id="setup-h-diff">DIFFICULTY</h2>
+              <div class="rams-seg-group rams-setup-seg" id="setup-difficulty" role="group" aria-labelledby="setup-h-diff">
+                <button type="button" class="rams-seg-btn" data-difficulty="easy">EASY</button>
+                <button type="button" class="rams-seg-btn" data-difficulty="medium">MEDIUM</button>
+                <button type="button" class="rams-seg-btn" data-difficulty="hard">HARD</button>
+                <button type="button" class="rams-seg-btn" data-difficulty="adaptive">ADAPTIVE</button>
+              </div>
+              <p class="rams-field-hint" id="setup-difficulty-hint"></p>
+            </section>
+
+            <section class="rams-setup-sec" aria-labelledby="setup-h-time">
+              <h2 class="rams-setup-h micro" id="setup-h-time">TIME PER QUESTION</h2>
+              <div class="rams-seg-group rams-setup-seg" id="setup-timer" role="group" aria-labelledby="setup-h-time">
+                <button type="button" class="rams-seg-btn" data-timer="30">30 S</button>
+                <button type="button" class="rams-seg-btn" data-timer="60">60 S</button>
+                <button type="button" class="rams-seg-btn" data-timer="90">90 S</button>
+                <button type="button" class="rams-seg-btn" data-timer="120">2 MIN</button>
+                <button type="button" class="rams-seg-btn" data-timer="0">AI DECIDES</button>
+              </div>
+              <p class="rams-field-hint" id="setup-timer-hint"></p>
+            </section>
+
+            <section class="rams-setup-sec" data-setup-only aria-labelledby="setup-h-dirs">
+              <h2 class="rams-setup-h micro" id="setup-h-dirs">CUSTOM INSTRUCTIONS</h2>
+              <p class="rams-field-hint">Standing orders for the question writer, pinned until you remove them.</p>
+              <form id="setup-directive-form" class="rams-input-line">
+                <input type="text" id="setup-directive-input" maxlength="240" placeholder="e.g. focus on chapters 3-5, no trick questions" autocomplete="off" aria-label="Custom instruction" />
+                <button type="submit" id="setup-directive-add">ADD</button>
+              </form>
+              <div class="rams-dir-list" id="setup-directive-list"></div>
+            </section>
+
+            <section class="rams-setup-sec" data-setup-only aria-labelledby="setup-h-src">
+              <h2 class="rams-setup-h micro" id="setup-h-src">SOURCES</h2>
+              <p class="rams-field-hint">Notes, slides, past exams. They are indexed before question 1 so the first question already uses them.</p>
+              <div id="setup-sources-slot"></div>
+            </section>
+
+            <p class="micro rams-status-err" id="setup-error" role="alert" hidden></p>
+          </div>
+        </div>
+
+        <div class="rams-setup-start" id="setup-start-bar">
+          <button type="button" class="rams-start-btn" id="btn-start-room">START</button>
+          <span class="rams-setup-start-hint" id="setup-start-hint"></span>
+        </div>
       </section>
 
       <!-- Standby / Waiting For Question State -->
@@ -441,6 +519,7 @@
         </div>
         <div class="rams-brain-meta" id="brain-meta-line">MODE: --</div>
         <button type="button" class="rams-rail-btn" id="btn-rail-copy-prompt">COPY AGENT PROMPT</button>
+        <button type="button" class="rams-rail-btn" id="btn-rail-settings" hidden>ROOM SETTINGS</button>
       </section>
 
       <!-- Zone 2: Squad Telemetry -->
@@ -563,6 +642,15 @@
           <div class="micro" id="agent-rotate-note">COPYING ISSUES A NEW TOKEN AND INVALIDATES THE OLD ONE. ANY RUNNING AGENT MUST BE RE-PASTED.</div>
         </div>
       </div>
+    </section>
+
+    <!-- Room Settings Panel (host): the setup form, reopened after START -->
+    <section class="rams-panel" id="panel-settings" role="dialog" aria-modal="true" aria-labelledby="settings-panel-title" tabindex="-1" hidden>
+      <div class="rams-panel-head">
+        <span class="micro" id="settings-panel-title">ROOM SETTINGS // APPLIES FROM THE NEXT QUESTION</span>
+        <button type="button" class="rams-panel-close" id="close-settings-btn">CLOSE</button>
+      </div>
+      <div class="rams-panel-body" id="settings-panel-body"></div>
     </section>
 
     <!-- Room Library (Sources) Panel -->
