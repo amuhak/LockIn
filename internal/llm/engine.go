@@ -29,6 +29,10 @@ const (
 	maxSourceChunkChars   = 5600
 	maxExamExcerptChars   = 1000
 	maxClarifyChunkChars  = 1200
+
+	// engineOfflineAfterFailures is how many consecutive failed LLM tasks mark the brain offline.
+	engineOfflineAfterFailures = 3
+
 	// indexSourceBatchSize bounds chunks per skill-index LLM call so the JSON
 	// reply (~15 tokens per assignment) fits comfortably in indexSourceMaxTokens.
 	indexSourceBatchSize = 40
@@ -306,7 +310,12 @@ func (e *Engine) runRoomWorker(ctx context.Context, done chan struct{}, h *room.
 		if didLLMWork {
 			if taskErr != nil {
 				consecutiveFailures++
-				h.SetBrainEngineOnline(false)
+				log.Printf("grind: room %s: engine %s failed (%d in a row): %v", roomID, res.Event, consecutiveFailures, taskErr)
+				// One rejected generation or slow call is not an outage: only report the brain
+				// offline after several failures in a row, so the UI doesn't flash.
+				if consecutiveFailures >= engineOfflineAfterFailures {
+					h.SetBrainEngineOnline(false)
+				}
 				backoff := min(time.Duration(consecutiveFailures)*engineErrorBackoff, 5*time.Second)
 				if !sleepWithCtx(ctx, backoff) {
 					return
