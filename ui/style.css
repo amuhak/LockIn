@@ -304,6 +304,11 @@ code, pre {
   border-top-color: var(--warn);
 }
 
+/* Hidden until app.js has decided between the hosted dashboard and the room (no layout flash). */
+.rams-grid:not(.is-ready) {
+  visibility: hidden;
+}
+
 .rams-update-bar {
   position: fixed;
   top: 0;

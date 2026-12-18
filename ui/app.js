@@ -4127,10 +4127,17 @@
     bindEvents();
     setInterval(renderClock, 1000);
 
-    await fetchGlobalMeta();
-    if (isHostedMode() && !IS_ROOM_ROUTE) {
-      renderHostedView();
-      return;
+    try {
+      await fetchGlobalMeta();
+      if (isHostedMode() && !IS_ROOM_ROUTE) {
+        renderHostedView();
+        initUiBuildWatch();
+        return;
+      }
+    } finally {
+      // The grid stays hidden (style.css) until we know whether / is the hosted dashboard or
+      // the room; otherwise the room layout flashes before the dashboard replaces it.
+      dom.appGrid.classList.add('is-ready');
     }
 
     await bootstrapRoomState();
