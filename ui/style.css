@@ -1406,7 +1406,7 @@ code, pre {
   min-height: clamp(52px, 2vw + 24px, 64px);
   padding: 0 clamp(26px, 1.6vw, 36px);
   background: var(--accent);
-  color: #141413;
+  color: var(--on-accent);
   border: 1px solid var(--accent);
   font-family: var(--font-mono);
   font-size: clamp(13px, 0.3vw + 9px, 16px);

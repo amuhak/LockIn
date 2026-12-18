@@ -15,6 +15,7 @@
   --rule-heavy: #3c3b36;
   --accent: #d4602c;
   --accent-soft: rgba(212, 96, 44, 0.14);
+  --on-accent: #141413; /* text on an accent fill */
   --ok: #4d9e6a;
   --ok-soft: rgba(77, 158, 106, 0.12);
   --ok-ink: #4d9e6a; /* text on --ok-soft / --err-soft rows: >= 4.5:1 */
@@ -37,6 +38,7 @@
   --rule-heavy: #353532;
   --accent: #d4602c;
   --accent-soft: rgba(212, 96, 44, 0.14);
+  --on-accent: #141413; /* text on an accent fill */
   --ok: #449660;
   --ok-soft: rgba(68, 150, 96, 0.12);
   --ok-ink: #449660;
@@ -59,6 +61,7 @@
   --rule-heavy: #1b1b19;
   --accent: #a73f14;
   --accent-soft: rgba(167, 63, 20, 0.11);
+  --on-accent: #fbf8f3; /* text on an accent fill */
   --ok: #1a6f31;
   --ok-soft: rgba(26, 111, 49, 0.1);
   --ok-ink: #17642c;
