@@ -26,7 +26,7 @@ It is designed around four core principles:
 ### Server Modes
 | Flag | Target Use Case | Auth & Rooms |
 |---|---|---|
-| `grind serve` *(default)* | Ephemeral cram session with friends or solo algo grinding | Zero login wall. Auto-creates one default room at `/`. Device cookie + 4-digit pair code for phone handoff (optional `--trust-names` for casual LAN). |
+| `grind serve` *(default)* | Ephemeral cram session with friends or solo algo grinding | Zero login wall. Auto-creates one default room at `/`. Device cookie + 6-character pair code for phone handoff (optional `--trust-names` for casual LAN). |
 | `grind serve --hosted` | Always-on server hosted for friends (e.g., over Tailscale / custom domain) | Accounts in SQLite (Argon2id passwords + `sessions` table + optional `--invite-code`), user dashboard, multi-room creation, persistent per-user mastery across sessions. **Guest-join links** remain supported per room (read/play only by default). |
 
 ### Per-Room Brain Modes
@@ -100,7 +100,7 @@ flowchart TB
      - `RevealedQuestionDTO` (sent only after transition to `REVEALED`): exposes canonical answers, explanations, rubrics, and graded scores.
 3. **Device Identity & Safe Phone Handoff:**
    - Each participant is identified by a signed `HttpOnly` device cookie (or authenticated account in `--hosted` mode) rather than raw display name, preventing impersonation.
-   - Moving to a phone uses a short-lived **4-digit Pair Device** code shown on the existing device (joining both devices to the same logical `user_id`). Casual trusted LAN rooms can opt into `--trust-names` for zero-code name merging.
+   - Moving to a phone uses a short-lived **6-character Pair Device** code shown on the existing device (joining both devices to the same logical `user_id`). Casual trusted LAN rooms can opt into `--trust-names` for zero-code name merging.
 4. **Rendering Safety & Strict CSP:**
    - **SVGs are never injected inline into the DOM.** Validated SVGs are rendered strictly via `<img src="data:image/svg+xml;base64,...">` (where browsers completely disable JavaScript and event handlers), paired with a server-side XML allowlist check.
    - Mermaid runs with `securityLevel: 'strict'`; KaTeX runs with `trust: false`.
@@ -581,7 +581,7 @@ grind/
 ## 14. Phased Implementation Roadmap
 
 1. **v0.1 — Tight Playable MVP (Local Mode + Agent Bridge):**
-   - Pure-Go SQLite (`WAL` + `FK ON`), `grind serve`, in-memory `room.Hub`, `BroadcastChannel` SSE (`X-Accel-Buffering: no`), device-cookie identity + 4-digit pair code, `ACTIVE`/`PAUSED`/`REVEALED`, adaptive timer, lock-in failsafe, smart `:zzz:` idle, vote-to-next, keyboard shortcuts (`1–5`, `Enter`).
+   - Pure-Go SQLite (`WAL` + `FK ON`), `grind serve`, in-memory `room.Hub`, `BroadcastChannel` SSE (`X-Accel-Buffering: no`), device-cookie identity + 6-character pair code, `ACTIVE`/`PAUSED`/`REVEALED`, adaptive timer, lock-in failsafe, smart `:zzz:` idle, vote-to-next, keyboard shortcuts (`1–5`, `Enter`).
    - `single` + `numeric` (with Go `answer.expr` verification) + bundled KaTeX (`trust: false`) + strict `PublicQuestionDTO` stripping + cross-ref-safe shuffler.
    - `/agent.md` (with `<untrusted_room_data>` guardrails), `GET /wait` (with brain heartbeat), `POST /push`, `POST /reply`, shared "Ask Why" reveal chat, and `grind eject-ui`.
 2. **v0.2 — Multi-Type Questions, Rich Visuals, Steering & Room Library:**

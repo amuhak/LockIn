@@ -1017,9 +1017,11 @@ func (s *Server) handleRoomHTML(w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r)
 		return
 	}
+	// An unknown (e.g. deleted) room still gets the UI shell with a 404 status: its API calls
+	// 404 too, so the page shows "This room was deleted" with a way back instead of bare text.
+	status := http.StatusOK
 	if _, err := s.db.GetRoom(roomID); err != nil {
-		http.NotFound(w, r)
-		return
+		status = http.StatusNotFound
 	}
 
 	var raw []byte
@@ -1042,12 +1044,12 @@ func (s *Server) handleRoomHTML(w http.ResponseWriter, r *http.Request) {
 	if acceptsGzip(r) {
 		if gz, ok := gzipCompress(rewritten); ok && len(gz) < len(rewritten) {
 			w.Header().Set("Content-Encoding", "gzip")
-			w.WriteHeader(http.StatusOK)
+			w.WriteHeader(status)
 			_, _ = w.Write(gz)
 			return
 		}
 	}
-	w.WriteHeader(http.StatusOK)
+	w.WriteHeader(status)
 	_, _ = w.Write(rewritten)
 }
 
