@@ -211,6 +211,7 @@
     joinGuestWrap: $('join-guest-wrap'),
     joinForm: $('join-form'),
     joinNameInput: $('join-name-input'),
+    joinError: $('join-error'),
     joinPairForm: $('join-pair-form'),
     joinPairInput: $('join-pair-input'),
     joinHostedHint: $('join-hosted-hint'),
@@ -2928,6 +2929,22 @@
     return detail.charAt(0).toUpperCase() + detail.slice(1);
   }
 
+  // Sentence-case a server error with any internal prefixes stripped (defensive for older servers).
+  function cleanServerMessage(err) {
+    const raw = String((err && err.message) || err || '');
+    const msg = raw.replace(/(^|:\s*)(room|auth):\s*/gi, '$1')
+      .replace(/^invalid request payload:\s*/i, '')
+      .replace(/display_name/g, 'display name')
+      .trim();
+    if (!msg) return 'Something went wrong. Try again.';
+    return msg.charAt(0).toUpperCase() + msg.slice(1);
+  }
+
+  function setJoinError(msg) {
+    dom.joinError.textContent = msg || '';
+    dom.joinError.hidden = !msg;
+  }
+
   async function addDirective(text, remaining) {
     const clean = String(text || '').trim();
     if (!clean) return;
@@ -3261,7 +3278,7 @@
         renderHostedView();
         showToast('SIGNED IN', 'ok');
       } catch (err) {
-        showToast('LOGIN FAILED: ' + err.message, 'err');
+        showToast('LOGIN FAILED: ' + friendlyAuthError(err), 'err');
       }
     });
 
@@ -3457,7 +3474,12 @@
     dom.joinForm.addEventListener('submit', async (e) => {
       e.preventDefault();
       const name = dom.joinNameInput.value.trim();
-      if (!name) return;
+      if (!name) {
+        setJoinError('Enter a display name (letters, numbers or spaces).');
+        dom.joinNameInput.focus();
+        return;
+      }
+      setJoinError('');
       try {
         await apiRequest('/join', {
           method: 'POST',
@@ -3467,9 +3489,10 @@
         if (typeof app.reconnectSse === 'function') app.reconnectSse();
         showToast('JOINED AS ' + name.toUpperCase(), 'ok');
       } catch (err) {
-        showToast('JOIN FAILED: ' + err.message, 'err');
+        setJoinError(cleanServerMessage(err));
       }
     });
+    dom.joinNameInput.addEventListener('input', () => setJoinError(''));
 
     async function claimPairCode(codeRaw) {
       const code = String(codeRaw || '').trim();
