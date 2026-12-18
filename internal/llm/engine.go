@@ -35,9 +35,10 @@ const (
 	engineOfflineAfterFailures = 3
 
 	// indexSourceBatchSize bounds chunks per skill-index LLM call so the JSON
-	// reply (~15 tokens per assignment) fits comfortably in indexSourceMaxTokens.
-	indexSourceBatchSize = 40
-	indexSourceMaxTokens = 2000
+	// reply fits in indexSourceMaxTokens even after a reasoning model spends some of
+	// the budget thinking (40 per call at 2000 tokens truncated on qwen in practice).
+	indexSourceBatchSize = 20
+	indexSourceMaxTokens = 4000
 )
 
 type roomWorker struct {
@@ -982,8 +983,23 @@ func (e *Engine) IndexSource(ctx context.Context, roomID, sourceID string) error
 			break
 		}
 		end := min(start+indexSourceBatchSize, len(chunks))
-		if err := e.indexSourceBatch(ctx, roomID, chunks[start:end]); err != nil {
-			errs = append(errs, fmt.Errorf("llm: index source %s chunks %d-%d of %d: %w", sourceID, start+1, end, len(chunks), err))
+		err := e.indexSourceBatch(ctx, roomID, chunks[start:end])
+		if err == nil {
+			continue
+		}
+		ranges := [][2]int{{start, end}}
+		if end-start > 1 && ctx.Err() == nil {
+			// Usually a truncated or malformed JSON reply: retry once as two smaller calls.
+			mid := start + (end-start)/2
+			ranges = ranges[:0]
+			for _, r := range [][2]int{{start, mid}, {mid, end}} {
+				if err = e.indexSourceBatch(ctx, roomID, chunks[r[0]:r[1]]); err != nil {
+					ranges = append(ranges, r)
+				}
+			}
+		}
+		for _, r := range ranges {
+			errs = append(errs, fmt.Errorf("llm: index source %s chunks %d-%d of %d: %w", sourceID, r[0]+1, r[1], len(chunks), err))
 		}
 	}
 	return errors.Join(errs...)
