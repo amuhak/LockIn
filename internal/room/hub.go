@@ -477,6 +477,7 @@ type Hub struct {
 	stateDirty         bool        // SSE state broadcast pending (coalesced)
 	bcastTimer         *time.Timer // scheduled flush of pending state broadcast
 	lastBroadcast      time.Time   // wall-clock time of the last state flush
+	flushMu            sync.Mutex  // serializes flushState build+deliver so snapshots arrive in build order
 	lastAgentHB        time.Time
 	brainOnline        bool
 	engineOnline       bool
@@ -803,6 +804,10 @@ func (h *Hub) scheduleStateBroadcastLocked() {
 }
 
 func (h *Hub) flushState() {
+	// Delivery happens after h.mu is released; without this, an older flush could push its
+	// snapshot after a newer one and the latest-wins slot would keep the stale state.
+	h.flushMu.Lock()
+	defer h.flushMu.Unlock()
 	h.mu.Lock()
 	h.bcastTimer = nil
 	if h.closed || !h.stateDirty {

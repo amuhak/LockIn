@@ -255,6 +255,11 @@ func TestBroadcastPayloadMatchesPersonalizedSnapshot(t *testing.T) {
 	if err := hub.SaveDraft(a.ID, AnswerInput{QuestionID: qid, Choice: "B"}); err != nil {
 		t.Fatal(err)
 	}
+	// SaveDraft is deliberately silent (no broadcast), so trigger one: another subscriber
+	// joining marks the state dirty. Otherwise the draft only shows if PushQuestion's
+	// trailing flush happens to run after SaveDraft (flaky under -race on CI).
+	extra, _ := hub.SubscribeSSE("")
+	defer hub.UnsubscribeSSE(extra)
 
 	check := func(phase string) map[string][]byte {
 		raws := map[string][]byte{}
@@ -263,10 +268,22 @@ func TestBroadcastPayloadMatchesPersonalizedSnapshot(t *testing.T) {
 			c    *SSEClient
 			uid  string
 		}{{"ann", ca, a.ID}, {"bob", cb, b.ID}, {"spectator", cs, ""}} {
-			got := latestState(t, tc.c)
+			// The newest state must eventually equal the personalized snapshot (and stay that
+			// way); a stale state stuck in the latest-wins slot fails after the deadline.
 			want, _ := json.Marshal(hub.Snapshot(tc.uid))
-			if !reflect.DeepEqual(asMap(t, got.Data), asMap(t, want)) {
-				t.Fatalf("%s/%s: broadcast differs from personalized snapshot\n got: %s\nwant: %s", phase, tc.name, got.Data, want)
+			var got SSEMessage
+			deadline := time.After(2 * time.Second)
+		wait:
+			for {
+				select {
+				case got = <-tc.c.Events():
+				case <-time.After(150 * time.Millisecond):
+					if got.Event != "" && reflect.DeepEqual(asMap(t, got.Data), asMap(t, want)) {
+						break wait
+					}
+				case <-deadline:
+					t.Fatalf("%s/%s: broadcast differs from personalized snapshot\n got: %s\nwant: %s", phase, tc.name, got.Data, want)
+				}
 			}
 			raws[tc.name] = got.Data
 		}
