@@ -50,6 +50,9 @@ var (
 	ErrNoSpacedRep  = errors.New("room: no spaced-repetition questions due")
 	ErrBadInput     = errors.New("room: invalid request payload")
 	ErrNotFound     = errors.New("room: resource not found")
+
+	// ErrAnswerLocked rejects answer changes after lock-in until the player unlocks (409).
+	ErrAnswerLocked = fmt.Errorf("%w: answer is locked in (unlock to change it)", ErrInvalidState)
 )
 
 // ValidationRejectedError carries structured 422 validation errors on /push.
@@ -134,11 +137,14 @@ type HistoryItem struct {
 
 // HistoryDetail returns full revealed question review + clarifies for history inspection.
 type HistoryDetail struct {
-	Question    question.RevealedQuestionDTO `json:"question"`
-	Clarify     []db.ClarifyRow              `json:"clarify"`
-	MyScore     *float64                     `json:"my_score,omitempty"`
-	Submissions []SubmissionView             `json:"submissions,omitempty"`
-	Revisions   []db.QuestionRevisionRow     `json:"revisions,omitempty"`
+	Question question.RevealedQuestionDTO `json:"question"`
+	Clarify  []db.ClarifyRow              `json:"clarify"`
+	MyScore  *float64                     `json:"my_score,omitempty"`
+	// MySubmission is the caller's own answer (nil if they did not answer); an ungraded
+	// short_answer here can still be self-graded via POST /self-grade with this question_id.
+	MySubmission *SubmissionView          `json:"my_submission,omitempty"`
+	Submissions  []SubmissionView         `json:"submissions,omitempty"`
+	Revisions    []db.QuestionRevisionRow `json:"revisions,omitempty"`
 }
 
 // DirectiveDTO serializes an active room steering directive cleanly.
@@ -153,28 +159,33 @@ type DirectiveDTO struct {
 // PublicRoomState is serialized to browsers via /meta, /snapshot, and SSE.
 // Question uses PublicQuestionDTO while ACTIVE/GRADING/PAUSED so answers never leak on wire.
 type PublicRoomState struct {
-	RoomID             string           `json:"room_id"`
-	Title              string           `json:"title"`
-	BrainMode          string           `json:"brain_mode"`
-	TargetPolicy       string           `json:"target_policy"`
-	AllowGuests        bool             `json:"allow_guests"`
-	AllowGuestUploads  bool             `json:"allow_guest_uploads"`
-	State              string           `json:"state"`
-	TimerRemaining     *int             `json:"timer_remaining"`
-	BufferCount        int              `json:"buffer_count"`
-	SpacedRepDue       int              `json:"spaced_rep_due"`
-	BrainOnline        bool             `json:"brain_online"`
-	LastAgentHeartbeat int64            `json:"last_agent_heartbeat,omitempty"`
-	ClarifyStreaming   bool             `json:"clarify_streaming"`
-	SelfGradeRequired  bool             `json:"self_grade_required,omitempty"`
-	Me                 *UserView        `json:"me,omitempty"`
-	Question           any              `json:"question,omitempty"`
-	MySubmission       *SubmissionView  `json:"my_submission,omitempty"`
-	Submissions        []SubmissionView `json:"submissions,omitempty"`
-	Players            []PlayerSnapshot `json:"players"`
-	Directives         []DirectiveDTO   `json:"directives"`
-	Clarify            []db.ClarifyRow  `json:"clarify,omitempty"`
-	History            []HistoryItem    `json:"history"`
+	RoomID             string    `json:"room_id"`
+	Title              string    `json:"title"`
+	BrainMode          string    `json:"brain_mode"`
+	TargetPolicy       string    `json:"target_policy"`
+	AllowGuests        bool      `json:"allow_guests"`
+	AllowGuestUploads  bool      `json:"allow_guest_uploads"`
+	State              string    `json:"state"`
+	TimerRemaining     *int      `json:"timer_remaining"`
+	BufferCount        int       `json:"buffer_count"`
+	SpacedRepDue       int       `json:"spaced_rep_due"`
+	BrainOnline        bool      `json:"brain_online"`
+	LastAgentHeartbeat int64     `json:"last_agent_heartbeat,omitempty"`
+	ClarifyStreaming   bool      `json:"clarify_streaming"`
+	SelfGradeRequired  bool      `json:"self_grade_required,omitempty"`
+	Me                 *UserView `json:"me,omitempty"`
+	// Per-caller capabilities (mirroring the server-side checks) so the UI never offers
+	// controls that would be rejected. Local loopback operators are hosts via /meta is_host.
+	IsHost       bool             `json:"is_host"`
+	CanUpload    bool             `json:"can_upload"`
+	CanSteer     bool             `json:"can_steer"`
+	Question     any              `json:"question,omitempty"`
+	MySubmission *SubmissionView  `json:"my_submission,omitempty"`
+	Submissions  []SubmissionView `json:"submissions,omitempty"`
+	Players      []PlayerSnapshot `json:"players"`
+	Directives   []DirectiveDTO   `json:"directives"`
+	Clarify      []db.ClarifyRow  `json:"clarify,omitempty"`
+	History      []HistoryItem    `json:"history"`
 }
 
 // UntrustedText marks user-generated text passed to an AI agent inside boundary tags.
@@ -320,6 +331,7 @@ type playerRuntime struct {
 	userID      string
 	displayName string
 	role        string
+	guestUser   bool // users.is_guest (anonymous device identity, incl. local-mode players)
 	sseConns    int
 	online      bool
 	blurred     bool
@@ -465,6 +477,7 @@ func (h *Hub) hydrateLocked() error {
 			userID:      m.UserID,
 			displayName: m.DisplayName,
 			role:        m.Role,
+			guestUser:   m.IsGuest,
 			online:      false,
 			blurred:     true,
 		}
@@ -862,6 +875,7 @@ func (h *Hub) JoinWithRole(displayName, role string, claimHostIfVacant bool) (*U
 	}
 
 	pr := h.ensurePlayerLocked(user.ID, user.DisplayName, role)
+	pr.guestUser = user.IsGuest
 	pr.online = true
 	pr.blurred = false
 	h.dbCacheValid = false
@@ -923,6 +937,7 @@ func (h *Hub) JoinAccount(user *db.User, role string) (*UserView, error) {
 		return nil, err
 	}
 	pr := h.ensurePlayerLocked(user.ID, user.DisplayName, cleanRole)
+	pr.guestUser = user.IsGuest
 	pr.online = true
 	pr.blurred = false
 	h.dbCacheValid = false
@@ -1171,6 +1186,10 @@ func (h *Hub) SaveDraft(userID string, in AnswerInput) error {
 		h.mu.Unlock()
 		return ErrNotFound
 	}
+	if pr.isLockedIn {
+		h.mu.Unlock()
+		return ErrAnswerLocked
+	}
 
 	sub := parseAnswerInput(in)
 	rawAns, err := json.Marshal(sub)
@@ -1182,7 +1201,7 @@ func (h *Hub) SaveDraft(userID string, in AnswerInput) error {
 		QuestionID: h.currentRow.ID,
 		UserID:     userID,
 		AnswerJSON: string(rawAns),
-		IsLockedIn: pr.isLockedIn,
+		IsLockedIn: false,
 	}); err != nil {
 		h.mu.Unlock()
 		return err
@@ -1222,6 +1241,16 @@ func (h *Hub) LockIn(userID string, in AnswerInput) error {
 	if hasAnswerContent(parsed) || len(in.Selected) > 0 || len(in.Choices) > 0 || len(in.Order) > 0 || in.Value != "" || in.Text != "" || in.Choice != "" {
 		sub = parsed
 	}
+	if pr.isLockedIn {
+		// Re-locking is idempotent; changing a locked answer requires Unlock first.
+		cur, _ := json.Marshal(pr.sub)
+		next, _ := json.Marshal(sub)
+		h.mu.Unlock()
+		if string(cur) != string(next) {
+			return ErrAnswerLocked
+		}
+		return nil
+	}
 	rawAns, err := json.Marshal(sub)
 	if err != nil {
 		h.mu.Unlock()
@@ -1251,6 +1280,53 @@ func (h *Hub) LockIn(userID string, in AnswerInput) error {
 		}
 	}
 
+	msgs := h.buildPerClientStateLocked()
+	h.mu.Unlock()
+
+	deliverSSE(msgs)
+	h.emitUserActivity()
+	return nil
+}
+
+// Unlock reopens a locked-in answer for editing during ACTIVE/PAUSED. The stored answer is
+// kept as a draft (silent failsafe) until the player locks in again.
+func (h *Hub) Unlock(userID string, qID int64) error {
+	h.mu.Lock()
+	if h.currentRow == nil || (h.room.State != StateActive && h.room.State != StatePaused) {
+		h.mu.Unlock()
+		return ErrInvalidState
+	}
+	if qID != 0 && qID != h.currentRow.ID {
+		h.mu.Unlock()
+		return ErrInvalidState
+	}
+	pr, ok := h.players[userID]
+	if !ok {
+		h.mu.Unlock()
+		return ErrNotFound
+	}
+	if !pr.isLockedIn {
+		h.mu.Unlock()
+		return nil
+	}
+	rawAns, err := json.Marshal(pr.sub)
+	if err != nil {
+		h.mu.Unlock()
+		return err
+	}
+	if err := h.db.UpsertSubmission(&db.SubmissionInput{
+		QuestionID: h.currentRow.ID,
+		UserID:     userID,
+		AnswerJSON: string(rawAns),
+		IsLockedIn: false,
+	}); err != nil {
+		h.mu.Unlock()
+		return err
+	}
+	pr.online = true
+	pr.blurred = false
+	pr.isLockedIn = false
+	h.maybeResumeFromPausedLocked()
 	msgs := h.buildPerClientStateLocked()
 	h.mu.Unlock()
 
@@ -2989,22 +3065,28 @@ func (h *Hub) GetHistoryDetail(userID string, qID int64) (*HistoryDetail, error)
 	revs, _ := h.db.ListQuestionRevisions(qID)
 
 	var myScore *float64
+	var mySub *SubmissionView
 	views := make([]SubmissionView, 0, len(subs))
 	for _, s := range subs {
 		v := submissionRowToView(s)
-		if userID != "" && s.UserID == userID && s.Score != nil {
-			sc := *s.Score
-			myScore = &sc
+		if userID != "" && s.UserID == userID {
+			mine := v
+			mySub = &mine
+			if s.Score != nil {
+				sc := *s.Score
+				myScore = &sc
+			}
 		}
 		views = append(views, v)
 	}
 
 	return &HistoryDetail{
-		Question:    pay.ToRevealedDTO(row.ID, seq, row.IsSpacedReplay),
-		Clarify:     clarify,
-		MyScore:     myScore,
-		Submissions: views,
-		Revisions:   revs,
+		Question:     pay.ToRevealedDTO(row.ID, seq, row.IsSpacedReplay),
+		Clarify:      clarify,
+		MyScore:      myScore,
+		MySubmission: mySub,
+		Submissions:  views,
+		Revisions:    revs,
 	}, nil
 }
 
@@ -3154,6 +3236,7 @@ func (h *Hub) personalizeSharedStateLocked(sb sharedStateBase, userID string) Pu
 	if userID != "" {
 		if pr, ok := h.players[userID]; ok {
 			st.Me = &UserView{ID: pr.userID, DisplayName: pr.displayName, Role: pr.role}
+			st.IsHost, st.CanUpload, st.CanSteer = h.capabilitiesLocked(pr)
 		}
 		if sb.isRevealed {
 			if sv, ok := sb.revealedSubsMap[userID]; ok {
@@ -3174,6 +3257,16 @@ func (h *Hub) personalizeSharedStateLocked(sb sharedStateBase, userID string) Pu
 		}
 	}
 	return st
+}
+
+// capabilitiesLocked mirrors the server's upload (handleUploadSource) and directive
+// (guestMayPostUntrusted) gates for a member.
+func (h *Hub) capabilitiesLocked(pr *playerRuntime) (isHost, canUpload, canSteer bool) {
+	isHost = pr.role == "host"
+	guestTrusted := h.room.AllowGuestUploads
+	canUpload = isHost || guestTrusted || (pr.role != "guest" && !pr.guestUser)
+	canSteer = pr.role != "guest" || guestTrusted
+	return isHost, canUpload, canSteer
 }
 
 func (h *Hub) buildPerClientStateLocked() []sseDispatch {

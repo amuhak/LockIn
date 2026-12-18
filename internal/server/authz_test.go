@@ -150,7 +150,7 @@ func TestHostedGuestRoleAndRoomMembership(t *testing.T) {
 
 	// A cookie holder from room A cannot act on room B.
 	pushTestQuestion(t, roomB.roomBase, roomB.token, 1)
-	for _, path := range []string{"/reveal", "/submit", "/skip", "/lockin", "/draft", "/force-next", "/pair/create"} {
+	for _, path := range []string{"/reveal", "/submit", "/skip", "/lockin", "/unlock", "/draft", "/force-next", "/pair/create"} {
 		r, raw := doReq(t, guest, "POST", roomB.roomBase+path, `{"value":"1"}`, nil)
 		if r.StatusCode != http.StatusForbidden {
 			t.Fatalf("non-member POST %s on room B expected 403, got %d %s", path, r.StatusCode, string(raw))
