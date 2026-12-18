@@ -1862,7 +1862,13 @@ func (s *Server) handleUploadSource(w http.ResponseWriter, r *http.Request) {
 	}
 	roomMeta := hub.RoomMetaSnapshot()
 	if (role == "guest" || (user.IsGuest && role != "host")) && !roomMeta.AllowGuestUploads {
-		writeErrorJSON(w, r, http.StatusForbidden, "guest uploads are disabled for this room")
+		// Local-mode anonymous players are guest accounts with the "player" role, so only a
+		// guest-role member is denied for being a guest; everyone else hits the host-only rule.
+		msg := "uploads are limited to the host in this room"
+		if role == "guest" {
+			msg = "guest uploads are disabled for this room"
+		}
+		writeErrorJSON(w, r, http.StatusForbidden, msg)
 		return
 	}
 
