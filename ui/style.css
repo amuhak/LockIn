@@ -10,6 +10,8 @@
 :root {
   --font-sans: "IBM Plex Sans", "Inter", system-ui, -apple-system, sans-serif;
   --font-mono: "IBM Plex Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  --act-h: 48px; /* actuator bar height; the toast overlay sits directly above it */
+  --rail-w: 310px;
 }
 
 *, *::before, *::after {
@@ -22,6 +24,7 @@ html, body {
   padding: 0;
   min-height: 100vh;
   overflow-x: hidden;
+  overflow-x: clip; /* clip (unlike hidden) keeps position: sticky working */
   background: var(--bg);
   color: var(--fg);
   font-family: var(--font-sans);
@@ -104,7 +107,7 @@ code, pre {
    ============================================================================ */
 .rams-grid {
   display: grid;
-  grid-template-columns: minmax(0, 1fr) 310px;
+  grid-template-columns: minmax(0, 1fr) var(--rail-w);
   min-height: 100vh;
 }
 
@@ -149,6 +152,12 @@ code, pre {
 
 .rams-cell:last-child {
   border-right: none;
+}
+
+.rams-strip .micro {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 #strip-account-cell {
@@ -252,13 +261,19 @@ code, pre {
   border-bottom: 2px solid var(--accent);
 }
 
-/* Toast / inline status notice */
+/* Toast: fixed overlay strip directly above the actuator bar (never shifts layout) */
 .rams-toast-bar {
+  position: fixed;
+  left: 0;
+  right: var(--rail-w);
+  bottom: calc(var(--act-h) + env(safe-area-inset-bottom, 0px));
+  z-index: 70;
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 12px;
   padding: 8px 18px;
+  border-top: 1px solid var(--rule-heavy);
   border-bottom: 1px solid var(--rule);
   background: var(--bg-recess);
   font-family: var(--font-mono);
@@ -267,19 +282,26 @@ code, pre {
   color: var(--fg);
 }
 
+.rams-grid.is-hosted-home .rams-toast-bar {
+  right: 0;
+}
+
 .rams-toast-bar.err {
-  background: var(--err-soft);
-  border-bottom-color: var(--err);
+  background: var(--bg-recess);
+  box-shadow: inset 3px 0 0 0 var(--err);
+  border-top-color: var(--err);
 }
 
 .rams-toast-bar.ok {
-  background: var(--ok-soft);
-  border-bottom-color: var(--ok);
+  background: var(--bg-recess);
+  box-shadow: inset 3px 0 0 0 var(--ok);
+  border-top-color: var(--ok);
 }
 
 .rams-toast-bar.warn {
-  background: var(--warn-soft);
-  border-bottom-color: var(--warn);
+  background: var(--bg-recess);
+  box-shadow: inset 3px 0 0 0 var(--warn);
+  border-top-color: var(--warn);
 }
 
 .rams-toast-close {
@@ -438,9 +460,22 @@ code, pre {
 }
 
 .rams-svg-img {
-  max-width: 100%;
-  height: auto;
   display: block;
+  width: 100%;
+  max-width: 640px;
+  max-height: 320px;
+  height: auto;
+  object-fit: contain;
+  object-position: left top;
+  cursor: zoom-in;
+}
+
+/* Click / tap toggles a full-width view (scope scrolls horizontally if wider) */
+.rams-svg-img.is-zoomed {
+  width: max(100%, 720px);
+  max-width: none;
+  max-height: none;
+  cursor: zoom-out;
 }
 
 .rams-latex-scope {
@@ -792,6 +827,10 @@ code, pre {
    ============================================================================ */
 .rams-actions {
   margin-top: auto;
+  position: sticky;
+  bottom: 0;
+  z-index: 40;
+  min-height: var(--act-h);
   display: flex;
   align-items: stretch;
   border-top: 1px solid var(--rule);
@@ -841,6 +880,9 @@ code, pre {
   color: var(--fg-mute);
   display: flex;
   align-items: center;
+  min-width: 0;
+  overflow: hidden;
+  white-space: nowrap;
 }
 
 /* ============================================================================
@@ -1686,12 +1728,63 @@ code, pre {
 }
 
 /* ============================================================================
+   INTERMEDIATE BREAKPOINT (820px - 1180px): fold POLARITY / UTILITY / ACCOUNT
+   into a second strip row so the topic cell keeps room (ellipsis, no overlap)
+   ============================================================================ */
+@media (min-width: 820px) and (max-width: 1180px) {
+  .rams-strip {
+    display: flex;
+    flex-wrap: wrap;
+  }
+
+  .rams-strip::after {
+    content: "";
+    order: 1;
+    flex: 0 0 100%;
+    height: 0;
+  }
+
+  .rams-strip .rams-cell {
+    padding: 9px 14px;
+  }
+
+  .rams-strip > :nth-child(1) {
+    flex: 1 1 180px;
+  }
+
+  .rams-strip > :nth-child(2) {
+    flex: 0 1 auto;
+    max-width: 220px;
+  }
+
+  .rams-strip > :nth-child(3) {
+    flex: 0 0 auto;
+  }
+
+  .rams-strip > :nth-child(n + 4) {
+    order: 2;
+    flex: 1 1 auto;
+    border-top: 1px solid var(--rule);
+  }
+
+  .rams-strip > :nth-child(n + 4) .rams-seg-group {
+    align-self: flex-start;
+  }
+
+  #strip-account-cell {
+    align-items: flex-start;
+  }
+}
+
+/* ============================================================================
    MOBILE BREAKPOINT (< 820px)
    ============================================================================ */
 @media (max-width: 819.98px) {
   .rams-grid {
     grid-template-columns: 1fr;
-    padding-bottom: 58px;
+    grid-auto-rows: auto;
+    align-content: start; /* keep the drawer bar at its natural height on short pages */
+    padding-bottom: calc(var(--act-h) + env(safe-area-inset-bottom, 0px));
   }
 
   .rams-main {
@@ -1704,6 +1797,21 @@ code, pre {
 
   .rams-cell.hide-mob {
     display: none;
+  }
+
+  /* LOGOUT stays reachable on hosted mobile: account cell becomes its own row */
+  #strip-account-cell {
+    grid-column: 1 / -1;
+    flex-direction: row;
+    align-items: center;
+    justify-content: space-between;
+    border-top: 1px solid var(--rule);
+    border-right: none;
+  }
+
+  .rams-toast-bar {
+    right: 0;
+    padding: 8px 14px;
   }
 
   .rams-cell {
@@ -1783,6 +1891,7 @@ code, pre {
     right: 0;
     bottom: 0;
     z-index: 50;
+    padding-bottom: env(safe-area-inset-bottom, 0px);
     border-top: 1px solid var(--rule-heavy);
     background: var(--bg);
   }
@@ -1824,5 +1933,53 @@ code, pre {
   .rams-revisions {
     padding-left: 14px;
     padding-right: 14px;
+  }
+}
+
+/* ============================================================================
+   TOUCH TARGETS (>= 44px) on narrow or coarse-pointer devices
+   ============================================================================ */
+@media (max-width: 819.98px), (pointer: coarse) {
+  .rams-mob-bar button,
+  .rams-seg-btn,
+  .rams-mini-btn,
+  .rams-chip,
+  .rams-dispute-btn,
+  .rams-panel-close,
+  .rams-rail-btn,
+  .rams-toast-close,
+  .rams-input-line button,
+  .rams-numeric-btn,
+  .rams-act {
+    min-height: 44px;
+  }
+
+  .rams-input-line input,
+  .rams-field input,
+  .rams-numeric-input {
+    min-height: 44px;
+  }
+
+  .rams-mini-btn,
+  .rams-chip,
+  .rams-dispute-btn,
+  .rams-panel-close,
+  .rams-toast-close,
+  .rams-seg-btn {
+    min-width: 44px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+  }
+
+  .rams-dir-del,
+  .rams-order-btn {
+    min-width: 44px;
+    min-height: 44px;
+  }
+
+  .rams-log-btn,
+  .rams-hist-item {
+    min-height: 44px;
   }
 }

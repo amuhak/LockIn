@@ -2844,6 +2844,15 @@
       dom.toastBar.hidden = true;
     });
 
+    // Visuals are size-capped; click / tap toggles a full-width (scrollable) view
+    [dom.qVisualScope, dom.histDetailVisual].forEach((scope) => {
+      if (!scope) return;
+      scope.addEventListener('click', (e) => {
+        const img = e.target.closest && e.target.closest('.rams-svg-img');
+        if (img) img.classList.toggle('is-zoomed');
+      });
+    });
+
     // Dashboard & Auth navigation
     function gotoDashboard(withReturn) {
       const baseHome = (ROOT_PREFIX || '') + '/';
