@@ -80,6 +80,17 @@ CREATE VIRTUAL TABLE IF NOT EXISTS source_chunks_fts USING fts5(
     content_rowid='id'
 );
 
+-- Vision conversions cached by file SHA-256 + page index (scope: '' for server-hashed images,
+-- the room ID for PDF pages whose images came from the browser).
+CREATE TABLE IF NOT EXISTS vision_cache (
+    sha256        TEXT NOT NULL,
+    scope         TEXT NOT NULL DEFAULT '',
+    page          INTEGER NOT NULL,
+    markdown      TEXT NOT NULL,
+    created_at    INTEGER NOT NULL,
+    PRIMARY KEY (sha256, scope, page)
+);
+
 -- Mandatory FTS5 Sync Triggers
 CREATE TRIGGER IF NOT EXISTS source_chunks_ai AFTER INSERT ON source_chunks BEGIN
     INSERT INTO source_chunks_fts(rowid, room_id, heading, content)

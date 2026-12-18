@@ -41,6 +41,7 @@ import (
 	"github.com/amuhak/grind/internal/llm"
 	"github.com/amuhak/grind/internal/question"
 	"github.com/amuhak/grind/internal/room"
+	"github.com/amuhak/grind/internal/vision"
 	"github.com/amuhak/grind/ui"
 )
 
@@ -72,6 +73,7 @@ type Options struct {
 	LLM                *llm.Engine
 	Library            *library.Store
 	ExtractorCmd       string
+	Vision             vision.Config // zero value (no URL/model) leaves images and PDFs text-only
 	AutoApproveUploads bool
 	Version            string
 	JoinRateLimit      int  // new-member joins per minute per client IP (0 = default 60, <0 unlimited)
