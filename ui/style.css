@@ -1838,6 +1838,11 @@ code, pre {
     padding-bottom: calc(var(--act-h) + env(safe-area-inset-bottom, 0px));
   }
 
+  /* A visible toast overlays the page bottom: reserve its height so the last rows stay reachable (#51) */
+  .rams-grid:has(.rams-toast-bar:not([hidden])) {
+    padding-bottom: calc(var(--act-h) + var(--toast-h, 62px) + env(safe-area-inset-bottom, 0px));
+  }
+
   .rams-main {
     border-right: none;
   }
@@ -2075,6 +2080,17 @@ a:focus-visible,
 .rams-panel:focus,
 .rams-panel:focus-visible {
   outline: none;
+}
+
+/* Strip votes: the CONSTRAINT cell that normally shows them is hidden on mobile */
+.rams-strip-votes {
+  display: none;
+}
+
+@media (max-width: 819.98px) {
+  .rams-strip-votes {
+    display: inline;
+  }
 }
 
 .rams-opt-who.rams-rank-flag {
