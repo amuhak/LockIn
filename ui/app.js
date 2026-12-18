@@ -2221,7 +2221,11 @@
       dom.actionsActive.hidden = false;
       syncLockInEnabled(q);
       dom.btnChangeAnswer.hidden = !app.lockedIn || phase === 'GRADING';
-      dom.btnReveal.disabled = phase === 'GRADING';
+      const roomPlayers = (state && (state.players || state.members || state.squad)) || [];
+      const roomActive = Array.isArray(roomPlayers) ? roomPlayers.filter((p) => !(p.is_idle || p.idle)) : [];
+      // Everyone locked: the room is about to auto-reveal, so a manual reveal would 409.
+      const everyoneLocked = roomActive.length > 0 && roomActive.every((p) => Boolean(p.is_locked_in || p.locked_in));
+      dom.btnReveal.disabled = phase === 'GRADING' || everyoneLocked;
     }
   }
 
@@ -2895,7 +2899,7 @@
 
   async function submitAndReveal() {
     const q = getQuestion(app.roomState);
-    if (!q) return;
+    if (!q || dom.btnReveal.disabled) return;
     try {
       await saveDraft(q);
       await apiRequest('/reveal', {
@@ -2903,6 +2907,8 @@
         body: { question_id: q.id }
       });
     } catch (err) {
+      // 409: the room already left ACTIVE (auto-reveal race); the next snapshot shows it.
+      if (err && err.status === 409) return;
       showToast('REVEAL FAILED: ' + err.message, 'err');
     }
   }
