@@ -44,11 +44,13 @@ import (
 )
 
 const (
-	deviceSessionTTL  = 30 * 24 * time.Hour
-	maxPushBodyBytes  = 1 << 20 // 1 MiB
-	maxAPIBodyBytes   = 256 << 10
-	maxImportBytes    = 2 << 20 // 2 MiB
-	sseKeepalive      = 15 * time.Second
+	deviceSessionTTL = 30 * 24 * time.Hour
+	maxPushBodyBytes = 1 << 20 // 1 MiB
+	maxAPIBodyBytes  = 256 << 10
+	maxImportBytes   = 2 << 20 // 2 MiB
+	sseKeepalive     = 15 * time.Second
+	// maxAgentWaitSec caps the agent long-poll so it answers before proxies give up (Cloudflare: 100s).
+	maxAgentWaitSec   = 90
 	loginRateLimit    = 10 // attempts per minute, per client IP and per username
 	joinRateLimit     = 60 // new-member joins per minute, per client IP
 	registerRateLimit = 10 // attempts per minute, per client IP
@@ -2460,7 +2462,8 @@ func (s *Server) handleAgentWait(w http.ResponseWriter, r *http.Request, _ strin
 	timeoutSec := 55
 	if raw := r.URL.Query().Get("timeout"); raw != "" {
 		if parsed, err := strconv.Atoi(raw); err == nil && parsed > 0 {
-			timeoutSec = parsed
+			// Cap below the ~100s origin timeout of common reverse proxies (Cloudflare returns 524).
+			timeoutSec = min(parsed, maxAgentWaitSec)
 		}
 	}
 	res, err := hub.Wait(r.Context(), time.Duration(timeoutSec)*time.Second)

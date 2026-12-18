@@ -90,7 +90,7 @@ func main() {
 }
 
 func printUsage() {
-	fmt.Fprintf(os.Stderr, `Grind v%s — Single-Binary Adaptive Multiplayer Study Server
+	fmt.Fprintf(os.Stderr, `LockIn v%s — Single-Binary Adaptive Multiplayer Study Server
 
 Usage:
   grind serve      Start local or hosted multiplayer study server & LLM/agent bridge
@@ -101,8 +101,8 @@ Usage:
   grind reply      Post an Ask Why / Dispute reply to /reply
   grind grade      Submit rubric grades for a GRADING short_answer question to /grade
   grind regrade    Submit an audited question revision patch to /regrade
-  grind mcp        Run stdio JSON-RPC 2.0 MCP server for a Grind room
-  grind bench      Benchmark an OpenAI-compatible LLM against Grind validation + verifier
+  grind mcp        Run stdio JSON-RPC 2.0 MCP server for a LockIn room
+  grind bench      Benchmark an OpenAI-compatible LLM against LockIn validation + verifier
   grind export     Export misses or replay pack (from --url or offline --db)
   grind import     Import a .grind.json replay pack into a room via /import
   grind version    Print binary version
@@ -206,7 +206,7 @@ func parseServeConfig(args []string, getenv func(string) string) (*serveConfig, 
 	fsFlags.StringVar(&cfg.DBPath, "db", envDB, "SQLite database file path (env: GRIND_DB)")
 	fsFlags.StringVar(&cfg.UploadsDir, "uploads-dir", envUploads, "Room library uploads directory (env: GRIND_UPLOADS_DIR)")
 	fsFlags.StringVar(&cfg.RoomID, "room", envStr(getenv, "GRIND_ROOM", "default"), "Default room ID in local mode (env: GRIND_ROOM)")
-	fsFlags.StringVar(&cfg.Title, "title", envStr(getenv, "GRIND_TITLE", "Grind Study Room"), "Default room display title (env: GRIND_TITLE)")
+	fsFlags.StringVar(&cfg.Title, "title", envStr(getenv, "GRIND_TITLE", "LockIn Study Room"), "Default room display title (env: GRIND_TITLE)")
 	fsFlags.StringVar(&cfg.RoomToken, "room-token", envStr(getenv, "GRIND_ROOM_TOKEN", ""), "Override room agent bearer token (env: GRIND_ROOM_TOKEN)")
 	fsFlags.BoolVar(&cfg.Hosted, "hosted", defHosted, "Enable hosted multi-room account mode (env: GRIND_HOSTED)")
 	fsFlags.StringVar(&cfg.InviteCode, "invite-code", envStr(getenv, "GRIND_INVITE_CODE", ""), "Optional invite code required for registration in hosted mode (env: GRIND_INVITE_CODE)")
@@ -249,7 +249,7 @@ func parseServeConfig(args []string, getenv func(string) string) (*serveConfig, 
 	}
 	cfg.Title = strings.TrimSpace(cfg.Title)
 	if cfg.Title == "" {
-		cfg.Title = "Grind Study Room"
+		cfg.Title = "LockIn Study Room"
 	}
 	cfg.RoomToken = strings.TrimSpace(cfg.RoomToken)
 	cfg.InviteCode = strings.TrimSpace(cfg.InviteCode)
@@ -572,7 +572,7 @@ func printServeBanner(cfg *serveConfig, rawToken string, hasLLM bool) {
 		verifierStatus = "using primary LLM"
 	}
 
-	fmt.Printf("GRIND v%s READY [%s]\n", version, modeLabel)
+	fmt.Printf("LOCKIN v%s READY [%s]\n", version, modeLabel)
 	fmt.Printf("  Web UI      : %s\n", baseURL)
 	fmt.Printf("  Healthz     : %s/healthz\n", baseURL)
 	fmt.Printf("  Agent Spec  : %s/agent.md\n", baseURL)
@@ -805,7 +805,7 @@ func runReply(args []string) error {
 	roomURL := fsFlags.String("url", defaultRoomURL(), "Base room API URL")
 	token := fsFlags.String("token", os.Getenv("GRIND_ROOM_TOKEN"), "Room agent bearer token")
 	qID := fsFlags.Int64("q", 0, "Target question ID (optional; defaults to latest pending)")
-	sender := fsFlags.String("sender", "GRIND AI", "Sender display label")
+	sender := fsFlags.String("sender", "LOCKIN AI", "Sender display label")
 	if err := fsFlags.Parse(args); err != nil {
 		return err
 	}
@@ -1018,7 +1018,7 @@ func runBenchWithWriter(args []string, getenv func(string) string, out io.Writer
 	if report.Turns > 0 {
 		passRate = float64(report.Accepted) * 100.0 / float64(report.Turns)
 	}
-	fmt.Fprintf(out, "GRIND BENCHMARK REPORT\n")
+	fmt.Fprintf(out, "LOCKIN BENCHMARK REPORT\n")
 	fmt.Fprintf(out, "  Model               : %s\n", report.Model)
 	fmt.Fprintf(out, "  Turns               : %d\n", report.Turns)
 	fmt.Fprintf(out, "  Accepted / Rejected : %d / %d (%.1f%%)\n", report.Accepted, report.Rejected, passRate)

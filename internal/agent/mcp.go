@@ -516,7 +516,7 @@ func mcpToolsList() []mcpTool {
 				"type": "object",
 				"properties": map[string]any{
 					"question": map[string]any{
-						"description": "Question payload object or JSON string conforming to the Grind /push schema.",
+						"description": "Question payload object or JSON string conforming to the LockIn /push schema.",
 						"oneOf": []map[string]any{
 							{"type": "object"},
 							{"type": "string"},

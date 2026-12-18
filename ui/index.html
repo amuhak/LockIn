@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Grind — Adaptive Multiplayer Study Instrument</title>
+  <title>LockIn — Multiplayer Study Rooms</title>
   <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Crect width='16' height='16' fill='%23141413'/%3E%3Ccircle cx='8' cy='8' r='4' fill='%23d4602c'/%3E%3C/svg%3E" />
   <link rel="stylesheet" href="./vendor/katex/katex.min.css" />
   <link rel="stylesheet" href="./tokens.css" />
@@ -31,7 +31,7 @@
       <header class="rams-strip">
         <div class="rams-cell">
           <span class="micro" id="strip-session">SESSION // CONNECTING</span>
-          <span class="rams-val" id="strip-topic">GRIND CONTROL SURFACE</span>
+          <span class="rams-val" id="strip-topic">LOCKIN CONTROL SURFACE</span>
         </div>
         <div class="rams-cell hide-mob">
           <span class="micro">CONSTRAINT</span>
@@ -85,12 +85,41 @@
 
       <!-- Hosted Control Surface (Dashboard & Auth at / when hosted === true) -->
       <section class="rams-hosted-view" id="hosted-view" hidden>
+        <!-- Signed-out landing (hosted) -->
+        <div class="rams-landing" id="landing-panel" hidden>
+          <div class="micro rams-landing-kicker">LOCKIN // MULTIPLAYER STUDY ROOMS</div>
+          <h1 class="rams-landing-title">Study together. Get quizzed on your own notes.</h1>
+          <p class="rams-landing-sub">
+            LockIn turns your notes, slides and past exams into live, timed questions for your whole study group,
+            then keeps drilling whatever each of you keeps missing.
+          </p>
+          <div class="rams-landing-cta">
+            <button type="button" class="rams-landing-btn" id="landing-signup-btn">GOT A REFERRAL CODE? SIGN UP</button>
+            <button type="button" class="rams-landing-link" id="landing-login-btn">Already have an account? Log in</button>
+          </div>
+          <ol class="rams-landing-steps">
+            <li>
+              <span class="micro">01 // CREATE A ROOM</span>
+              <span>Upload notes, slides or a past exam. The AI writes questions from your material.</span>
+            </li>
+            <li>
+              <span class="micro">02 // SHARE THE LINK</span>
+              <span>Friends join from a laptop or phone. A room link alone is enough, no account needed.</span>
+            </li>
+            <li>
+              <span class="micro">03 // LOCK IN TOGETHER</span>
+              <span>Everyone answers, the reveal explains it, and the next question targets what the group missed.</span>
+            </li>
+          </ol>
+          <p class="rams-landing-foot">Invite only. Ask the person who sent you here for the referral code.</p>
+        </div>
+
         <!-- Auth Surface (Login / Register) -->
         <div class="rams-hosted-section" id="auth-panel" hidden>
           <div class="rams-hosted-head">
             <div>
-              <div class="micro">HOSTED ACCESS // ACCOUNT AUTHENTICATION</div>
-              <h1 class="rams-h1">SIGN IN OR REGISTER</h1>
+              <button type="button" class="rams-landing-link rams-auth-back" id="auth-back-btn">&larr; What is LockIn?</button>
+              <h1 class="rams-h1">SIGN UP OR LOG IN</h1>
             </div>
             <div class="rams-seg-group" id="auth-tabs">
               <button type="button" class="rams-seg-btn active" id="auth-tab-login">LOGIN</button>
@@ -113,6 +142,10 @@
           </form>
 
           <form id="register-form" class="rams-form-grid" hidden>
+            <label class="rams-field rams-field-wide" id="reg-invite-wrap" hidden>
+              <span class="micro">REFERRAL CODE</span>
+              <input type="text" id="reg-invite-code" maxlength="64" autocomplete="off" placeholder="Code from the person who invited you" />
+            </label>
             <label class="rams-field">
               <span class="micro">USERNAME</span>
               <input type="text" id="reg-username" maxlength="48" autocomplete="username" placeholder="lowercase username" required />
@@ -124,10 +157,6 @@
             <label class="rams-field">
               <span class="micro">DISPLAY NAME (OPTIONAL)</span>
               <input type="text" id="reg-display-name" maxlength="48" autocomplete="name" placeholder="Display name" />
-            </label>
-            <label class="rams-field" id="reg-invite-wrap" hidden>
-              <span class="micro">INVITE CODE</span>
-              <input type="text" id="reg-invite-code" maxlength="64" autocomplete="off" placeholder="Required server invite code" />
             </label>
             <div class="rams-form-actions">
               <button type="submit" class="rams-act primary" id="btn-register-submit">CREATE ACCOUNT</button>
@@ -589,7 +618,7 @@
             <button type="button" class="rams-mini-btn" id="btn-export-tex">CHEAT SHEET .TEX</button>
             <button type="button" class="rams-mini-btn" id="btn-export-pack">REPLAY PACK .JSON</button>
             <button type="button" class="rams-mini-btn" id="btn-import-pack">IMPORT PACK</button>
-            <input type="file" id="import-pack-input" accept=".json,.grind.json" hidden />
+            <input type="file" id="import-pack-input" accept=".json,.lockin.json,.grind.json" hidden />
           </div>
           <div id="history-items-list"></div>
         </div>

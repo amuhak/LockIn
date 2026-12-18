@@ -45,8 +45,8 @@ func TestParseServeConfigDefaults(t *testing.T) {
 	if cfg.RoomID != "default" {
 		t.Errorf("RoomID = %q, want default", cfg.RoomID)
 	}
-	if cfg.Title != "Grind Study Room" {
-		t.Errorf("Title = %q, want Grind Study Room", cfg.Title)
+	if cfg.Title != "LockIn Study Room" {
+		t.Errorf("Title = %q, want LockIn Study Room", cfg.Title)
 	}
 	if cfg.Hosted {
 		t.Errorf("Hosted = true, want false")
@@ -354,7 +354,7 @@ func TestRunBench(t *testing.T) {
 		t.Fatalf("runBenchWithWriter(table): %v", err)
 	}
 	outStr := textBuf.String()
-	if !strings.Contains(outStr, "GRIND BENCHMARK REPORT") || !strings.Contains(outStr, "test-model") {
+	if !strings.Contains(outStr, "LOCKIN BENCHMARK REPORT") || !strings.Contains(outStr, "test-model") {
 		t.Fatalf("unexpected benchmark summary output:\n%s", outStr)
 	}
 }
