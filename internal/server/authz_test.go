@@ -153,7 +153,9 @@ func TestHostedGuestRoleAndRoomMembership(t *testing.T) {
 		}
 	}
 	_, rawSnap := doReq(t, owner, "GET", roomB.roomBase+"/snapshot", nil, nil)
-	if !strings.Contains(string(rawSnap), `"state":"ACTIVE"`) {
+	// The owner has not opened room B (absent at creation), so Q1 waits PAUSED; a non-member
+	// must not have revealed, skipped or advanced it.
+	if !strings.Contains(string(rawSnap), `"state":"PAUSED"`) || !strings.Contains(string(rawSnap), `"seq_num":1`) {
 		t.Fatalf("room B state changed by non-member: %s", string(rawSnap))
 	}
 }

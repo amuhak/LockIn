@@ -13,7 +13,8 @@ CREATE TABLE IF NOT EXISTS sessions (
     token_hash    TEXT PRIMARY KEY,   -- SHA-256 of HttpOnly session/device cookie
     user_id       TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
     expires_at    INTEGER NOT NULL,
-    created_at    INTEGER NOT NULL
+    created_at    INTEGER NOT NULL,
+    room_scope    TEXT NOT NULL DEFAULT ''  -- non-empty: pair-claimed device, valid only for /api/r/{room_scope}/*
 );
 
 -- Study Rooms (live presence & timers stay in-memory in room.Hub)

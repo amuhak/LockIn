@@ -88,7 +88,7 @@ func TestDeviceCookieRoundTripAndTamper(t *testing.T) {
 	}
 
 	// Rebind session to u2 (device pairing flow)
-	if err := d.RebindSessionUser(tokHash, u2.ID); err != nil {
+	if err := d.RebindSessionUser(tokHash, u2.ID, ""); err != nil {
 		t.Fatalf("RebindSessionUser: %v", err)
 	}
 	reboundUser, _, err := mgr.AuthenticateRequest(authReq)

@@ -1100,6 +1100,18 @@ func (h *Hub) hasHostLocked() bool {
 // JoinAccount joins an authenticated (--hosted) user to the room using their durable user ID
 // and persisted role ("host", "player", or "guest").
 func (h *Hub) JoinAccount(user *db.User, role string) (*UserView, error) {
+	return h.joinAccount(user, role, true)
+}
+
+// AddMemberAbsent registers an account's durable membership and role like JoinAccount but does
+// not mark it present: it counts as idle until its first join, SSE stream or presence ping.
+// Room creation uses it so the owner's HTTP create call does not start Q1's timer before the
+// owner has actually opened the room.
+func (h *Hub) AddMemberAbsent(user *db.User, role string) (*UserView, error) {
+	return h.joinAccount(user, role, false)
+}
+
+func (h *Hub) joinAccount(user *db.User, role string, present bool) (*UserView, error) {
 	if user == nil || strings.TrimSpace(user.ID) == "" {
 		return nil, fmt.Errorf("%w: user is required", ErrBadInput)
 	}
@@ -1144,15 +1156,19 @@ func (h *Hub) JoinAccount(user *db.User, role string) (*UserView, error) {
 	}
 	pr := h.ensurePlayerLocked(user.ID, user.DisplayName, cleanRole)
 	pr.guestUser = user.IsGuest
-	pr.online = true
-	pr.blurred = false
+	if present {
+		pr.online = true
+		pr.blurred = false
+	}
 	h.dbCacheValid = false
 	h.maybeResumeFromPausedLocked()
 	msgs := h.buildPerClientStateLocked()
 	h.mu.Unlock()
 
 	deliverSSE(msgs)
-	h.emitUserActivity()
+	if present {
+		h.emitUserActivity()
+	}
 	return &UserView{ID: user.ID, DisplayName: user.DisplayName, Role: cleanRole}, nil
 }
 

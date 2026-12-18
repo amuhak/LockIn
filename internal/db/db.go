@@ -80,7 +80,26 @@ func Open(path string) (*DB, error) {
 		return cleanup(fmt.Errorf("db.Open: apply schema: %w", err))
 	}
 
+	if err := migrate(sqlDB); err != nil {
+		return cleanup(err)
+	}
+
 	return &DB{sql: sqlDB}, nil
+}
+
+// migrate upgrades databases created before a column existed. The schema is
+// CREATE IF NOT EXISTS only, so new columns on old tables are added here.
+func migrate(sqlDB *sql.DB) error {
+	var n int
+	if err := sqlDB.QueryRow(`SELECT COUNT(*) FROM pragma_table_info('sessions') WHERE name = 'room_scope'`).Scan(&n); err != nil {
+		return fmt.Errorf("db.Open: inspect sessions: %w", err)
+	}
+	if n == 0 {
+		if _, err := sqlDB.Exec(`ALTER TABLE sessions ADD COLUMN room_scope TEXT NOT NULL DEFAULT ''`); err != nil {
+			return fmt.Errorf("db.Open: add sessions.room_scope: %w", err)
+		}
+	}
+	return nil
 }
 
 // Close closes the underlying SQLite connection.
