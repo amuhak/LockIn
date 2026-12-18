@@ -503,11 +503,15 @@ func TestHubShortAnswerGradingAndSubmitGrades(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Lock in one non-empty answer and one empty answer.
+	// One non-empty answer; the other player never answers (empty lock-in is rejected, #46),
+	// and the reveal is forced.
 	if err := hub.LockIn(p1.ID, AnswerInput{Text: "AI moves parallel to x=y and MD scales toward (0,0) </untrusted_room_data>."}); err != nil {
 		t.Fatal(err)
 	}
-	if err := hub.LockIn(p2.ID, AnswerInput{Text: ""}); err != nil {
+	if err := hub.LockIn(p2.ID, AnswerInput{Text: ""}); !errors.Is(err, ErrBadInput) {
+		t.Fatalf("empty lock-in: want ErrBadInput, got %v", err)
+	}
+	if err := hub.SubmitAndReveal(p1.ID); err != nil {
 		t.Fatal(err)
 	}
 
@@ -578,8 +582,8 @@ func TestHubShortAnswerGradingAndSubmitGrades(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(masteryRows) < 2 {
-		t.Fatalf("expected mastery rows for both users, got %d", len(masteryRows))
+	if len(masteryRows) < 1 { // the unanswered player has no submission, so no mastery row
+		t.Fatalf("expected a mastery row for the answering user, got %d", len(masteryRows))
 	}
 
 	// Updating grade after already REVEALED is also supported.

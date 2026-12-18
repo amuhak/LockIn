@@ -211,6 +211,7 @@
     joinGuestWrap: $('join-guest-wrap'),
     joinForm: $('join-form'),
     joinNameInput: $('join-name-input'),
+    joinError: $('join-error'),
     joinPairForm: $('join-pair-form'),
     joinPairInput: $('join-pair-input'),
     joinHostedHint: $('join-hosted-hint'),
@@ -1064,7 +1065,23 @@
     }
   }
 
+  // True when the current question has something lockable (the server rejects empty lock-ins).
+  function hasLockableDraft(q) {
+    if (!q) return false;
+    const qType = String(q.type || q.q_type || 'single').toLowerCase();
+    if (qType === 'numeric') return dom.numericInput.value.trim() !== '';
+    if (qType === 'short_answer') return dom.shortInput.value.trim() !== '';
+    if (qType === 'ordering') return app.orderingIDs.length > 0;
+    return app.selectedKeys.length > 0;
+  }
+
+  function syncLockInEnabled(q) {
+    const phase = app.roomState && app.roomState.state ? String(app.roomState.state).toUpperCase() : '';
+    dom.btnLockin.disabled = phase === 'GRADING' || app.lockedIn || !hasLockableDraft(q);
+  }
+
   function updateDraftStatusUI(q) {
+    syncLockInEnabled(q);
     if (!q) {
       setActMeta('DRAFT: NONE');
       return;
@@ -1849,7 +1866,7 @@
     dom.brainMetaLine.textContent = 'MODE: ' + brainMode.toUpperCase() + ' · /r/' + ROOM_ID;
 
     const hasFallback = Boolean((meta && meta.has_fallback_llm) || (state && state.has_fallback_llm));
-    if (!brainOnline) {
+    if (!brainOnline && getMe()) { // the replay action needs a joined device cookie (#48)
       dom.brainOfflineWarn.hidden = false;
       dom.brainOfflineMsg.textContent = spacedDue > 0
         ? ('BRAIN OFFLINE — ' + spacedDue + ' SPACED-REP ITEM(S) DUE FOR ZERO-COST REPLAY.')
@@ -2193,7 +2210,7 @@
       dom.revealPanel.hidden = true;
       dom.actionsRevealed.hidden = true;
       dom.actionsActive.hidden = false;
-      dom.btnLockin.disabled = phase === 'GRADING' || app.lockedIn;
+      syncLockInEnabled(q);
       dom.btnChangeAnswer.hidden = !app.lockedIn || phase === 'GRADING';
       dom.btnReveal.disabled = phase === 'GRADING';
     }
@@ -2824,6 +2841,10 @@
   async function lockInCurrent() {
     const q = getQuestion(app.roomState);
     if (!q || app.lockedIn) return;
+    if (!hasLockableDraft(q)) {
+      showToast('PICK OR ENTER AN ANSWER FIRST', 'warn');
+      return;
+    }
     if (app.numericDebounceId) {
       clearTimeout(app.numericDebounceId);
       app.numericDebounceId = null;
@@ -2953,6 +2974,22 @@
     if (err && err.status === 429) return 'TOO MANY ATTEMPTS, TRY AGAIN SHORTLY';
     if (!detail) return 'USERNAME: 3-32 CHARS (A-Z 0-9 _ . -); PASSWORD: AT LEAST 8 CHARS';
     return detail.charAt(0).toUpperCase() + detail.slice(1);
+  }
+
+  // Sentence-case a server error with any internal prefixes stripped (defensive for older servers).
+  function cleanServerMessage(err) {
+    const raw = String((err && err.message) || err || '');
+    const msg = raw.replace(/(^|:\s*)(room|auth):\s*/gi, '$1')
+      .replace(/^invalid request payload:\s*/i, '')
+      .replace(/display_name/g, 'display name')
+      .trim();
+    if (!msg) return 'Something went wrong. Try again.';
+    return msg.charAt(0).toUpperCase() + msg.slice(1);
+  }
+
+  function setJoinError(msg) {
+    dom.joinError.textContent = msg || '';
+    dom.joinError.hidden = !msg;
   }
 
   async function addDirective(text, remaining) {
@@ -3288,7 +3325,7 @@
         renderHostedView();
         showToast('SIGNED IN', 'ok');
       } catch (err) {
-        showToast('LOGIN FAILED: ' + err.message, 'err');
+        showToast('LOGIN FAILED: ' + friendlyAuthError(err), 'err');
       }
     });
 
@@ -3484,7 +3521,12 @@
     dom.joinForm.addEventListener('submit', async (e) => {
       e.preventDefault();
       const name = dom.joinNameInput.value.trim();
-      if (!name) return;
+      if (!name) {
+        setJoinError('Enter a display name (letters, numbers or spaces).');
+        dom.joinNameInput.focus();
+        return;
+      }
+      setJoinError('');
       try {
         await apiRequest('/join', {
           method: 'POST',
@@ -3494,9 +3536,10 @@
         if (typeof app.reconnectSse === 'function') app.reconnectSse();
         showToast('JOINED AS ' + name.toUpperCase(), 'ok');
       } catch (err) {
-        showToast('JOIN FAILED: ' + err.message, 'err');
+        setJoinError(cleanServerMessage(err));
       }
     });
+    dom.joinNameInput.addEventListener('input', () => setJoinError(''));
 
     async function claimPairCode(codeRaw) {
       const code = String(codeRaw || '').trim();

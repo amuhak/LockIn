@@ -308,15 +308,16 @@ func TestServerDeviceIsolationAndPairHandoff(t *testing.T) {
 	phoneC := newClientWithJar(t)
 
 	_, rawA := doReq(t, devA, "POST", roomBase+"/join", map[string]string{"display_name": "Amulya"}, nil)
-	_, rawB := doReq(t, devB, "POST", roomBase+"/join", map[string]string{"display_name": "Amulya"}, nil)
+	// A second device using the same name must not become A (and, since #47, is rejected outright).
+	rB, rawB := doReq(t, devB, "POST", roomBase+"/join", map[string]string{"display_name": "Amulya"}, nil)
 
 	var resA, resB struct {
 		Me room.UserView `json:"me"`
 	}
 	_ = json.Unmarshal(rawA, &resA)
 	_ = json.Unmarshal(rawB, &resB)
-	if resA.Me.ID == "" || resB.Me.ID == "" || resA.Me.ID == resB.Me.ID {
-		t.Fatalf("same-name impersonation occurred! A=%+v B=%+v", resA.Me, resB.Me)
+	if resA.Me.ID == "" || resB.Me.ID != "" || rB.StatusCode != http.StatusConflict {
+		t.Fatalf("same-name impersonation occurred! A=%+v B=%+v status=%d", resA.Me, resB.Me, rB.StatusCode)
 	}
 
 	// Device A generates a 4-digit pair code -> Phone C claims it and gets A's user_id!
