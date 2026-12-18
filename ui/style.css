@@ -1639,6 +1639,11 @@ code, pre {
   cursor: pointer;
 }
 
+.rams-check:has(input:disabled) {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
 .rams-check input[type="checkbox"] {
   appearance: none;
   -webkit-appearance: none;

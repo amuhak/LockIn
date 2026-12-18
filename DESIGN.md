@@ -536,7 +536,7 @@ All themes share one CSS variable contract so switching polarity re-themes the e
 - **Mobile (`< 820px`):** Single column with zero horizontal overflow:
   - Compact top telemetry strip (`Q049 · Topic` | `01:14` clock) + collapsible top drawer bar (`SQUAD 1/2 · STEER · LOG ▾`).
   - Generous `>= 54px` option switch rows with `42px` key column.
-  - Sticky thumb-reachable bottom actuator bar (`LOCK IN` / `REVEAL` / `SKIP`, swapping to `VOTE NEXT` / `FORCE NEXT` on reveal).
+  - Sticky thumb-reachable bottom actuator bar (`LOCK IN` / `REVEAL` / `REVEAL FOR ALL`, swapping to `VOTE NEXT` / `FORCE NEXT` on reveal).
 
 ### Theme-Locked Diagram & SVG Contract (Enforced in `/agent.md` & Mastery Engine)
 - **Mermaid:** Initialized with `securityLevel: 'strict'` and exact `tokens.css` colors (transparent background, `--fg-dim` lines, `--fg` labels, `--accent` highlights).

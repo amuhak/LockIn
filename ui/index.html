@@ -34,7 +34,7 @@
           <span class="rams-val" id="strip-topic">LOCKIN CONTROL SURFACE</span>
         </div>
         <div class="rams-cell hide-mob">
-          <span class="micro">CONSTRAINT</span>
+          <span class="micro" title="What the current question asks for: answer type, unit or vote count">CONSTRAINT</span>
           <span class="rams-val" id="strip-constraint">STANDBY</span>
         </div>
         <div class="rams-cell rams-cell-right" id="strip-timer-cell">
@@ -45,7 +45,7 @@
           </div>
         </div>
         <div class="rams-cell hide-mob">
-          <span class="micro">POLARITY</span>
+          <span class="micro" title="Colour theme: 2AM, 000 or PUTTY">POLARITY</span>
           <div class="rams-seg-group" id="polarity-group">
             <button type="button" class="rams-seg-btn active" data-polarity="anodized">2AM</button>
             <button type="button" class="rams-seg-btn" data-polarity="dark">000</button>
@@ -71,7 +71,7 @@
       <!-- Brain-offline banner (both layouts; toggled by renderRail) -->
       <div class="rams-offline-warn" id="brain-offline-warn" hidden>
         <div id="brain-offline-msg">BRAIN OFFLINE — NO RECENT HEARTBEAT. SPACED-REP REPLAY AVAILABLE.</div>
-        <button type="button" class="rams-rail-btn" id="btn-play-spaced-rep">PLAY SPACED-REP REPLAY</button>
+        <button type="button" class="rams-rail-btn" id="btn-play-spaced-rep" title="Spaced repetition: replays questions due for review. No AI cost.">PLAY SPACED-REP REPLAY</button>
         <button type="button" class="rams-rail-btn" id="btn-fallback-api" hidden>SWITCH TO API FALLBACK</button>
       </div>
 
@@ -180,6 +180,7 @@
                 <span class="micro">ROOM TITLE</span>
                 <input type="text" id="create-room-title" maxlength="80" placeholder="e.g. CS 3251 Midterm Cram" required />
               </label>
+              <p class="micro rams-status-err rams-field-wide" id="create-room-error" role="alert" hidden></p>
               <label class="rams-field">
                 <span class="micro">WHO WRITES THE QUESTIONS</span>
                 <select id="create-room-brain" aria-describedby="create-room-brain-hint">
@@ -259,10 +260,10 @@
         <h1 id="join-room-title">JOIN STUDY ROOM</h1>
         <div id="join-guest-wrap">
           <p class="rams-join-desc" id="join-room-desc">
-            Enter your display name to bind this browser to a signed device session.
+            Enter your display name to join from this browser, or use a code from your other device.
           </p>
           <form id="join-form" class="rams-input-line">
-            <input type="text" id="join-name-input" maxlength="32" placeholder="Display name (e.g. Amulya)" autocomplete="name" required />
+            <input type="text" id="join-name-input" maxlength="32" placeholder="Your name" autocomplete="name" required />
             <button type="submit">JOIN ROOM</button>
           </form>
           <p class="micro rams-status-err" id="join-error" role="alert" hidden></p>
@@ -305,7 +306,7 @@
         </p>
         <div class="rams-chips">
           <button type="button" class="rams-chip" id="waiting-agent-btn">COPY AGENT PROMPT</button>
-          <button type="button" class="rams-chip" id="waiting-spaced-btn" hidden>PLAY SPACED-REP REPLAY</button>
+          <button type="button" class="rams-chip" id="waiting-spaced-btn" title="Spaced repetition: replays questions due for review. No AI cost." hidden>PLAY SPACED-REP REPLAY</button>
         </div>
       </section>
 
@@ -313,7 +314,7 @@
       <section class="rams-stage" id="question-stage" hidden>
         <div class="rams-stage-head">
           <span class="micro" id="q-kicker">Q001</span>
-          <span class="rams-state-tag spaced" id="q-spaced-tag" hidden>SPACED REVIEW</span>
+          <span class="rams-state-tag spaced" id="q-spaced-tag" title="Spaced repetition: a review of an earlier question" hidden>SPACED REVIEW</span>
           <span class="rams-state-tag grading" id="q-grading-tag" hidden>GRADING</span>
         </div>
         <h1 class="rams-h1" id="q-title"></h1>
@@ -413,7 +414,7 @@
         </button>
         <button type="button" class="rams-act" id="btn-change-answer" hidden>CHANGE ANSWER</button>
         <button type="button" class="rams-act" id="btn-reveal">SUBMIT &amp; REVEAL</button>
-        <button type="button" class="rams-act dim-act" id="btn-skip">SKIP</button>
+        <button type="button" class="rams-act dim-act" id="btn-skip">REVEAL FOR ALL</button>
         <span class="rams-act-meta tabnum" id="act-draft-meta">DRAFT: NONE // KEYS 1-5</span>
       </div>
 
@@ -466,7 +467,7 @@
         </div>
         <form id="directive-form" class="rams-input-line">
           <input type="text" id="directive-input" placeholder="e.g. next 5 numeric..." autocomplete="off" />
-          <button type="button" id="directive-pin-btn" title="Toggle temporary vs pinned">REM 5</button>
+          <button type="button" id="directive-pin-btn" title="REM 5: applies to the next 5 questions. PINNED: applies until you delete it.">REM 5</button>
           <button type="submit">SET</button>
         </form>
         <div class="micro rams-dir-note" id="directive-note" hidden></div>
