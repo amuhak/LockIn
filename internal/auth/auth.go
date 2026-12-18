@@ -15,6 +15,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unicode"
 	"unicode/utf8"
@@ -89,6 +90,7 @@ type Manager struct {
 	rateBuckets map[string]rateBucket
 	nowFunc     func() time.Time
 	hashLimit   *hashLimiter
+	verifyCalls atomic.Int64 // password verifications run (test hook)
 }
 
 // NewManager initializes an auth Manager using the persisted server HMAC secret from SQLite.
@@ -354,24 +356,45 @@ func (m *Manager) AuthenticatePassword(username, password string) (*db.User, err
 	}
 
 	user, err := m.db.GetUserByUsername(normUser)
-	if err != nil {
-		if errors.Is(err, sql.ErrNoRows) {
-			return nil, ErrInvalidCredentials
-		}
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return nil, fmt.Errorf("auth.AuthenticatePassword: %w", err)
 	}
-	if user.PasswordHash == nil {
-		return nil, ErrInvalidCredentials
+	// Unknown users and users without a password hash still pay for one Argon2id
+	// verification (against a dummy hash, through the same limiter) so response time
+	// does not reveal which usernames exist.
+	known := err == nil && user.PasswordHash != nil
+	encoded := dummyPasswordHash()
+	if known {
+		encoded = *user.PasswordHash
 	}
 
 	var ok bool
-	if limErr := m.hashLimit.do(func() { ok, err = VerifyPassword(password, *user.PasswordHash) }); limErr != nil {
+	if limErr := m.hashLimit.do(func() {
+		m.verifyCalls.Add(1)
+		ok, err = VerifyPassword(password, encoded)
+	}); limErr != nil {
 		return nil, limErr
 	}
-	if err != nil || !ok {
+	if !known || err != nil || !ok {
 		return nil, ErrInvalidCredentials
 	}
 	return user, nil
+}
+
+var (
+	dummyHashOnce sync.Once
+	dummyHash     string
+)
+
+// dummyPasswordHash returns a fixed Argon2id hash (current params) of a random secret,
+// generated once per process. It never matches any password a client can submit.
+func dummyPasswordHash() string {
+	dummyHashOnce.Do(func() {
+		secret := make([]byte, 32)
+		_, _ = rand.Read(secret)
+		dummyHash, _ = HashPassword(hex.EncodeToString(secret))
+	})
+	return dummyHash
 }
 
 // AuthenticateRequest validates the grind_sid cookie HMAC in constant time and resolves

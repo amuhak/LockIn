@@ -185,7 +185,7 @@ func TestSecurity_UIDirPathTraversal(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	rawTok, tokHash, err := auth.GenerateRoomToken()
+	_, tokHash, err := auth.GenerateRoomToken()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -201,10 +201,9 @@ func TestSecurity_UIDirPathTraversal(t *testing.T) {
 		t.Fatal(err)
 	}
 	srv, err := New(database, authMgr, hub, Options{
-		RoomID:       "default",
-		UIDir:        uiDir,
-		RawRoomToken: rawTok,
-		TokenHash:    tokHash,
+		RoomID:    "default",
+		UIDir:     uiDir,
+		TokenHash: tokHash,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -537,11 +536,12 @@ func TestSecurity_AuthTokenExposureAndPairBruteForce(t *testing.T) {
 	if isHost, _ := hostMeta["is_host"].(bool); !isHost {
 		t.Fatalf("host player should have is_host=true")
 	}
-	if tok, _ := hostMeta["agent_token"].(string); tok != env.token {
-		t.Fatalf("host player expected agent_token %q, got %q", env.token, tok)
+	// Raw tokens are never served by /meta, not even to the host (see agent_token_test.go).
+	if _, has := hostMeta["agent_token"]; has {
+		t.Fatalf("host /meta must not include agent_token")
 	}
-	if tmpl, _ := hostMeta["agent_prompt_template"].(string); !strings.Contains(tmpl, env.token) {
-		t.Fatalf("host player agent_prompt_template missing raw token")
+	if tmpl, _ := hostMeta["agent_prompt_template"].(string); strings.Contains(tmpl, env.token) {
+		t.Fatalf("host agent_prompt_template contains raw token")
 	}
 
 	// Pair brute-force test: Player A generates a valid 6-char pair code.
@@ -839,8 +839,8 @@ func TestSecurity_TailscaleFunnelMetaDoesNotExposeToken(t *testing.T) {
 	if isHost, _ := localMeta["is_host"].(bool); !isHost {
 		t.Fatalf("direct loopback caller expected is_host=true")
 	}
-	if tok, _ := localMeta["agent_token"].(string); tok != env.token {
-		t.Fatalf("direct loopback caller expected agent_token %q, got %q", env.token, tok)
+	if _, has := localMeta["agent_token"]; has {
+		t.Fatalf("direct loopback /meta must not include agent_token")
 	}
 }
 
@@ -1055,14 +1055,13 @@ func TestSecurity_GuestUploadBlockedAndNonHostRequiresApproval(t *testing.T) {
 	_ = json.Unmarshal(rawCreate, &rm)
 	roomBase := ts.URL + "/api/r/" + rm.ID
 
-	// Owner fetches room token via /meta
-	_, rawMeta := doReq(t, ownerClient, "GET", roomBase+"/meta", nil, nil)
+	// The room token is returned once, in the create response.
 	var metaResp struct {
 		AgentToken string `json:"agent_token"`
 	}
-	_ = json.Unmarshal(rawMeta, &metaResp)
+	_ = json.Unmarshal(rawCreate, &metaResp)
 	if metaResp.AgentToken == "" {
-		t.Fatalf("owner missing agent_token in /meta")
+		t.Fatalf("create response missing agent_token")
 	}
 
 	// Push 2 questions so buffer == 2 (prevents need_question from masking source_added on /wait).
@@ -1078,6 +1077,9 @@ func TestSecurity_GuestUploadBlockedAndNonHostRequiresApproval(t *testing.T) {
 	rGuestUp, rawGuestUp := doMultipartUpload(t, guestClient, roomBase+"/sources", "file", "guest.txt", []byte("# Secret\nGuest content"), map[string]string{"tag": "notes"})
 	if rGuestUp.StatusCode != http.StatusForbidden {
 		t.Fatalf("guest upload expected 403 Forbidden, got %d body=%s", rGuestUp.StatusCode, string(rawGuestUp))
+	}
+	if !strings.Contains(string(rawGuestUp), "guest uploads are disabled for this room") {
+		t.Fatalf("guest-role denial should name the guest rule, got body=%s", string(rawGuestUp))
 	}
 
 	// Registered non-host peer joins and uploads -> allowed, but MUST be approved=false!

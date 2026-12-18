@@ -13,6 +13,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -65,7 +66,6 @@ func setupTestServer(t *testing.T, trustNames bool, cfg room.Config) *testEnv {
 	}
 	srv, err := New(database, authMgr, hub, Options{
 		RoomID:       roomID,
-		RawRoomToken: rawTok,
 		TokenHash:    tokHash,
 		TrustNames:   trustNames,
 		SSEKeepalive: 5 * time.Second,
@@ -248,10 +248,19 @@ func TestServerSecurityHeadersAgentBridgeAndAntiCheatSSE(t *testing.T) {
 
 	reader := bufio.NewReader(sseResp.Body)
 	firstData := readNextSSEData(t, reader)
-	for _, secret := range []string{`"correct"`, `"explanation"`, `"accepted_values"`, `"expr"`, `148`, `Secret explanation`} {
+	for _, secret := range []string{`"correct"`, `"explanation"`, `"accepted_values"`, `"expr"`, `Secret explanation`} {
 		if strings.Contains(firstData, secret) {
 			t.Fatalf("ANTI-CHEAT VIOLATION: secret %q leaked in ACTIVE SSE frame: %s", secret, firstData)
 		}
+	}
+	// The answer 148 must not appear as a value. Check decoded values rather than raw bytes:
+	// random hex ids (e.g. usr_..b1488..) can contain "148" by chance.
+	var frame any
+	if err := json.Unmarshal([]byte(firstData), &frame); err != nil {
+		t.Fatalf("decode ACTIVE SSE frame: %v", err)
+	}
+	if path, leaked := findAnswerValue(frame, "", 148); leaked {
+		t.Fatalf("ANTI-CHEAT VIOLATION: answer 148 leaked at %s in ACTIVE SSE frame: %s", path, firstData)
 	}
 	if !strings.Contains(firstData, `"numeric_hint"`) || !strings.Contains(firstData, `"unit":"ms"`) {
 		t.Fatalf("expected numeric_hint unit ms in active SSE DTO: %s", firstData)
@@ -266,6 +275,33 @@ func TestServerSecurityHeadersAgentBridgeAndAntiCheatSSE(t *testing.T) {
 	if !strings.Contains(revData, `"value":148`) || !strings.Contains(revData, `"Secret explanation should never leak before REVEALED."`) {
 		t.Fatalf("expected revealed answer & explanation in SSE frame, got: %s", revData)
 	}
+}
+
+// findAnswerValue reports the path of a number equal to answer, or of a non-id string
+// containing it, anywhere in a decoded JSON value.
+func findAnswerValue(v any, path string, answer float64) (string, bool) {
+	switch x := v.(type) {
+	case map[string]any:
+		for k, child := range x {
+			if k == "id" || strings.HasSuffix(k, "_id") {
+				continue
+			}
+			if p, ok := findAnswerValue(child, path+"."+k, answer); ok {
+				return p, true
+			}
+		}
+	case []any:
+		for i, child := range x {
+			if p, ok := findAnswerValue(child, fmt.Sprintf("%s[%d]", path, i), answer); ok {
+				return p, true
+			}
+		}
+	case float64:
+		return path, x == answer
+	case string:
+		return path, strings.Contains(x, strconv.FormatFloat(answer, 'f', -1, 64))
+	}
+	return "", false
 }
 
 func readNextSSEData(t *testing.T, r *bufio.Reader) string {
@@ -1078,7 +1114,8 @@ func TestServerHostedMultiRoomSSEAndFallbackAPI(t *testing.T) {
 		t.Fatalf("create room A failed: %d %s", rA.StatusCode, string(rawA))
 	}
 	var roomA struct {
-		ID string `json:"id"`
+		ID         string `json:"id"`
+		AgentToken string `json:"agent_token"`
 	}
 	_ = json.Unmarshal(rawA, &roomA)
 
@@ -1089,7 +1126,8 @@ func TestServerHostedMultiRoomSSEAndFallbackAPI(t *testing.T) {
 		t.Fatalf("create room B failed: %d %s", rB.StatusCode, string(rawB))
 	}
 	var roomB struct {
-		ID string `json:"id"`
+		ID         string `json:"id"`
+		AgentToken string `json:"agent_token"`
 	}
 	_ = json.Unmarshal(rawB, &roomB)
 
@@ -1111,13 +1149,13 @@ func TestServerHostedMultiRoomSSEAndFallbackAPI(t *testing.T) {
 
 	// 5. Per-room agent token isolation + multi-room SSE isolation
 	_, rawMetaA := doReq(t, userClient, "GET", ts.URL+"/api/r/"+roomA.ID+"/meta", nil, nil)
-	_, rawMetaB := doReq(t, userClient, "GET", ts.URL+"/api/r/"+roomB.ID+"/meta", nil, nil)
 	var metaA, metaB struct {
 		AgentToken string `json:"agent_token"`
 		AgentMDURL string `json:"agent_md_url"`
 	}
 	_ = json.Unmarshal(rawMetaA, &metaA)
-	_ = json.Unmarshal(rawMetaB, &metaB)
+	// Tokens come from the one-time create responses, never from /meta.
+	metaA.AgentToken, metaB.AgentToken = roomA.AgentToken, roomB.AgentToken
 	if metaA.AgentToken == "" || metaB.AgentToken == "" || metaA.AgentToken == metaB.AgentToken {
 		t.Fatalf("expected distinct non-empty tokens per room, got A=%q B=%q", metaA.AgentToken, metaB.AgentToken)
 	}

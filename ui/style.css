@@ -1979,12 +1979,20 @@ code, pre {
     font-size: 11px;
   }
 
-  /* Locked state is ~375px of labels: below that, wrap instead of clipping SKIP. */
+  /* Locked state's four labels (~375px) must fit one line at 360px: tighten tracking and padding, keep 11px, never wrap (#64). */
   @media (max-width: 380px) {
     .rams-act {
-      white-space: normal;
-      text-align: center;
+      letter-spacing: 0.04em;
+      padding: 14px 3px;
     }
+  }
+
+  /* Header strip labels wrap on phones instead of ending in an ellipsis (#64). */
+  .rams-strip .micro {
+    white-space: normal;
+    overflow: visible;
+    text-overflow: clip;
+    overflow-wrap: anywhere;
   }
 
   .rams-act.primary,
@@ -2120,4 +2128,33 @@ a:focus-visible,
 
 .rams-opt-who.rams-rank-flag {
   font-weight: 600;
+}
+
+/* Horizontal scrollbar under wide KaTeX output: themed, not the browser's bright default (#64) */
+.rams-latex-scope,
+.rams-scope {
+  scrollbar-width: thin;
+  scrollbar-color: var(--fg-mute) var(--bg-recess);
+}
+
+.rams-latex-scope::-webkit-scrollbar,
+.rams-scope::-webkit-scrollbar {
+  height: 8px;
+  background: var(--bg-recess);
+}
+
+.rams-latex-scope::-webkit-scrollbar-track,
+.rams-scope::-webkit-scrollbar-track {
+  background: var(--bg-recess);
+}
+
+.rams-latex-scope::-webkit-scrollbar-thumb,
+.rams-scope::-webkit-scrollbar-thumb {
+  background: var(--fg-mute);
+  border: 2px solid var(--bg-recess);
+}
+
+.rams-latex-scope::-webkit-scrollbar-thumb:hover,
+.rams-scope::-webkit-scrollbar-thumb:hover {
+  background: var(--fg-dim);
 }

@@ -121,6 +121,8 @@
     disputePending: false,
     directiveRemaining: 5,
     tokenRevealed: false,
+    agentToken: '', // raw token from the last rotate; the server keeps only its hash
+    rotatingToken: false,
     timerRemaining: null,
     timerSyncedAt: Date.now(),
     numericDebounceId: null,
@@ -2314,7 +2316,7 @@
     const origin = window.location.origin;
     const agentMdUrl = meta.agent_md_url || (origin + ROOT_PREFIX + '/agent.md');
     const roomUrl = meta.room_url || (origin + API_BASE);
-    const token = meta.agent_token || meta.token || '<ROOM_TOKEN>';
+    const token = app.agentToken || '<ROOM_TOKEN>';
 
     if (meta.agent_prompt_template) {
       return String(meta.agent_prompt_template)
@@ -2334,17 +2336,40 @@
     ].join('\n');
   }
 
+  // The server stores only a hash of the agent token, so a usable prompt needs a fresh
+  // token: rotating invalidates the previous one (any running agent must be re-pasted).
+  async function copyAgentPromptWithNewToken() {
+    if (app.rotatingToken) return;
+    app.rotatingToken = true;
+    try {
+      const res = await apiRequest('/agent-token/rotate', { method: 'POST' });
+      app.agentToken = (res && res.agent_token) || '';
+      app.tokenRevealed = false;
+      renderAgentPanel();
+      await copyText(buildAgentPromptText(), 'AGENT PROMPT (NEW TOKEN ISSUED, RE-PASTE INTO ANY RUNNING AGENT)');
+    } catch (err) {
+      showToast('NEW AGENT TOKEN FAILED: ' + err.message, 'err');
+    } finally {
+      app.rotatingToken = false;
+    }
+  }
+
   function openAgentPanel() {
+    renderAgentPanel();
+    openPanel(dom.panelAgent);
+  }
+
+  function renderAgentPanel() {
     const meta = app.meta || {};
     const origin = window.location.origin;
     const agentMdUrl = meta.agent_md_url || (origin + ROOT_PREFIX + '/agent.md');
     const roomUrl = meta.room_url || (origin + API_BASE);
-    const rawToken = meta.agent_token || meta.token || '';
+    const rawToken = app.agentToken;
 
     dom.agentMdUrl.textContent = agentMdUrl;
     dom.agentRoomUrl.textContent = roomUrl;
     if (!rawToken) {
-      dom.agentTokenVal.textContent = 'HOST ONLY / UNAVAILABLE';
+      dom.agentTokenVal.textContent = 'HIDDEN (STORED AS HASH) // COPY PROMPT ISSUES A NEW ONE';
       dom.btnToggleToken.disabled = true;
       dom.btnCopyToken.disabled = true;
     } else {
@@ -2354,7 +2379,6 @@
       dom.btnToggleToken.textContent = app.tokenRevealed ? 'HIDE' : 'REVEAL';
     }
     dom.agentPromptPreview.textContent = buildAgentPromptText();
-    openPanel(dom.panelAgent);
   }
 
   // --------------------------------------------------------------------------
@@ -2441,13 +2465,19 @@
       const actions = document.createElement('div');
       actions.className = 'rams-source-actions';
 
-      const toggleBtn = document.createElement('button');
-      toggleBtn.type = 'button';
-      toggleBtn.className = 'rams-mini-btn';
-      toggleBtn.dataset.toggleSourceId = String(src.id);
-      toggleBtn.dataset.nextEnabled = src.enabled === false ? '1' : '0';
-      toggleBtn.textContent = src.enabled === false ? 'ENABLE' : 'DISABLE';
-      actions.appendChild(toggleBtn);
+      // Enable/disable and delete: host or the source's uploader (mirrors the server's canManageSource).
+      const me = getMe();
+      const canManage = host || Boolean(me && src.uploaded_by && String(src.uploaded_by) === String(me.id));
+
+      if (canManage) {
+        const toggleBtn = document.createElement('button');
+        toggleBtn.type = 'button';
+        toggleBtn.className = 'rams-mini-btn';
+        toggleBtn.dataset.toggleSourceId = String(src.id);
+        toggleBtn.dataset.nextEnabled = src.enabled === false ? '1' : '0';
+        toggleBtn.textContent = src.enabled === false ? 'ENABLE' : 'DISABLE';
+        actions.appendChild(toggleBtn);
+      }
 
       if (host && src.approved === false) {
         const approveBtn = document.createElement('button');
@@ -2458,12 +2488,14 @@
         actions.appendChild(approveBtn);
       }
 
-      const delBtn = document.createElement('button');
-      delBtn.type = 'button';
-      delBtn.className = 'rams-mini-btn';
-      delBtn.dataset.deleteSourceId = String(src.id);
-      delBtn.textContent = 'DELETE';
-      actions.appendChild(delBtn);
+      if (canManage) {
+        const delBtn = document.createElement('button');
+        delBtn.type = 'button';
+        delBtn.className = 'rams-mini-btn';
+        delBtn.dataset.deleteSourceId = String(src.id);
+        delBtn.textContent = 'DELETE';
+        actions.appendChild(delBtn);
+      }
 
       row.appendChild(meta);
       row.appendChild(actions);
@@ -3628,15 +3660,14 @@
     dom.btnCopyAgentMd.addEventListener('click', () => copyText(dom.agentMdUrl.textContent, 'AGENT SPEC URL'));
     dom.btnCopyRoomUrl.addEventListener('click', () => copyText(dom.agentRoomUrl.textContent, 'ROOM URL'));
     dom.btnCopyToken.addEventListener('click', () => {
-      const tok = (app.meta && (app.meta.agent_token || app.meta.token)) || '';
-      copyText(tok, 'ROOM TOKEN');
+      copyText(app.agentToken, 'ROOM TOKEN');
     });
     dom.btnToggleToken.addEventListener('click', () => {
       app.tokenRevealed = !app.tokenRevealed;
       openAgentPanel();
     });
-    dom.btnCopyAgentPrompt.addEventListener('click', () => copyText(buildAgentPromptText(), 'AGENT PROMPT'));
-    dom.btnRailCopyPrompt.addEventListener('click', () => copyText(buildAgentPromptText(), 'AGENT PROMPT'));
+    dom.btnCopyAgentPrompt.addEventListener('click', copyAgentPromptWithNewToken);
+    dom.btnRailCopyPrompt.addEventListener('click', copyAgentPromptWithNewToken);
 
     // Option switches (delegated)
     dom.optionsList.addEventListener('click', (e) => {
