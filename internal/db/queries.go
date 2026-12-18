@@ -1261,8 +1261,20 @@ func (d *DB) UpsertSubmission(sub *SubmissionInput) error {
 	if sub == nil {
 		return errors.New("db.UpsertSubmission: input is nil")
 	}
+	if err := upsertSubmissionExec(d.sql, sub); err != nil {
+		return fmt.Errorf("db.UpsertSubmission: %w", err)
+	}
+	return nil
+}
+
+// sqlExecer is satisfied by *sql.DB and *sql.Tx.
+type sqlExecer interface {
+	Exec(query string, args ...any) (sql.Result, error)
+}
+
+func upsertSubmissionExec(x sqlExecer, sub *SubmissionInput) error {
 	now := time.Now().Unix()
-	_, err := d.sql.Exec(`
+	_, err := x.Exec(`
 		INSERT INTO submissions (
 			question_id, user_id, answer_json, is_locked_in, score, feedback, submitted_at
 		) VALUES (?, ?, ?, ?, ?, ?, ?)
@@ -1275,10 +1287,7 @@ func (d *DB) UpsertSubmission(sub *SubmissionInput) error {
 		sub.QuestionID, sub.UserID, sub.AnswerJSON, boolToInt(sub.IsLockedIn),
 		nullFloat64Ptr(sub.Score), nullStrPtr(sub.Feedback), now,
 	)
-	if err != nil {
-		return fmt.Errorf("db.UpsertSubmission: %w", err)
-	}
-	return nil
+	return err
 }
 
 // ListSubmissionsForQuestion returns all submissions for a question ordered by submission time.
@@ -1649,33 +1658,79 @@ func upsertUserSkillMasteryTx(
 
 // UpdateUserSkillMastery updates EMA mastery (alpha=0.25, m0=0.30) and difficulty hysteresis (1..5).
 func (d *DB) UpdateUserSkillMastery(userID, roomID, skillKey string, score float64, missNote string) error {
-	score = clampScore(score)
-	now := time.Now().Unix()
-
 	err := d.withTx(func(tx *sql.Tx) error {
-		st := initialMasteryState()
-		var prevMissNote sql.NullString
-
-		err := tx.QueryRow(`
-			SELECT mastery, difficulty, consec_high, consec_low, attempts, last_miss_note
-			FROM user_skill_mastery
-			WHERE user_id = ? AND room_id = ? AND skill_key = ?`,
-			userID, roomID, skillKey,
-		).Scan(&st.mastery, &st.difficulty, &st.consecHigh, &st.consecLow, &st.attempts, &prevMissNote)
-		if err != nil && !errors.Is(err, sql.ErrNoRows) {
-			return err
-		}
-
-		st = stepMasteryState(st, score)
-		noteToStore := prevMissNote
-		if missNote != "" {
-			noteToStore = sql.NullString{String: missNote, Valid: true}
-		}
-
-		return upsertUserSkillMasteryTx(tx, userID, roomID, skillKey, st, noteToStore, now)
+		return stepUserSkillMasteryTx(tx, userID, roomID, skillKey, score, missNote)
 	})
 	if err != nil {
 		return fmt.Errorf("db.UpdateUserSkillMastery: %w", err)
+	}
+	return nil
+}
+
+func stepUserSkillMasteryTx(tx *sql.Tx, userID, roomID, skillKey string, score float64, missNote string) error {
+	score = clampScore(score)
+	now := time.Now().Unix()
+
+	st := initialMasteryState()
+	var prevMissNote sql.NullString
+
+	err := tx.QueryRow(`
+		SELECT mastery, difficulty, consec_high, consec_low, attempts, last_miss_note
+		FROM user_skill_mastery
+		WHERE user_id = ? AND room_id = ? AND skill_key = ?`,
+		userID, roomID, skillKey,
+	).Scan(&st.mastery, &st.difficulty, &st.consecHigh, &st.consecLow, &st.attempts, &prevMissNote)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return err
+	}
+
+	st = stepMasteryState(st, score)
+	noteToStore := prevMissNote
+	if missNote != "" {
+		noteToStore = sql.NullString{String: missNote, Valid: true}
+	}
+
+	return upsertUserSkillMasteryTx(tx, userID, roomID, skillKey, st, noteToStore, now)
+}
+
+// RevealGrade is one scored submission to persist at reveal time.
+type RevealGrade struct {
+	UserID     string
+	AnswerJSON string
+	IsLockedIn bool
+	Score      float64
+	Feedback   string
+	MissNote   string // stored as last_miss_note when non-empty
+}
+
+// ApplyRevealGrades stores the score/feedback of every submission for questionID and steps each
+// player's skill mastery once, all in a single transaction (one commit/fsync instead of two
+// per player). On any error nothing is applied.
+func (d *DB) ApplyRevealGrades(roomID, skillKey string, questionID int64, grades []RevealGrade) error {
+	if len(grades) == 0 {
+		return nil
+	}
+	err := d.withTx(func(tx *sql.Tx) error {
+		for _, g := range grades {
+			sc, fb := g.Score, g.Feedback
+			if err := upsertSubmissionExec(tx, &SubmissionInput{
+				QuestionID: questionID,
+				UserID:     g.UserID,
+				AnswerJSON: g.AnswerJSON,
+				IsLockedIn: g.IsLockedIn,
+				Score:      &sc,
+				Feedback:   &fb,
+			}); err != nil {
+				return err
+			}
+			if err := stepUserSkillMasteryTx(tx, g.UserID, roomID, skillKey, g.Score, g.MissNote); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		return fmt.Errorf("db.ApplyRevealGrades: %w", err)
 	}
 	return nil
 }
