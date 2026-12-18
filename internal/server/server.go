@@ -20,6 +20,7 @@ import (
 	"mime"
 	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"os"
 	"path"
@@ -75,6 +76,9 @@ type Options struct {
 	Version            string
 	JoinRateLimit      int  // new-member joins per minute per client IP (0 = default 60, <0 unlimited)
 	NoTrustProxy       bool // ignore X-Forwarded-For from loopback peers when keying per-IP rate limits
+	// TrustedProxies are extra peer ranges (besides loopback) whose X-Forwarded-For is trusted for
+	// per-IP rate limits, e.g. the Docker network a published port arrives from. Never grants host trust.
+	TrustedProxies []netip.Prefix
 }
 
 type cachedAsset struct {
@@ -2858,7 +2862,7 @@ func remoteIP(r *http.Request) string {
 // headers never grant host/local-operator trust (see isTrustedLocalOperator).
 func (s *Server) clientIP(r *http.Request) string {
 	peer := remoteIP(r)
-	if s.opts.NoTrustProxy || !isLoopbackRemote(r.RemoteAddr) {
+	if s.opts.NoTrustProxy || !(isLoopbackRemote(r.RemoteAddr) || s.isTrustedProxyPeer(peer)) {
 		return peer
 	}
 	vals := r.Header.Values("X-Forwarded-For")
@@ -2875,6 +2879,20 @@ func (s *Server) clientIP(r *http.Request) string {
 		return ip.String()
 	}
 	return peer
+}
+
+func (s *Server) isTrustedProxyPeer(peer string) bool {
+	addr, err := netip.ParseAddr(peer)
+	if err != nil {
+		return false
+	}
+	addr = addr.Unmap()
+	for _, p := range s.opts.TrustedProxies {
+		if p.Contains(addr) {
+			return true
+		}
+	}
+	return false
 }
 
 func isLoopbackRemote(remoteAddr string) bool {

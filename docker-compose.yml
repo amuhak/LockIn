@@ -6,7 +6,9 @@ services:
     container_name: lockin-grind
     restart: unless-stopped
     ports:
-      - "${GRIND_PORT:-8080}:8080"
+      # Published on the host's loopback by default: put a tunnel/reverse proxy in front.
+      # Set GRIND_PUBLISH_ADDR=0.0.0.0 to expose it on the LAN (then narrow GRIND_TRUSTED_PROXIES).
+      - "${GRIND_PUBLISH_ADDR:-127.0.0.1}:${GRIND_PORT:-8080}:8080"
     volumes:
       - grind_data:/data
       # Optional: hot-serve UI edits without rebuilding. Run `grind eject-ui --out ./ui`
@@ -30,6 +32,9 @@ services:
       GRIND_VERIFIER_API_KEY: "${GRIND_VERIFIER_API_KEY:-}"
       GRIND_VERIFIER_MODEL: "${GRIND_VERIFIER_MODEL:-}"
       GRIND_LLM_MAX_CONCURRENCY: "${GRIND_LLM_MAX_CONCURRENCY:-2}"
+      # Requests reach the container from Docker's gateway, not loopback: trust X-Forwarded-For
+      # from private ranges so per-visitor rate limits see real client IPs behind a tunnel.
+      GRIND_TRUSTED_PROXIES: "${GRIND_TRUSTED_PROXIES:-172.16.0.0/12,192.168.0.0/16,10.0.0.0/8}"
       GRIND_UI_DIR: "${GRIND_UI_DIR:-}"
 
 volumes:

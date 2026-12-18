@@ -496,3 +496,22 @@ func TestRunExportOfflineDB(t *testing.T) {
 		t.Fatal("expected error for invalid format")
 	}
 }
+
+func TestParseTrustedProxies(t *testing.T) {
+	got, err := parseTrustedProxies(" 172.16.0.0/12, 10.1.2.3 ,,fd00::/8")
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []string{"172.16.0.0/12", "10.1.2.3/32", "fd00::/8"}
+	if len(got) != len(want) {
+		t.Fatalf("got %v, want %v", got, want)
+	}
+	for i := range want {
+		if got[i].String() != want[i] {
+			t.Errorf("entry %d = %s, want %s", i, got[i], want[i])
+		}
+	}
+	if _, err := parseTrustedProxies("172.16.0.0/12,not-an-ip"); err == nil {
+		t.Fatal("expected an error for an invalid entry")
+	}
+}

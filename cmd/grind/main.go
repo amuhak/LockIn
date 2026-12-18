@@ -12,6 +12,7 @@ import (
 	"io"
 	"io/fs"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"os"
 	"os/signal"
@@ -137,6 +138,7 @@ type serveConfig struct {
 	LLMMaxConcurrency  int
 	MaxPlayers         int           // per-room member cap; 0 = unlimited
 	NoTrustProxy       bool          // ignore X-Forwarded-For from loopback peers (rate-limit IPs)
+	TrustedProxies     string        // comma-separated CIDRs/IPs whose X-Forwarded-For is also trusted
 	JoinRateLimit      int           // new-member joins per minute per client IP; 0 = unlimited
 	ClarifyTimeout     time.Duration // unanswered Ask Why hold; 0 = room default (60s)
 	DisconnectGrace    time.Duration // dropped stream counts as idle after this; 0 = default (15s); <0 disables
@@ -226,6 +228,7 @@ func parseServeConfig(args []string, getenv func(string) string) (*serveConfig, 
 	fsFlags.IntVar(&cfg.MaxPlayers, "max-players", defMaxPlayers, "Max players per room, 0 = unlimited (env: GRIND_MAX_PLAYERS)")
 	fsFlags.IntVar(&cfg.JoinRateLimit, "join-rate-limit", defJoinRate, "Max new joins per minute per client IP, 0 = unlimited (env: GRIND_JOIN_RATE_LIMIT)")
 	fsFlags.BoolVar(&cfg.NoTrustProxy, "no-trust-proxy", defNoTrustProxy, "Do not trust X-Forwarded-For from loopback proxies when rate-limiting by IP (env: GRIND_NO_TRUST_PROXY)")
+	fsFlags.StringVar(&cfg.TrustedProxies, "trusted-proxies", envStr(getenv, "GRIND_TRUSTED_PROXIES", ""), "Comma-separated CIDRs/IPs (besides loopback) whose X-Forwarded-For is trusted for rate limits, e.g. a Docker network (env: GRIND_TRUSTED_PROXIES)")
 	fsFlags.DurationVar(&cfg.ClarifyTimeout, "clarify-timeout", defClarify, "How long an unanswered Ask Why blocks vote-to-next, Go duration, 0 = default 60s (env: GRIND_CLARIFY_TIMEOUT)")
 	fsFlags.DurationVar(&cfg.DisconnectGrace, "disconnect-grace", defDisconnect, "Dropped stream counts as idle only after this, Go duration, 0 = default 15s, <0 disables (env: GRIND_DISCONNECT_GRACE)")
 	fsFlags.DurationVar(&cfg.LongQuestionGrace, "long-question-grace", defLongQuestion, "Extra blur grace on numeric/short_answer while active, Go duration, 0 = default 60s, <0 disables (env: GRIND_LONG_QUESTION_GRACE)")
@@ -253,6 +256,9 @@ func parseServeConfig(args []string, getenv func(string) string) (*serveConfig, 
 	}
 	cfg.RoomToken = strings.TrimSpace(cfg.RoomToken)
 	cfg.InviteCode = strings.TrimSpace(cfg.InviteCode)
+	if _, err := parseTrustedProxies(cfg.TrustedProxies); err != nil {
+		return nil, err
+	}
 	cfg.BrainMode = strings.ToLower(strings.TrimSpace(cfg.BrainMode))
 	cfg.TargetPolicy = strings.ToLower(strings.TrimSpace(cfg.TargetPolicy))
 	cfg.UIDir = strings.TrimSpace(cfg.UIDir)
@@ -465,6 +471,7 @@ func runServe(args []string) error {
 		Version:            version,
 		JoinRateLimit:      unlimitedIfZero(cfg.JoinRateLimit),
 		NoTrustProxy:       cfg.NoTrustProxy,
+		TrustedProxies:     mustParseTrustedProxies(cfg.TrustedProxies),
 	})
 	if err != nil {
 		return fmt.Errorf("init http server: %w", err)
@@ -1264,4 +1271,31 @@ func doAgentRequest(method, urlStr, token string, body []byte, timeout time.Dura
 		return resp.StatusCode, nil, err
 	}
 	return resp.StatusCode, respBody, nil
+}
+
+// parseTrustedProxies parses a comma-separated list of CIDRs or bare IPs.
+func parseTrustedProxies(raw string) ([]netip.Prefix, error) {
+	var out []netip.Prefix
+	for _, part := range strings.Split(raw, ",") {
+		part = strings.TrimSpace(part)
+		if part == "" {
+			continue
+		}
+		if p, err := netip.ParsePrefix(part); err == nil {
+			out = append(out, p.Masked())
+			continue
+		}
+		addr, err := netip.ParseAddr(part)
+		if err != nil {
+			return nil, fmt.Errorf("invalid --trusted-proxies entry %q: want a CIDR or IP", part)
+		}
+		out = append(out, netip.PrefixFrom(addr.Unmap(), addr.Unmap().BitLen()))
+	}
+	return out, nil
+}
+
+// mustParseTrustedProxies is for values already validated by parseServeConfig.
+func mustParseTrustedProxies(raw string) []netip.Prefix {
+	out, _ := parseTrustedProxies(raw)
+	return out
 }
