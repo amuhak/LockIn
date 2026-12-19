@@ -152,6 +152,15 @@ CREATE TABLE IF NOT EXISTS questions (
     created_at         INTEGER NOT NULL
 );
 
+-- Chunks that made it into a question's generation prompt (agent-pushed questions have none).
+-- Deleting a source (hence its chunks) or the question drops the link.
+CREATE TABLE IF NOT EXISTS question_sources (
+    question_id   INTEGER NOT NULL REFERENCES questions(id) ON DELETE CASCADE,
+    chunk_id      INTEGER NOT NULL REFERENCES source_chunks(id) ON DELETE CASCADE,
+    PRIMARY KEY (question_id, chunk_id)
+);
+CREATE INDEX IF NOT EXISTS idx_question_sources_chunk ON question_sources(chunk_id);
+
 -- Spaced-Repetition Review Schedule (Leitner boxes over missed questions)
 CREATE TABLE IF NOT EXISTS review_schedule (
     room_id       TEXT NOT NULL REFERENCES rooms(id) ON DELETE CASCADE,

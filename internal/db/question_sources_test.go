@@ -1,0 +1,139 @@
+package db
+
+import (
+	"reflect"
+	"testing"
+)
+
+func seedSourceWithChunks(t *testing.T, d *DB, id, name string, chunks []SourceChunkInput) []SourceChunkRow {
+	t.Helper()
+	if err := d.CreateSourceWithChunks(&SourceRow{
+		ID: id, RoomID: "default", Filename: name, Tag: "notes",
+		SHA256: id, ByteSize: 1, StoragePath: "/tmp/" + id, Enabled: true, Approved: true,
+	}, chunks); err != nil {
+		t.Fatal(err)
+	}
+	rows, err := d.GetSourceChunks(id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return rows
+}
+
+func insertLinkedQuestion(t *testing.T, d *DB, title string, chunkIDs []int64) int64 {
+	t.Helper()
+	id, err := d.InsertQuestion(&QuestionInput{
+		RoomID: "default", QType: "single", Title: title, DedupSignature: title,
+		PayloadJSON: `{}`, SourceChunkIDs: chunkIDs,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return id
+}
+
+func TestQuestionSourcesLinksBasedOnAndUsage(t *testing.T) {
+	d := openTestDB(t)
+	if _, err := d.EnsureDefaultRoom("default", "R", "api", "h"); err != nil {
+		t.Fatal(err)
+	}
+	notes := seedSourceWithChunks(t, d, "s_notes", "notes.md", []SourceChunkInput{
+		{Heading: "Eigenvalues", PageRef: "line 1", Content: "a"},
+		{Heading: "Eigenvalues", PageRef: "line 1", Content: "a2"}, // same triple: deduped
+		{Heading: "Diagonalization", PageRef: "line 9", Content: "b"},
+	})
+	pdf := seedSourceWithChunks(t, d, "s_pdf", "ch3.pdf", []SourceChunkInput{
+		{PageRef: "p.4", Content: "c"},
+		{PageRef: "p.5", Content: "d"},
+	})
+	unused := seedSourceWithChunks(t, d, "s_unused", "unused.md", []SourceChunkInput{{Content: "e"}})
+	_ = unused
+
+	// Prompt order: pdf p.4 first, then notes; a missing chunk id is skipped, not an error.
+	q1 := insertLinkedQuestion(t, d, "q1", []int64{pdf[0].ID, notes[0].ID, 999999, notes[1].ID, notes[2].ID, pdf[1].ID})
+	q2 := insertLinkedQuestion(t, d, "q2", []int64{notes[2].ID})
+	pushed := insertLinkedQuestion(t, d, "pushed", nil)
+
+	got, err := d.QuestionBasedOn(q1, 3)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []BasedOnRef{
+		{SourceName: "ch3.pdf", Page: "p.4"},
+		{SourceName: "notes.md", Heading: "Eigenvalues", Page: "line 1"},
+		{SourceName: "notes.md", Heading: "Diagonalization", Page: "line 9"},
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("QuestionBasedOn = %+v, want %+v", got, want)
+	}
+	if all, _ := d.QuestionBasedOn(q1, 0); len(all) != 4 {
+		t.Fatalf("unlimited QuestionBasedOn = %+v, want 4 distinct passages", all)
+	}
+	if none, err := d.QuestionBasedOn(pushed, 3); err != nil || len(none) != 0 {
+		t.Fatalf("pushed question: %+v, %v", none, err)
+	}
+
+	usage, err := d.SourceUsageCounts("default")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if usage["s_notes"] != 2 || usage["s_pdf"] != 1 {
+		t.Fatalf("usage = %+v, want notes=2 (distinct questions, not chunks) pdf=1", usage)
+	}
+	if _, ok := usage["s_unused"]; ok {
+		t.Fatalf("unused source must be absent: %+v", usage)
+	}
+
+	// Deleting a source removes its links; the other source's links stay.
+	if err := d.DeleteSource("default", "s_notes"); err != nil {
+		t.Fatal(err)
+	}
+	usage, _ = d.SourceUsageCounts("default")
+	if _, ok := usage["s_notes"]; ok || usage["s_pdf"] != 1 {
+		t.Fatalf("usage after delete = %+v", usage)
+	}
+	got, _ = d.QuestionBasedOn(q1, 3)
+	if len(got) != 2 || got[0].SourceName != "ch3.pdf" || got[1].Page != "p.5" {
+		t.Fatalf("based_on after delete = %+v", got)
+	}
+	if rest, _ := d.QuestionBasedOn(q2, 3); len(rest) != 0 {
+		t.Fatalf("q2 only used the deleted source: %+v", rest)
+	}
+	var n int
+	if err := d.SQL().QueryRow(`SELECT COUNT(*) FROM question_sources WHERE chunk_id IN (SELECT id FROM source_chunks WHERE source_id = 's_notes')`).Scan(&n); err != nil || n != 0 {
+		t.Fatalf("dangling links: %d %v", n, err)
+	}
+}
+
+func TestReplayReportsOriginalsBasedOn(t *testing.T) {
+	d := openTestDB(t)
+	if _, err := d.EnsureDefaultRoom("default", "R", "api", "h"); err != nil {
+		t.Fatal(err)
+	}
+	chunks := seedSourceWithChunks(t, d, "s_notes", "notes.md", []SourceChunkInput{
+		{Heading: "Eigenvalues", Content: "lambda"},
+	})
+	orig := insertLinkedQuestion(t, d, "orig", []int64{chunks[0].ID})
+	replay, err := d.InsertQuestion(&QuestionInput{
+		RoomID: "default", QType: "single", Title: "orig", DedupSignature: "orig-r",
+		PayloadJSON: `{}`, IsSpacedReplay: true, SourceQuestionID: &orig,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := d.QuestionBasedOn(replay, 3)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []BasedOnRef{{SourceName: "notes.md", Heading: "Eigenvalues"}}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("replay based_on = %+v, want %+v", got, want)
+	}
+	usage, err := d.SourceUsageCounts("default")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if usage["s_notes"] != 1 {
+		t.Fatalf("usage = %d, want 1 (a replay is not a new use)", usage["s_notes"])
+	}
+}
