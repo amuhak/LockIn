@@ -58,13 +58,16 @@ func openaiReply(content string) []byte {
 
 func decodeChatRequest(t *testing.T, r *http.Request) chatCompletionRequest {
 	t.Helper()
+	// Handlers run off the test goroutine, so no t.Fatal here. A failed read means the client
+	// already gave up (its context ended as the test wound down): abort the handler quietly.
 	body, err := io.ReadAll(r.Body)
 	if err != nil {
-		t.Fatalf("read request body: %v", err)
+		panic(http.ErrAbortHandler)
 	}
 	var req chatCompletionRequest
 	if err := json.Unmarshal(body, &req); err != nil {
-		t.Fatalf("decode chat request: %v", err)
+		t.Errorf("decode chat request: %v", err)
+		panic(http.ErrAbortHandler)
 	}
 	return req
 }
