@@ -224,7 +224,7 @@ func TestServeMCPProtocolAndTools(t *testing.T) {
 	if err := json.Unmarshal(initBytes, &initRes); err != nil {
 		t.Fatal(err)
 	}
-	if initRes.ProtocolVersion != "2024-11-05" || initRes.ServerInfo.Name != "lockin-mcp" || initRes.ServerInfo.Version != "0.4.0" {
+	if initRes.ProtocolVersion != "2024-11-05" || initRes.ServerInfo.Name != "lockin-mcp" || initRes.ServerInfo.Version != ServerVersion {
 		t.Fatalf("unexpected initialize result: %+v", initRes)
 	}
 	if _, ok := initRes.Capabilities["tools"]; !ok {

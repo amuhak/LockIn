@@ -1,4 +1,4 @@
-# LockIn v0.4.0
+# LockIn
 
 > Single-binary, open-source adaptive multiplayer study server with synchronized timers, lock-ins, smart idle detection, spaced-repetition replay, live "Ask Why" threads, Room Document Library, and dual **Coding-Agent Bridge** + **Built-in LLM / Hybrid Engine**.
 
