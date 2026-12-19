@@ -2208,7 +2208,8 @@
 
     renderBasedOn(dom.revBasedOn, q.based_on);
 
-    if (q.source_ref) {
+    // The model's own citation only when the server has no recorded passages: they say the same.
+    if (q.source_ref && !(q.based_on && q.based_on.length)) {
       dom.revSourceRef.hidden = false;
       dom.revSourceRef.textContent = 'SRC: ' + String(q.source_ref).toUpperCase();
     } else {
@@ -4052,7 +4053,7 @@
 
       renderMathAndText(dom.histDetailExplanation, q.explanation || 'No explanation recorded.');
       renderBasedOn(dom.histDetailBasedOn, q.based_on);
-      if (q.source_ref) {
+      if (q.source_ref && !(q.based_on && q.based_on.length)) {
         dom.histDetailSource.hidden = false;
         dom.histDetailSource.textContent = 'SRC: ' + String(q.source_ref).toUpperCase();
       } else {

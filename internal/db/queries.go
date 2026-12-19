@@ -1090,6 +1090,9 @@ func (d *DB) QuestionBasedOn(questionID int64, limit int) ([]BasedOnRef, error) 
 		if err := rows.Scan(&r.SourceName, &r.Heading, &r.Page); err != nil {
 			return nil, fmt.Errorf("db.QuestionBasedOn: scan: %w", err)
 		}
+		if r.Heading == r.SourceName {
+			r.Heading = "" // a document without headings is chunked under its filename
+		}
 		if seen[r] {
 			continue
 		}

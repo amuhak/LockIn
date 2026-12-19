@@ -175,3 +175,21 @@ func TestBasedOnSurvivesReconversionAndCountsOnlyRevealed(t *testing.T) {
 		t.Fatalf("usage = %d, want 1 (survives reconversion; buffered question not counted)", usage["s_pdf"])
 	}
 }
+
+func TestBasedOnDropsHeadingThatRepeatsFilename(t *testing.T) {
+	d := openTestDB(t)
+	if _, err := d.EnsureDefaultRoom("default", "R", "api", "h"); err != nil {
+		t.Fatal(err)
+	}
+	chunks := seedSourceWithChunks(t, d, "s_cof", "Cofactors.md", []SourceChunkInput{
+		{Heading: "Cofactors.md", PageRef: "line 1", Content: "C_ij"},
+	})
+	q := insertLinkedQuestion(t, d, "q", []int64{chunks[0].ID})
+	got, err := d.QuestionBasedOn(q, 3)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := []BasedOnRef{{SourceName: "Cofactors.md", Page: "line 1"}}; !reflect.DeepEqual(got, want) {
+		t.Fatalf("based_on = %+v, want %+v", got, want)
+	}
+}
