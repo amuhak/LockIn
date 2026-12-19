@@ -56,7 +56,7 @@ const (
 	loginRateLimit    = 10 // attempts per minute, per client IP and per username
 	joinRateLimit     = 60 // new-member joins per minute, per client IP
 	registerRateLimit = 10 // attempts per minute, per client IP
-	defaultAppVersion = "0.4.0"
+	defaultAppVersion = "dev"
 )
 
 // Options configures the HTTP Server.

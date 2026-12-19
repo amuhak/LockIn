@@ -86,7 +86,7 @@ jobs:
           GOARCH: ${{ matrix.goarch }}
         run: |
           mkdir -p dist
-          go build -trimpath -ldflags="-s -w" -o "dist/lockin-${{ matrix.goos }}-${{ matrix.goarch }}${{ matrix.ext }}" ./cmd/lockin
+          go build -trimpath -ldflags="-s -w -X main.version=${GITHUB_REF_NAME#v}" -o "dist/lockin-${{ matrix.goos }}-${{ matrix.goarch }}${{ matrix.ext }}" ./cmd/lockin
       - uses: actions/upload-artifact@v4
         with:
           name: lockin-${{ matrix.goos }}-${{ matrix.goarch }}
@@ -144,5 +144,6 @@ jobs:
           push: true
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
+          build-args: VERSION=${{ steps.meta.outputs.version }}
           cache-from: type=gha
           cache-to: type=gha,mode=max

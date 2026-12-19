@@ -36,7 +36,8 @@ import (
 	"github.com/amuhak/lockin/ui"
 )
 
-const version = "0.4.0"
+// version is stamped at build time from the release tag (-ldflags "-X main.version=0.5.0").
+var version = "dev"
 
 func main() {
 	if len(os.Args) < 2 {
@@ -1034,6 +1035,7 @@ func runMCP(args []string) error {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
+	agent.ServerVersion = version
 	err := agent.ServeMCP(ctx, *roomURL, *token, os.Stdin, os.Stdout)
 	if errors.Is(err, context.Canceled) {
 		return nil

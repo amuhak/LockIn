@@ -17,7 +17,8 @@ COPY internal ./internal
 COPY ui/embed.go ./ui/embed.go
 COPY ui/index.html ui/tokens.css ui/style.css ui/app.js ./ui/
 COPY --from=ui-builder /app/ui/dist ./ui/dist
-RUN CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /out/lockin ./cmd/lockin
+ARG VERSION=dev
+RUN CGO_ENABLED=0 go build -trimpath -ldflags="-s -w -X main.version=${VERSION}" -o /out/lockin ./cmd/lockin
 
 FROM alpine:3.21
 RUN apk add --no-cache ca-certificates tzdata \
