@@ -3,7 +3,8 @@
   "version": "0.1.0",
   "private": true,
   "scripts": {
-    "build:ui": "node scripts/build-ui.mjs"
+    "build:ui": "node scripts/build-ui.mjs",
+    "test": "node --test \"ui/tests/*.test.mjs\""
   },
   "devDependencies": {
     "esbuild": "^0.25.0",
