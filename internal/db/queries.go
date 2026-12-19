@@ -1069,14 +1069,15 @@ type BasedOnRef struct {
 }
 
 // QuestionBasedOn returns up to limit distinct passages the question was generated from, in the
-// order the prompt used them. Empty for agent-pushed questions.
+// order the prompt used them. A spaced-repetition replay reports its original's passages. Empty for
+// agent-pushed questions.
 func (d *DB) QuestionBasedOn(questionID int64, limit int) ([]BasedOnRef, error) {
 	rows, err := d.sql.Query(`
 		SELECT s.filename, COALESCE(c.heading, ''), COALESCE(c.page_ref, '')
 		FROM question_sources qs
 		JOIN source_chunks c ON c.id = qs.chunk_id
 		JOIN sources s ON s.id = c.source_id
-		WHERE qs.question_id = ?
+		WHERE qs.question_id = (SELECT COALESCE(source_question_id, id) FROM questions WHERE id = ?)
 		ORDER BY qs.rowid`, questionID)
 	if err != nil {
 		return nil, fmt.Errorf("db.QuestionBasedOn: %w", err)

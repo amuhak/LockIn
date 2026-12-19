@@ -104,3 +104,36 @@ func TestQuestionSourcesLinksBasedOnAndUsage(t *testing.T) {
 		t.Fatalf("dangling links: %d %v", n, err)
 	}
 }
+
+func TestReplayReportsOriginalsBasedOn(t *testing.T) {
+	d := openTestDB(t)
+	if _, err := d.EnsureDefaultRoom("default", "R", "api", "h"); err != nil {
+		t.Fatal(err)
+	}
+	chunks := seedSourceWithChunks(t, d, "s_notes", "notes.md", []SourceChunkInput{
+		{Heading: "Eigenvalues", Content: "lambda"},
+	})
+	orig := insertLinkedQuestion(t, d, "orig", []int64{chunks[0].ID})
+	replay, err := d.InsertQuestion(&QuestionInput{
+		RoomID: "default", QType: "single", Title: "orig", DedupSignature: "orig-r",
+		PayloadJSON: `{}`, IsSpacedReplay: true, SourceQuestionID: &orig,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := d.QuestionBasedOn(replay, 3)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []BasedOnRef{{SourceName: "notes.md", Heading: "Eigenvalues"}}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("replay based_on = %+v, want %+v", got, want)
+	}
+	usage, err := d.SourceUsageCounts("default")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if usage["s_notes"] != 1 {
+		t.Fatalf("usage = %d, want 1 (a replay is not a new use)", usage["s_notes"])
+	}
+}
