@@ -20,7 +20,6 @@ import (
 const (
 	mcpProtocolVersion = "2024-11-05"
 	mcpServerName      = "lockin-mcp"
-	mcpServerVersion   = "0.4.0"
 
 	maxMCPScanLineBytes = 2 * 1024 * 1024 // 2 MiB
 	maxMCPHTTPRespBytes = 10 * 1024 * 1024
@@ -93,6 +92,9 @@ type mcpServer struct {
 
 // ServeMCP runs a pure-Go JSON-RPC 2.0 stdio MCP server exposing LockIn room endpoints
 // as native MCP tools until ctx is cancelled or in reaches EOF.
+// ServerVersion is reported in the MCP initialize response; main sets it to the build version.
+var ServerVersion = "dev"
+
 func ServeMCP(ctx context.Context, roomURL, token string, in io.Reader, out io.Writer) error {
 	cleanURL := strings.TrimRight(strings.TrimSpace(roomURL), "/")
 	if cleanURL == "" {
@@ -178,7 +180,7 @@ func (s *mcpServer) handleRequest(ctx context.Context, req *rpcRequest) error {
 			},
 			ServerInfo: mcpServerInfo{
 				Name:    mcpServerName,
-				Version: mcpServerVersion,
+				Version: ServerVersion,
 			},
 		})
 	case "ping":
