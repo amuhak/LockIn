@@ -1,6 +1,7 @@
 package db
 
 import (
+	"context"
 	"database/sql"
 	_ "embed"
 	"errors"
@@ -9,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 
 	_ "modernc.org/sqlite"
 )
@@ -18,23 +20,59 @@ var schemaSQL string
 
 // DB wraps the SQLite database handle with LockIn's durability and concurrency invariants.
 type DB struct {
-	sql *sql.DB
+	sql  *sql.DB
+	path string // DSN/path as given to Open
 }
 
-// Open opens (or creates) a SQLite database at path, enforces mandatory PRAGMAs
-// (foreign_keys=ON, busy_timeout=5000, and journal_mode=WAL for file-backed DBs),
-// restricts the pool to a single connection, and executes the embedded schema idempotently.
+// Options tunes Open.
+type Options struct {
+	// BackupDir receives the pre-migration backup. Default: DefaultBackupDir(path).
+	BackupDir string
+}
+
+// Open opens (or creates) a SQLite database at path with default options. See OpenWithOptions.
 func Open(path string) (*DB, error) {
+	return OpenWithOptions(path, Options{})
+}
+
+// OpenWithOptions opens (or creates) a SQLite database at path, enforces mandatory PRAGMAs
+// (foreign_keys=ON, busy_timeout=5000, and journal_mode=WAL for file-backed DBs),
+// restricts the pool to a single connection, applies the embedded schema idempotently and
+// then runs pending versioned migrations (PRAGMA user_version).
+//
+// A database newer than this binary is refused untouched. An existing on-disk database with
+// pending migrations is first copied with VACUUM INTO; if that fails Open fails unmigrated.
+func OpenWithOptions(path string, opts Options) (*DB, error) {
+	return openWith(path, opts, migrations)
+}
+
+func openWith(path string, opts Options, ms []migration) (*DB, error) {
 	if strings.TrimSpace(path) == "" {
 		return nil, errors.New("db.Open: path must not be empty")
 	}
+	if err := checkMigrations(ms); err != nil {
+		return nil, err
+	}
+	latest := latestVersion(ms)
 
 	isMemory := isMemoryDSN(path)
-	if !isMemory && !strings.HasPrefix(path, "file:") {
-		if dir := filepath.Dir(path); dir != "" && dir != "." {
-			if err := os.MkdirAll(dir, 0o755); err != nil {
-				return nil, fmt.Errorf("db.Open: create parent dir: %w", err)
+	var state dbState
+	if !isMemory {
+		if !strings.HasPrefix(path, "file:") {
+			if dir := filepath.Dir(path); dir != "" && dir != "." {
+				if err := os.MkdirAll(dir, 0o755); err != nil {
+					return nil, fmt.Errorf("db.Open: create parent dir: %w", err)
+				}
 			}
+		}
+		// Inspect through a separate read-only connection before the real one is opened, so
+		// refusing a too-new database leaves the file exactly as it was.
+		var err error
+		if state, err = probeFile(path); err != nil {
+			return nil, err
+		}
+		if err := checkNotNewer(state.version, latest); err != nil {
+			return nil, err
 		}
 	}
 
@@ -76,95 +114,92 @@ func Open(path string) (*DB, error) {
 		return cleanup(fmt.Errorf("db.Open: expected foreign_keys=1, got %d", fk))
 	}
 
+	if isMemory {
+		// Nothing to probe beforehand; a shared in-memory DB may still carry a version.
+		if state, err = inspectState(sqlDB); err != nil {
+			return cleanup(err)
+		}
+		if err := checkNotNewer(state.version, latest); err != nil {
+			return cleanup(err)
+		}
+	}
+
+	if !isMemory && state.hasTables && state.version < latest {
+		dir := opts.BackupDir
+		if dir == "" {
+			dir = DefaultBackupDir(path)
+		}
+		name := fmt.Sprintf("lockin-%s-v%d-%s.db", backupStamp(time.Now()), state.version, kindPreMigrate)
+		if _, err := vacuumInto(context.Background(), sqlDB, dir, name); err != nil {
+			return cleanup(fmt.Errorf("db.Open: pre-migration backup failed, database left unmigrated: %w", err))
+		}
+		_ = rotateBackups(dir, kindPreMigrate, preMigrateKeep)
+	}
+
 	if _, err := sqlDB.Exec(schemaSQL); err != nil {
 		return cleanup(fmt.Errorf("db.Open: apply schema: %w", err))
 	}
 
-	if err := migrate(sqlDB); err != nil {
+	// A brand-new database is version 0 here too: schema.sql only creates tables, while columns
+	// added to existing tables live in migrations (see migrate.go), so they run on fresh files
+	// as well and end with the database stamped at latest.
+	if err := runMigrations(sqlDB, ms, state.version); err != nil {
 		return cleanup(err)
 	}
 
-	return &DB{sql: sqlDB}, nil
+	return &DB{sql: sqlDB, path: path}, nil
 }
 
-// migrate upgrades databases created before a column existed. The schema is
-// CREATE IF NOT EXISTS only, so new columns on old tables are added here.
-func migrate(sqlDB *sql.DB) error {
-	var n int
-	if err := sqlDB.QueryRow(`SELECT COUNT(*) FROM pragma_table_info('sessions') WHERE name = 'room_scope'`).Scan(&n); err != nil {
-		return fmt.Errorf("db.Open: inspect sessions: %w", err)
-	}
-	if n == 0 {
-		if _, err := sqlDB.Exec(`ALTER TABLE sessions ADD COLUMN room_scope TEXT NOT NULL DEFAULT ''`); err != nil {
-			return fmt.Errorf("db.Open: add sessions.room_scope: %w", err)
-		}
-	}
+// dbState is what Open needs to know about an existing database before touching it.
+type dbState struct {
+	version   int  // PRAGMA user_version
+	hasTables bool // false: empty/new database
+}
 
-	// Room setup + question settings. Existing rooms get the defaults: already started
-	// (setup_pending=0), every question type, adaptive difficulty, AI-decided timer.
-	roomCols := []struct{ name, ddl string }{
-		{"setup_pending", "INTEGER NOT NULL DEFAULT 0"},
-		{"question_types", "TEXT NOT NULL DEFAULT ''"},
-		{"difficulty", "TEXT NOT NULL DEFAULT 'adaptive'"},
-		{"timer_sec", "INTEGER NOT NULL DEFAULT 0"},
+func inspectState(q interface {
+	QueryRow(query string, args ...any) *sql.Row
+}) (dbState, error) {
+	var st dbState
+	if err := q.QueryRow("PRAGMA user_version").Scan(&st.version); err != nil {
+		return st, fmt.Errorf("db.Open: read user_version: %w", err)
 	}
-	for _, c := range roomCols {
-		if err := sqlDB.QueryRow(`SELECT COUNT(*) FROM pragma_table_info('rooms') WHERE name = ?`, c.name).Scan(&n); err != nil {
-			return fmt.Errorf("db.Open: inspect rooms: %w", err)
-		}
-		if n == 0 {
-			if _, err := sqlDB.Exec(`ALTER TABLE rooms ADD COLUMN ` + c.name + ` ` + c.ddl); err != nil {
-				return fmt.Errorf("db.Open: add rooms.%s: %w", c.name, err)
-			}
-		}
+	var n int
+	if err := q.QueryRow(`SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'`).Scan(&n); err != nil {
+		return st, fmt.Errorf("db.Open: inspect schema: %w", err)
 	}
-	for _, col := range []string{"index_status", "index_error"} {
-		if err := sqlDB.QueryRow(`SELECT COUNT(*) FROM pragma_table_info('sources') WHERE name = ?`, col).Scan(&n); err != nil {
-			return fmt.Errorf("db.Open: inspect sources: %w", err)
-		}
-		if n == 0 {
-			if _, err := sqlDB.Exec(`ALTER TABLE sources ADD COLUMN ` + col + ` TEXT NOT NULL DEFAULT ''`); err != nil {
-				return fmt.Errorf("db.Open: add sources.%s: %w", col, err)
-			}
+	st.hasTables = n > 0
+	return st, nil
+}
+
+// probeFile reads the state of an on-disk database through a read-only connection.
+func probeFile(path string) (dbState, error) {
+	if fp := dbFilePath(path); fp != "" {
+		if fi, err := os.Stat(fp); errors.Is(err, os.ErrNotExist) || (err == nil && fi.Size() == 0) {
+			return dbState{}, nil
 		}
 	}
-	// Canonical Markdown per source plus page-conversion progress. Empty markdown marks a
-	// source from before the Markdown pipeline (or an image no vision model has read yet).
-	for _, c := range []struct{ name, ddl string }{
-		{"markdown", "TEXT NOT NULL DEFAULT ''"},
-		{"progress_done", "INTEGER NOT NULL DEFAULT 0"},
-		{"progress_total", "INTEGER NOT NULL DEFAULT 0"},
-		{"convert_attempts", "INTEGER NOT NULL DEFAULT 0"}, // vision conversion tries (caps restart retries)
-		{"pages_bytes", "INTEGER NOT NULL DEFAULT 0"},      // rasterized page images on disk, counted in the quota
-		{"convert_flag", "TEXT NOT NULL DEFAULT ''"},       // non-empty: vision output still looked like a placeholder after a retry
-	} {
-		if err := sqlDB.QueryRow(`SELECT COUNT(*) FROM pragma_table_info('sources') WHERE name = ?`, c.name).Scan(&n); err != nil {
-			return fmt.Errorf("db.Open: inspect sources: %w", err)
-		}
-		if n == 0 {
-			if _, err := sqlDB.Exec(`ALTER TABLE sources ADD COLUMN ` + c.name + ` ` + c.ddl); err != nil {
-				return fmt.Errorf("db.Open: add sources.%s: %w", c.name, err)
-			}
+	params := url.Values{}
+	params.Add("mode", "ro")
+	params.Add("_pragma", "busy_timeout(5000)")
+	// With no WAL content to replay, immutable=1 reads the main file without creating
+	// -wal/-shm next to it; with one present, a plain read-only connection must see it.
+	if fp := dbFilePath(path); fp != "" {
+		if fi, err := os.Stat(fp + "-wal"); err != nil || fi.Size() == 0 {
+			params.Add("immutable", "1")
 		}
 	}
-	if err := sqlDB.QueryRow(`SELECT COUNT(*) FROM pragma_table_info('vision_cache') WHERE name = 'source_id'`).Scan(&n); err != nil {
-		return fmt.Errorf("db.Open: inspect vision_cache: %w", err)
+	ro, err := sql.Open("sqlite", buildDSNParams(path, params))
+	if err != nil {
+		return dbState{}, fmt.Errorf("db.Open: probe: %w", err)
 	}
-	if n == 0 {
-		if _, err := sqlDB.Exec(`ALTER TABLE vision_cache ADD COLUMN source_id TEXT NOT NULL DEFAULT ''`); err != nil {
-			return fmt.Errorf("db.Open: add vision_cache.source_id: %w", err)
-		}
-	}
-	// Image uploads stored only as a placeholder were once skill-indexed into a junk
-	// "image_pending_ocr" skill; drop it so question targeting ignores it.
-	for _, q := range []string{
-		`UPDATE source_chunks SET skill_key = NULL WHERE skill_key = 'image_pending_ocr'`,
-		`DELETE FROM room_skills WHERE skill_key = 'image_pending_ocr'`,
-		`DELETE FROM user_skill_mastery WHERE skill_key = 'image_pending_ocr'`,
-	} {
-		if _, err := sqlDB.Exec(q); err != nil {
-			return fmt.Errorf("db.Open: drop placeholder skill: %w", err)
-		}
+	defer ro.Close()
+	ro.SetMaxOpenConns(1)
+	return inspectState(ro)
+}
+
+func checkNotNewer(have, latest int) error {
+	if have > latest {
+		return fmt.Errorf("database is at schema version %d but this binary only knows up to %d; restore a backup or upgrade", have, latest)
 	}
 	return nil
 }
@@ -182,6 +217,27 @@ func (d *DB) SQL() *sql.DB {
 	return d.sql
 }
 
+// dbFilePath returns the on-disk file behind path/DSN, or "" for in-memory databases.
+func dbFilePath(path string) string {
+	if isMemoryDSN(path) {
+		return ""
+	}
+	if rest, ok := strings.CutPrefix(path, "file:"); ok {
+		if q := strings.IndexByte(rest, '?'); q >= 0 {
+			rest = rest[:q]
+		}
+		rest = strings.TrimPrefix(rest, "//")
+		if u, err := url.PathUnescape(rest); err == nil {
+			rest = u
+		}
+		if len(rest) > 2 && rest[0] == '/' && rest[2] == ':' { // /C:/dir/x.db
+			rest = rest[1:]
+		}
+		return filepath.FromSlash(rest)
+	}
+	return path
+}
+
 func isMemoryDSN(path string) bool {
 	return path == ":memory:" ||
 		strings.HasPrefix(path, "file::memory:") ||
@@ -195,7 +251,10 @@ func buildDSN(path string, isMemory bool) string {
 	if !isMemory {
 		params.Add("_pragma", "journal_mode(WAL)")
 	}
+	return buildDSNParams(path, params)
+}
 
+func buildDSNParams(path string, params url.Values) string {
 	if path == ":memory:" {
 		return "file::memory:?" + params.Encode()
 	}

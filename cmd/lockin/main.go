@@ -150,6 +150,9 @@ type serveConfig struct {
 	ClarifyTimeout     time.Duration // unanswered Ask Why hold; 0 = room default (60s)
 	DisconnectGrace    time.Duration // dropped stream counts as idle after this; 0 = default (15s); <0 disables
 	LongQuestionGrace  time.Duration // extra blur grace on numeric/short_answer; 0 = default (60s); <0 disables
+	BackupDir          string        // periodic + pre-migration backups; "" = <db dir>/backups
+	BackupInterval     time.Duration // periodic backup cadence; 0 disables periodic backups
+	BackupKeep         int           // newest periodic backups retained
 }
 
 func parseServeConfig(args []string, getenv func(string) string) (*serveConfig, error) {
@@ -212,6 +215,15 @@ func parseServeConfig(args []string, getenv func(string) string) (*serveConfig, 
 		return nil, err
 	}
 
+	defBackupInterval, err := envDuration(getenv, "LOCKIN_BACKUP_INTERVAL", 24*time.Hour)
+	if err != nil {
+		return nil, err
+	}
+	defBackupKeep, err := envInt(getenv, "LOCKIN_BACKUP_KEEP", db.DefaultBackupKeep)
+	if err != nil {
+		return nil, err
+	}
+
 	envDB := strings.TrimSpace(getenv("LOCKIN_DB"))
 	envUploads := strings.TrimSpace(getenv("LOCKIN_UPLOADS_DIR"))
 
@@ -253,6 +265,9 @@ func parseServeConfig(args []string, getenv func(string) string) (*serveConfig, 
 	fsFlags.DurationVar(&cfg.ClarifyTimeout, "clarify-timeout", defClarify, "How long an unanswered Ask Why blocks vote-to-next, Go duration, 0 = default 60s (env: LOCKIN_CLARIFY_TIMEOUT)")
 	fsFlags.DurationVar(&cfg.DisconnectGrace, "disconnect-grace", defDisconnect, "Dropped stream counts as idle only after this, Go duration, 0 = default 15s, <0 disables (env: LOCKIN_DISCONNECT_GRACE)")
 	fsFlags.DurationVar(&cfg.LongQuestionGrace, "long-question-grace", defLongQuestion, "Extra blur grace on numeric/short_answer while active, Go duration, 0 = default 60s, <0 disables (env: LOCKIN_LONG_QUESTION_GRACE)")
+	fsFlags.StringVar(&cfg.BackupDir, "backup-dir", envStr(getenv, "LOCKIN_BACKUP_DIR", ""), "Directory for database backups; default <db dir>/backups (env: LOCKIN_BACKUP_DIR)")
+	fsFlags.DurationVar(&cfg.BackupInterval, "backup-interval", defBackupInterval, "Periodic database backup interval, Go duration, 0 disables (env: LOCKIN_BACKUP_INTERVAL)")
+	fsFlags.IntVar(&cfg.BackupKeep, "backup-keep", defBackupKeep, "Periodic backups to retain (env: LOCKIN_BACKUP_KEEP)")
 
 	if err := fsFlags.Parse(args); err != nil {
 		return nil, err
@@ -267,6 +282,7 @@ func parseServeConfig(args []string, getenv func(string) string) (*serveConfig, 
 	cfg.DataDir = strings.TrimSpace(cfg.DataDir)
 	cfg.DBPath = strings.TrimSpace(cfg.DBPath)
 	cfg.UploadsDir = strings.TrimSpace(cfg.UploadsDir)
+	cfg.BackupDir = strings.TrimSpace(cfg.BackupDir)
 	cfg.RoomID = strings.TrimSpace(cfg.RoomID)
 	if cfg.RoomID == "" {
 		cfg.RoomID = "default"
@@ -325,6 +341,12 @@ func parseServeConfig(args []string, getenv func(string) string) (*serveConfig, 
 	}
 	if cfg.UploadsDir == "" {
 		return nil, errors.New("--uploads-dir must not be empty")
+	}
+	if cfg.BackupInterval < 0 {
+		return nil, fmt.Errorf("--backup-interval must be >= 0, got %s", cfg.BackupInterval)
+	}
+	if cfg.BackupKeep < 1 {
+		return nil, fmt.Errorf("--backup-keep must be >= 1, got %d", cfg.BackupKeep)
 	}
 	if cfg.Port < 1 || cfg.Port > 65535 {
 		return nil, fmt.Errorf("--port must be between 1 and 65535, got %d", cfg.Port)
@@ -439,11 +461,24 @@ func runServe(args []string) error {
 	}
 	libStore := &library.Store{RootDir: cfg.UploadsDir}
 
-	database, err := db.Open(cfg.DBPath)
+	backupDir := cfg.BackupDir
+	if backupDir == "" {
+		backupDir = db.DefaultBackupDir(cfg.DBPath)
+	}
+	database, err := db.OpenWithOptions(cfg.DBPath, db.Options{BackupDir: backupDir})
 	if err != nil {
 		return fmt.Errorf("open db: %w", err)
 	}
 	defer database.Close()
+	stopBackups := database.StartPeriodicBackups(db.BackupConfig{
+		Dir:      backupDir,
+		Interval: cfg.BackupInterval,
+		Keep:     cfg.BackupKeep,
+		Logf: func(format string, args ...any) {
+			fmt.Fprintf(os.Stderr, "lockin: "+format+"\n", args...)
+		},
+	})
+	defer stopBackups() // runs before database.Close
 
 	authMgr, err := auth.NewManager(database)
 	if err != nil {

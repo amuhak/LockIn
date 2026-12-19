@@ -40,6 +40,27 @@ docker compose up -d --build
 - **Host-side LLM Access:** `docker-compose.yml` maps `host.docker.internal:host-gateway`, so you can set `LOCKIN_LLM_URL=http://host.docker.internal:11434/v1` in `.env` to reach Ollama/llama.cpp/vLLM running on the host.
 - **Configuration Precedence:** Explicit CLI flags override `LOCKIN_*` environment variables, which override built-in defaults. Setting `--data-dir` / `LOCKIN_DATA_DIR` derives `<data-dir>/lockin.db` and `<data-dir>/uploads` unless `--db` / `LOCKIN_DB` or `--uploads-dir` / `LOCKIN_UPLOADS_DIR` is explicitly provided.
 
+### Backups, schema migrations & restore
+
+The schema is versioned with `PRAGMA user_version`; migrations run at startup, each in its own transaction. A database newer than the binary is refused untouched (`database is at schema version X but this binary only knows up to Y`), so rolling back the binary means restoring a backup.
+
+| Env / flag | Default | |
+| --- | --- | --- |
+| `LOCKIN_BACKUP_INTERVAL` / `--backup-interval` | `24h` | Periodic `VACUUM INTO` snapshot; `0` disables periodic backups (pre-migration backups still happen). |
+| `LOCKIN_BACKUP_DIR` / `--backup-dir` | `<db dir>/backups` (`/data/backups` in Docker) | Same volume as the DB, so also lost with it: copy it off-host for real disaster recovery. |
+| `LOCKIN_BACKUP_KEEP` / `--backup-keep` | `7` | Newest periodic backups kept. Pre-migration backups (`lockin-<UTC>-v<from>-pre-migrate.db`, taken before any pending migration; startup aborts if one fails) keep the newest 3 separately. |
+
+While a backup runs, other database queries wait (single connection).
+
+**Restore:** stop the container, copy a backup over `/data/lockin.db`, delete `/data/lockin.db-wal` and `/data/lockin.db-shm`, start it.
+
+```bash
+docker compose stop lockin
+docker compose run --rm --no-deps --entrypoint sh lockin -c \
+  'cp /data/backups/lockin-<stamp>-periodic.db /data/lockin.db && rm -f /data/lockin.db-wal /data/lockin.db-shm'
+docker compose start lockin
+```
+
 ---
 
 ## 3. Built-In LLM & Hybrid Mode
