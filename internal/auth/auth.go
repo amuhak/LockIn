@@ -10,12 +10,14 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"log"
 	"math/big"
 	"net/http"
 	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
+	"testing"
 	"time"
 	"unicode"
 	"unicode/utf8"
@@ -37,14 +39,32 @@ const (
 
 	roomTokenPrefix = "gr_live_"
 
-	// OWASP-recommended Argon2id parameters for new hashes. Each hash stores its own
-	// parameters, so hashes created with older settings (m=65536, p=2) still verify.
-	argon2Time    uint32 = 2
-	argon2Memory  uint32 = 19 * 1024
-	argon2Threads uint8  = 1
 	argon2KeyLen  uint32 = 32
 	argon2SaltLen        = 16
 )
+
+// Argon2id parameters for new hashes: 256 MiB, t=2, p=4 (~200 ms per hash; between
+// RFC 9106's 64 MiB and 2 GiB recommendations). Memory is only held while hashing:
+// the limiter returns it to the OS once hashing goes idle. Each hash stores its own
+// parameters, so older hashes still verify and are upgraded on the next login.
+const (
+	prodArgon2Time    uint32 = 2
+	prodArgon2Memory  uint32 = 256 * 1024
+	prodArgon2Threads uint8  = 4
+)
+
+var (
+	argon2Time    = prodArgon2Time
+	argon2Memory  = prodArgon2Memory
+	argon2Threads = prodArgon2Threads
+)
+
+func init() {
+	// Test binaries register many users (often under -race); use OWASP's minimum there.
+	if testing.Testing() {
+		argon2Time, argon2Memory, argon2Threads = 2, 19*1024, 1
+	}
+}
 
 var (
 	// ErrInvalidCookie indicates a missing, malformed, or tampered device cookie.
@@ -202,18 +222,29 @@ type argon2Params struct {
 	threads uint8
 }
 
-// HashPassword hashes password using Argon2id (16-byte salt, t=2, m=19456 KiB, p=1, keyLen=32)
-// and formats it as `$argon2id$v=19$m=19456,t=2,p=1$<b64salt>$<b64hash>`.
+// HashPassword hashes password using Argon2id with the current parameters (16-byte salt,
+// keyLen=32) and formats it as `$argon2id$v=19$m=<KiB>,t=<n>,p=<n>$<b64salt>$<b64hash>`.
 func HashPassword(password string) (string, error) {
+	return hashPasswordWith(password, argon2Params{memory: argon2Memory, time: argon2Time, threads: argon2Threads})
+}
+
+func hashPasswordWith(password string, p argon2Params) (string, error) {
 	salt := make([]byte, argon2SaltLen)
 	if _, err := rand.Read(salt); err != nil {
 		return "", fmt.Errorf("auth.HashPassword: rand: %w", err)
 	}
-	hash := argon2.IDKey([]byte(password), salt, argon2Time, argon2Memory, argon2Threads, argon2KeyLen)
+	hash := argon2.IDKey([]byte(password), salt, p.time, p.memory, p.threads, argon2KeyLen)
 	b64Salt := base64.RawStdEncoding.EncodeToString(salt)
 	b64Hash := base64.RawStdEncoding.EncodeToString(hash)
 	return fmt.Sprintf("$argon2id$v=%d$m=%d,t=%d,p=%d$%s$%s",
-		argon2.Version, argon2Memory, argon2Time, argon2Threads, b64Salt, b64Hash), nil
+		argon2.Version, p.memory, p.time, p.threads, b64Salt, b64Hash), nil
+}
+
+// needsRehash reports whether encodedHash was made with parameters other than the
+// current ones (so the next successful login should re-hash it).
+func needsRehash(encodedHash string) bool {
+	p, _, _, err := parseArgon2idHash(encodedHash)
+	return err == nil && (p.memory != argon2Memory || p.time != argon2Time || p.threads != argon2Threads)
 }
 
 // VerifyPassword verifies password against an encoded Argon2id PHC hash using constant-time comparison.
@@ -383,6 +414,18 @@ func (m *Manager) AuthenticatePassword(username, password string) (*db.User, err
 	}
 	if !known || err != nil || !ok {
 		return nil, ErrInvalidCredentials
+	}
+	if needsRehash(encoded) {
+		// Best effort: a busy limiter or a failed write just retries on the next login.
+		var fresh string
+		var hErr error
+		if m.hashLimit.do(func() { fresh, hErr = HashPassword(password) }) == nil && hErr == nil {
+			if uErr := m.db.UpdatePasswordHash(user.ID, encoded, fresh); uErr == nil {
+				user.PasswordHash = &fresh
+			} else {
+				log.Printf("lockin: upgrade password hash for %s: %v", user.ID, uErr)
+			}
+		}
 	}
 	return user, nil
 }
