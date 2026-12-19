@@ -1050,8 +1050,9 @@ func (d *DB) InsertQuestion(q *QuestionInput) (int64, error) {
 	}
 	for _, cid := range q.SourceChunkIDs {
 		if _, err := tx.Exec(`
-			INSERT OR IGNORE INTO question_sources (question_id, chunk_id)
-			SELECT ?, id FROM source_chunks WHERE id = ?`, id, cid); err != nil {
+			INSERT OR IGNORE INTO question_sources (question_id, source_id, chunk_id, heading, page_ref)
+			SELECT ?, source_id, id, COALESCE(heading, ''), COALESCE(page_ref, '')
+			FROM source_chunks WHERE id = ?`, id, cid); err != nil {
 			return 0, fmt.Errorf("db.InsertQuestion: link chunk: %w", err)
 		}
 	}
@@ -1073,10 +1074,9 @@ type BasedOnRef struct {
 // agent-pushed questions.
 func (d *DB) QuestionBasedOn(questionID int64, limit int) ([]BasedOnRef, error) {
 	rows, err := d.sql.Query(`
-		SELECT s.filename, COALESCE(c.heading, ''), COALESCE(c.page_ref, '')
+		SELECT s.filename, qs.heading, qs.page_ref
 		FROM question_sources qs
-		JOIN source_chunks c ON c.id = qs.chunk_id
-		JOIN sources s ON s.id = c.source_id
+		JOIN sources s ON s.id = qs.source_id
 		WHERE qs.question_id = (SELECT COALESCE(source_question_id, id) FROM questions WHERE id = ?)
 		ORDER BY qs.rowid`, questionID)
 	if err != nil {
@@ -1102,15 +1102,17 @@ func (d *DB) QuestionBasedOn(questionID int64, limit int) ([]BasedOnRef, error) 
 	return out, rows.Err()
 }
 
-// SourceUsageCounts returns, per source in roomID, the number of distinct questions that drew on
-// at least one of its chunks. Sources never used are absent.
+// SourceUsageCounts returns, per source in roomID, the number of distinct revealed questions that
+// drew on at least one of its chunks (buffered, flushed or still-active questions don't count).
+// Sources never used are absent.
 func (d *DB) SourceUsageCounts(roomID string) (map[string]int, error) {
 	rows, err := d.sql.Query(`
-		SELECT c.source_id, COUNT(DISTINCT qs.question_id)
+		SELECT qs.source_id, COUNT(DISTINCT qs.question_id)
 		FROM question_sources qs
-		JOIN source_chunks c ON c.id = qs.chunk_id
-		WHERE c.room_id = ?
-		GROUP BY c.source_id`, roomID)
+		JOIN sources s ON s.id = qs.source_id
+		JOIN questions q ON q.id = qs.question_id
+		WHERE s.room_id = ? AND q.status = 'revealed'
+		GROUP BY qs.source_id`, roomID)
 	if err != nil {
 		return nil, fmt.Errorf("db.SourceUsageCounts: %w", err)
 	}

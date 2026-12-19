@@ -82,7 +82,7 @@ func TestSourceListReportsUsage(t *testing.T) {
 	}
 	for _, title := range []string{"q1", "q2"} {
 		if _, err := srv.db.InsertQuestion(&db.QuestionInput{
-			RoomID: rm.roomID, QType: "single", Title: title, DedupSignature: title, PayloadJSON: `{}`,
+			RoomID: rm.roomID, Status: "revealed", QType: "single", Title: title, DedupSignature: title, PayloadJSON: `{}`,
 			SourceChunkIDs: []int64{chunks[0].ID},
 		}); err != nil {
 			t.Fatal(err)

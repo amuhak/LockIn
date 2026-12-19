@@ -152,13 +152,20 @@ CREATE TABLE IF NOT EXISTS questions (
     created_at         INTEGER NOT NULL
 );
 
--- Chunks that made it into a question's generation prompt (agent-pushed questions have none).
--- Deleting a source (hence its chunks) or the question drops the link.
+-- Passages that made it into a question's generation prompt (agent-pushed questions have none).
+-- heading/page_ref are a snapshot taken at generation time, so re-converting a source (which
+-- replaces its chunks; chunk_id goes NULL) keeps the label. Deleting the source or the question
+-- drops the row.
 CREATE TABLE IF NOT EXISTS question_sources (
     question_id   INTEGER NOT NULL REFERENCES questions(id) ON DELETE CASCADE,
-    chunk_id      INTEGER NOT NULL REFERENCES source_chunks(id) ON DELETE CASCADE,
-    PRIMARY KEY (question_id, chunk_id)
+    source_id     TEXT NOT NULL REFERENCES sources(id) ON DELETE CASCADE,
+    chunk_id      INTEGER REFERENCES source_chunks(id) ON DELETE SET NULL,
+    heading       TEXT NOT NULL DEFAULT '',
+    page_ref      TEXT NOT NULL DEFAULT '',
+    UNIQUE (question_id, chunk_id)
 );
+CREATE INDEX IF NOT EXISTS idx_question_sources_question ON question_sources(question_id);
+CREATE INDEX IF NOT EXISTS idx_question_sources_source ON question_sources(source_id);
 CREATE INDEX IF NOT EXISTS idx_question_sources_chunk ON question_sources(chunk_id);
 
 -- Spaced-Repetition Review Schedule (Leitner boxes over missed questions)

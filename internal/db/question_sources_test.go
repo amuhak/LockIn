@@ -23,7 +23,7 @@ func seedSourceWithChunks(t *testing.T, d *DB, id, name string, chunks []SourceC
 func insertLinkedQuestion(t *testing.T, d *DB, title string, chunkIDs []int64) int64 {
 	t.Helper()
 	id, err := d.InsertQuestion(&QuestionInput{
-		RoomID: "default", QType: "single", Title: title, DedupSignature: title,
+		RoomID: "default", Status: "revealed", QType: "single", Title: title, DedupSignature: title,
 		PayloadJSON: `{}`, SourceChunkIDs: chunkIDs,
 	})
 	if err != nil {
@@ -100,7 +100,7 @@ func TestQuestionSourcesLinksBasedOnAndUsage(t *testing.T) {
 		t.Fatalf("q2 only used the deleted source: %+v", rest)
 	}
 	var n int
-	if err := d.SQL().QueryRow(`SELECT COUNT(*) FROM question_sources WHERE chunk_id IN (SELECT id FROM source_chunks WHERE source_id = 's_notes')`).Scan(&n); err != nil || n != 0 {
+	if err := d.SQL().QueryRow(`SELECT COUNT(*) FROM question_sources WHERE source_id = 's_notes'`).Scan(&n); err != nil || n != 0 {
 		t.Fatalf("dangling links: %d %v", n, err)
 	}
 }
@@ -135,5 +135,43 @@ func TestReplayReportsOriginalsBasedOn(t *testing.T) {
 	}
 	if usage["s_notes"] != 1 {
 		t.Fatalf("usage = %d, want 1 (a replay is not a new use)", usage["s_notes"])
+	}
+}
+
+func TestBasedOnSurvivesReconversionAndCountsOnlyRevealed(t *testing.T) {
+	d := openTestDB(t)
+	if _, err := d.EnsureDefaultRoom("default", "R", "api", "h"); err != nil {
+		t.Fatal(err)
+	}
+	chunks := seedSourceWithChunks(t, d, "s_pdf", "ch3.pdf", []SourceChunkInput{
+		{PageRef: "p.4", Content: "text layer"},
+	})
+	seen := insertLinkedQuestion(t, d, "seen", []int64{chunks[0].ID})
+	if _, err := d.InsertQuestion(&QuestionInput{
+		RoomID: "default", Status: "buffered", QType: "single", Title: "queued", DedupSignature: "queued",
+		PayloadJSON: `{}`, SourceChunkIDs: []int64{chunks[0].ID},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Vision conversion finishing replaces every chunk of the source.
+	if err := d.ReplaceSourceContent("default", "s_pdf", SourceContent{
+		Markdown: "# Vision", Chunks: []SourceChunkInput{{Heading: "Vision", PageRef: "p.4", Content: "vision md"}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	got, err := d.QuestionBasedOn(seen, 3)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := []BasedOnRef{{SourceName: "ch3.pdf", Page: "p.4"}}; !reflect.DeepEqual(got, want) {
+		t.Fatalf("based_on after reconversion = %+v, want %+v", got, want)
+	}
+	usage, err := d.SourceUsageCounts("default")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if usage["s_pdf"] != 1 {
+		t.Fatalf("usage = %d, want 1 (survives reconversion; buffered question not counted)", usage["s_pdf"])
 	}
 }

@@ -53,7 +53,14 @@ func TestGeneratedQuestionPersistsSourceLinks(t *testing.T) {
 	if len(refs) != 1 || refs[0].SourceName != "notes.md" || refs[0].Heading != "Arithmetic" || refs[0].Page != "p.1" {
 		t.Fatalf("based_on = %+v", refs)
 	}
+	// Usage counts only questions someone has seen revealed.
+	if usage, _ := database.SourceUsageCounts("default"); usage["src_notes"] != 0 {
+		t.Fatalf("usage before reveal = %+v", usage)
+	}
+	if _, err := database.SQL().Exec(`UPDATE questions SET status = 'revealed'`); err != nil {
+		t.Fatal(err)
+	}
 	if usage, _ := database.SourceUsageCounts("default"); usage["src_notes"] != 1 {
-		t.Fatalf("usage = %+v", usage)
+		t.Fatalf("usage after reveal = %+v", usage)
 	}
 }
