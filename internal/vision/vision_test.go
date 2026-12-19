@@ -468,20 +468,16 @@ func TestConvertPagesByContentKeysOnImageBytes(t *testing.T) {
 
 func TestLooksPlaceholder(t *testing.T) {
 	bad := map[string]string{
-		"empty":                "",
-		"whitespace":           " \n\t ",
-		"only symbols":         "---\n***",
-		"literal dots display": "# Matrix\n\n$$...$$",
-		"ldots display":        "$$\n\\ldots\n$$",
-		"unicode ellipsis":     "Result: $$\u2026$$",
-		"inline dots":          "so $...$ holds",
-		"inline cdots":         "so $\\cdots$ holds",
-		"matrix of dots":       "$$\\begin{pmatrix} \\ldots & \\ldots \\\\ \\vdots & \\ddots \\end{pmatrix}$$",
-		"lone bracket dots":    "Row one\n[...]\nRow three",
-		"lone unicode dots":    "[\u2026]",
-		"content omitted":      "Content omitted for brevity",
-		"omitted note":         "(content omitted)",
-		"rest omitted":         "Text.\nRest of the page omitted",
+		"literal dots display":  "# Matrix\n\n$$...$$",
+		"ldots display":         "$$\n\\ldots\n$$",
+		"unicode ellipsis":      "Result: $$\u2026$$",
+		"inline matrix of dots": "so $\\begin{bmatrix}\\ldots & \\ldots\\end{bmatrix}$ holds",
+		"matrix of dots":        "$$\\begin{pmatrix} \\ldots & \\ldots \\\\ \\vdots & \\ddots \\end{pmatrix}$$",
+		"lone bracket dots":     "Row one\n[...]\nRow three",
+		"lone unicode dots":     "[\u2026]",
+		"content omitted":       "Content omitted for brevity",
+		"omitted note":          "(content omitted)",
+		"rest omitted":          "Text.\nRest of the page omitted",
 	}
 	for name, md := range bad {
 		if ok, why := LooksPlaceholder(md); !ok || why == "" {
@@ -498,6 +494,13 @@ func TestLooksPlaceholder(t *testing.T) {
 		"figure only":        "# Title\n\n*Figure: a graph of y = x^2*",
 		"code ellipsis":      "```py\nx = [1, ..., n]\n```",
 		"text with ellipsis": "Wait... what?",
+		"inline ldots":       "Let $x_1$, $x_2$, $\\ldots$, $x_n$ be reals.",
+		"inline cdots+ldots": "$\\cdots$ and $\\ldots$ are different",
+		"table cell cdots":   "| a | b |\n|---|---|\n| $\\cdots$ | 1 |",
+		"inline dots":        "so $...$ holds",
+		"empty page":         "",
+		"whitespace page":    " \n\t ",
+		"symbols only":       "---\n***",
 		"lone vdots":         "First line\n\n$\\vdots$\n\nLast line",
 		"minus and equals":   "Total production $-$ Total internal usage $=$ Total external demand",
 		"vdots matrix":       "$$\\begin{pmatrix} a \\\\ \\vdots \\\\ z \\end{pmatrix}$$",
@@ -558,23 +561,13 @@ func TestPlaceholderAfterRetryIsFlaggedAndNeverCached(t *testing.T) {
 	}
 }
 
-func TestEmptyReplyIsRetriedThenFlagged(t *testing.T) {
-	f := &fakeVision{reply: func(_ []int, call int) string {
-		if call == 2 {
-			return "# Late text"
-		}
-		return "  "
-	}}
+// A blank page or a logo slide legitimately transcribes to nothing: accepted, not retried.
+func TestEmptyReplyIsAcceptedWithoutRetry(t *testing.T) {
+	f := &fakeVision{reply: func([]int, int) string { return "  " }}
 	c := newConv(t, f, 5, 1, nil)
 	p, err := c.ConvertImageDetailed(context.Background(), "", "image/png", []byte("img-1"))
-	if err != nil || p.Markdown != "# Late text" || p.Flag != "" {
-		t.Fatalf("p=%+v err=%v", p, err)
-	}
-	f2 := &fakeVision{reply: func([]int, int) string { return "" }}
-	c2 := newConv(t, f2, 5, 1, nil)
-	p, err = c2.ConvertImageDetailed(context.Background(), "", "image/png", []byte("img-1"))
-	if err != nil || p.Flag != "empty" || len(f2.calls) != 2 {
-		t.Fatalf("p=%+v err=%v calls=%d", p, err, len(f2.calls))
+	if err != nil || p.Markdown != "" || p.Flag != "" || len(f.calls) != 1 {
+		t.Fatalf("p=%+v err=%v calls=%d, want one call and no flag", p, err, len(f.calls))
 	}
 }
 

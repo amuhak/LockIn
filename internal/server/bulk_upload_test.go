@@ -4,6 +4,7 @@ import (
 	"archive/zip"
 	"bytes"
 	"fmt"
+	"mime/multipart"
 	"net/http"
 	"strings"
 	"sync"
@@ -156,5 +157,83 @@ func TestZipUploadCapIs90MiB(t *testing.T) {
 	}
 	if status, _ := e.upload(t, "huge.zip", bytes.Repeat([]byte{'x'}, 91<<20), nil); status != http.StatusRequestEntityTooLarge {
 		t.Errorf("91 MiB zip = %d, want 413", status)
+	}
+}
+
+// The unpack slot is decided from the sanitized name, the one that dispatches: names that only
+// become ".zip" after sanitizing (trailing dots/spaces) must not skip it.
+func TestZipSlotCannotBeDodgedWithTrickyNames(t *testing.T) {
+	e := newZipEnv(t, false)
+	z := makeZip(t, zEntry{name: "a.md", data: []byte("# A\nslot dodge")})
+	for _, name := range []string{"x.zip.", "x.zip ", "x.zip..", " x.ZIP. "} {
+		for i := 0; i < cap(zipSlots); i++ {
+			zipSlots <- struct{}{}
+		}
+		resp, raw := doMultipartUpload(t, e.client, e.url, "file", name, z, nil)
+		for i := 0; i < cap(zipSlots); i++ {
+			<-zipSlots
+		}
+		if resp.StatusCode != http.StatusTooManyRequests {
+			t.Errorf("%q with all slots held = %d %s, want 429", name, resp.StatusCode, raw)
+		}
+	}
+	if srcs, _ := e.db.ListRoomSources(e.roomID); len(srcs) != 0 {
+		t.Fatalf("refused uploads ingested %d sources", len(srcs))
+	}
+	// With a free slot the same name works as a zip.
+	if resp, raw := doMultipartUpload(t, e.client, e.url, "file", "x.zip.", z, nil); resp.StatusCode != http.StatusCreated {
+		t.Errorf("x.zip. with a free slot = %d %s, want 201", resp.StatusCode, raw)
+	}
+}
+
+func postParts(t *testing.T, e *zipEnv, parts func(mw *multipart.Writer)) (int, string) {
+	t.Helper()
+	var body bytes.Buffer
+	mw := multipart.NewWriter(&body)
+	parts(mw)
+	_ = mw.Close()
+	req, _ := http.NewRequest("POST", e.url, &body)
+	req.Header.Set("Content-Type", mw.FormDataContentType())
+	resp, err := e.client.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	var raw bytes.Buffer
+	_, _ = raw.ReadFrom(resp.Body)
+	return resp.StatusCode, raw.String()
+}
+
+// Form fields may arrive before or after the file part.
+func TestUploadFieldsBeforeFile(t *testing.T) {
+	e := newZipEnv(t, false)
+	status, raw := postParts(t, e, func(mw *multipart.Writer) {
+		_ = mw.WriteField("tag", "practice_exam")
+		fw, _ := mw.CreateFormFile("file", "exam.md")
+		_, _ = fw.Write([]byte("# Exam\nfields first"))
+	})
+	if status != http.StatusCreated || !strings.Contains(raw, `"tag":"practice_exam"`) {
+		t.Fatalf("tag before file = %d %s", status, raw)
+	}
+	status, raw = postParts(t, e, func(mw *multipart.Writer) {
+		_ = mw.WriteField("tag", "bogus")
+		fw, _ := mw.CreateFormFile("file", "bad.md")
+		_, _ = fw.Write([]byte("# Bad\nwrong tag"))
+	})
+	if status != http.StatusBadRequest {
+		t.Fatalf("invalid tag before file = %d %s, want 400", status, raw)
+	}
+	status, raw = postParts(t, e, func(mw *multipart.Writer) {
+		_ = mw.WriteField("tag", "notes")
+	})
+	if status != http.StatusBadRequest || !strings.Contains(raw, "missing multipart file field") {
+		t.Fatalf("no file part = %d %s, want 400 missing file", status, raw)
+	}
+	status, raw = postParts(t, e, func(mw *multipart.Writer) {
+		fw, _ := mw.CreateFormFile("file", "empty.md")
+		_, _ = fw.Write(nil)
+	})
+	if status != http.StatusBadRequest || !strings.Contains(raw, "empty") {
+		t.Fatalf("empty file = %d %s, want 400 empty", status, raw)
 	}
 }

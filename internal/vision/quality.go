@@ -3,7 +3,6 @@ package vision
 import (
 	"regexp"
 	"strings"
-	"unicode"
 )
 
 // strictSuffix is appended to the prompt when a page's first transcription looked like a
@@ -37,20 +36,12 @@ func emptyMath(body string) bool {
 	return strings.TrimSpace(body) == ""
 }
 
-// LooksPlaceholder reports whether a transcription is empty or contains a placeholder where
-// content should be: empty/ellipsis-only math ($$...$$, $\ldots$, a matrix of only dots), a lone
-// [...] line, or an "omitted" note. The reason is empty when the page looks real.
+// LooksPlaceholder reports whether a transcription contains a placeholder where content should
+// be: a display block ($$...$$) or a matrix holding nothing but ellipses, a lone [...] line, or an
+// "omitted" note. An inline "$\ldots$" among other content is ordinary notation ("$x_1, \ldots,
+// x_n$"), and an empty page is not flagged: blank pages and logo slides are legitimately empty.
+// The reason is empty when the page looks real.
 func LooksPlaceholder(md string) (bool, string) {
-	hasContent := false
-	for _, r := range md {
-		if unicode.IsLetter(r) || unicode.IsDigit(r) {
-			hasContent = true
-			break
-		}
-	}
-	if !hasContent {
-		return true, "empty"
-	}
 	for _, m := range displayMathRe.FindAllStringSubmatch(md, -1) {
 		if emptyMath(m[1]) {
 			return true, "placeholder math block"
@@ -59,8 +50,8 @@ func LooksPlaceholder(md string) (bool, string) {
 	// Display math is blanked before the inline pass so its delimiters are not re-paired.
 	rest := displayMathRe.ReplaceAllString(md, " ")
 	for _, m := range inlineMathRe.FindAllStringSubmatch(rest, -1) {
-		if emptyMath(m[1]) {
-			return true, "placeholder inline math"
+		if strings.Contains(m[1], `\begin{`) && emptyMath(m[1]) {
+			return true, "placeholder matrix"
 		}
 	}
 	if bracketEllRe.MatchString(md) {
