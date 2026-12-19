@@ -37,15 +37,65 @@ func (h *Hub) notifyScoredLocked(qID int64, userIDs []string) {
 	go fn(roomID, qID, userIDs)
 }
 
-// NotesChanged tells clients that weak-spot notes changed (a diagnosis landed), so they refetch
-// their own. Safe to call from any goroutine.
-func (h *Hub) NotesChanged() {
+// ClarifyObserver is told, in its own goroutine, that userID posted an Ask Why / dispute
+// message on a revealed question. The engine uses it to re-run that learner's diagnosis once
+// with the thread.
+type ClarifyObserver func(roomID string, questionID int64, userID string)
+
+// SetClarifyObserver installs (or, with nil, removes) the Ask Why observer.
+func (h *Hub) SetClarifyObserver(fn ClarifyObserver) {
+	h.mu.Lock()
+	h.clarifyObs = fn
+	h.mu.Unlock()
+}
+
+func (h *Hub) notifyClarifyLocked(qID int64, userID string) {
+	fn := h.clarifyObs
+	if fn == nil || h.closed {
+		return
+	}
+	roomID := h.cfg.RoomID
+	go fn(roomID, qID, userID)
+}
+
+// bumpNotesRevLocked advances weak_rev for the given users (every member when none are given).
+func (h *Hub) bumpNotesRevLocked(userIDs ...string) {
+	if len(userIDs) == 0 {
+		for id := range h.players {
+			h.notesRev[id]++
+		}
+		return
+	}
+	for _, id := range userIDs {
+		h.notesRev[id]++
+	}
+}
+
+// withdrawRegradedNotesLocked hides notes diagnosed from answers that a regrade made correct: a note
+// about a mistake the learner no longer made would mislead the question writer.
+func (h *Hub) withdrawRegradedNotesLocked(qID int64, scores map[string]float64) {
+	var changed []string
+	for uid, sc := range scores {
+		if sc >= db.DiagnosisMaxScore {
+			if err := h.db.WithdrawQuestionNotes(h.cfg.RoomID, uid, qID); err == nil {
+				changed = append(changed, uid)
+			}
+		}
+	}
+	if len(changed) > 0 {
+		h.bumpNotesRevLocked(changed...)
+	}
+}
+
+// NotesChanged tells clients that the given users' weak-spot notes changed (a diagnosis
+// landed), so those clients refetch their own. Safe to call from any goroutine.
+func (h *Hub) NotesChanged(userIDs ...string) {
 	h.mu.Lock()
 	if h.closed {
 		h.mu.Unlock()
 		return
 	}
-	h.notesRev++
+	h.bumpNotesRevLocked(userIDs...)
 	msgs := h.buildPerClientStateLocked()
 	h.mu.Unlock()
 	deliverSSE(msgs)
@@ -151,7 +201,7 @@ func (h *Hub) DismissWeakSpot(userID string, noteID int64) error {
 		}
 		return err
 	}
-	h.NotesChanged()
+	h.NotesChanged(userID)
 	return nil
 }
 
@@ -195,7 +245,7 @@ func (h *Hub) AddMisconception(in MisconceptionInput) (db.AddNoteResult, *db.Mis
 		return "", nil, err
 	}
 	if res == db.NoteAdded || res == db.NoteDuplicate {
-		h.NotesChanged()
+		h.NotesChanged(uid)
 		return res, &row, nil
 	}
 	return res, nil, nil

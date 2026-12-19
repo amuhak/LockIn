@@ -236,6 +236,8 @@ CREATE TABLE IF NOT EXISTS misconception_notes (
 CREATE TABLE IF NOT EXISTS diagnosis_log (
     question_id   INTEGER NOT NULL REFERENCES questions(id) ON DELETE CASCADE,
     user_id       TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    calls         INTEGER NOT NULL DEFAULT 1,  -- LLM diagnosis calls spent (capped per question)
+    rediagnosed   INTEGER NOT NULL DEFAULT 0,  -- 1 once a late Ask Why re-ran the diagnosis
     created_at    INTEGER NOT NULL,
     PRIMARY KEY (question_id, user_id)
 );

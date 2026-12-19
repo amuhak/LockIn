@@ -42,7 +42,8 @@ type Text struct {
 
 // PlayerProfile is one targeted learner's weakness data on the targeted skill.
 type PlayerProfile struct {
-	UserID         string  `json:"user_id"`
+	UserID string `json:"user_id"`
+	// DisplayName is the learner's name, sanitized and wrapped as untrusted text.
 	DisplayName    string  `json:"display_name"`
 	Mastery        float64 `json:"mastery"`
 	Attempts       int     `json:"attempts"`
@@ -55,7 +56,7 @@ type LearnerProfile struct {
 	SkillKey  string          `json:"skill_key"`
 	SkillName string          `json:"skill_name,omitempty"`
 	Kind      string          `json:"kind"`
-	Reason    string          `json:"reason"` // "shared weak spot", "drilling <name>", or the policy name
+	Reason    string          `json:"reason"` // fixed text: "shared weak spot", "drilling one learner", or a policy name
 	Players   []PlayerProfile `json:"players"`
 
 	// retrieval holds the raw note and missed-stem text used to rank source chunks.
@@ -87,7 +88,7 @@ func (p *LearnerProfile) Empty() bool {
 // Build assembles the profile for rec. The targeted learners are rec.TargetUserIDs, else
 // rec.TargetUserID, else the active players. names maps user IDs to display names.
 func Build(d *db.DB, roomID string, rec mastery.TargetRecommendation, active []string, names map[string]string, rows []db.MasteryRow) (*LearnerProfile, error) {
-	users := targetUsers(rec, active)
+	users := targetUsers(rec, active, rows)
 	kind := KindGroup
 	switch {
 	case len(rec.TargetUserIDs) > 1:
@@ -132,7 +133,7 @@ func Build(d *db.DB, roomID string, rec mastery.TargetRecommendation, active []s
 		if name == "" {
 			name = "learner"
 		}
-		pp := PlayerProfile{UserID: uid, DisplayName: name, Mastery: 0.30}
+		pp := PlayerProfile{UserID: uid, DisplayName: agent.WrapUntrusted("learner_name", name), Mastery: 0.30}
 		if st, ok := state[uid]; ok {
 			pp.Mastery, pp.Attempts = st.Mastery, st.Attempts
 		}
@@ -172,7 +173,9 @@ func Build(d *db.DB, roomID string, rec mastery.TargetRecommendation, active []s
 	return prof, nil
 }
 
-func targetUsers(rec mastery.TargetRecommendation, active []string) []string {
+// targetUsers lists the learners a profile covers. When there are more than maxPlayers the
+// weakest on the skill are kept (lowest mastery, unseen last), not an arbitrary prefix.
+func targetUsers(rec mastery.TargetRecommendation, active []string, rows []db.MasteryRow) []string {
 	var users []string
 	switch {
 	case len(rec.TargetUserIDs) > 0:
@@ -182,10 +185,27 @@ func targetUsers(rec mastery.TargetRecommendation, active []string) []string {
 	default:
 		users = append(users, active...)
 	}
-	sort.Strings(users)
+	m := make(map[string]float64)
+	for _, r := range rows {
+		if r.SkillKey == rec.SkillKey && r.Attempts > 0 {
+			m[r.UserID] = r.Mastery
+		}
+	}
+	sort.SliceStable(users, func(i, j int) bool {
+		mi, oki := m[users[i]]
+		mj, okj := m[users[j]]
+		if oki != okj {
+			return oki // learners with evidence first
+		}
+		if mi != mj {
+			return mi < mj
+		}
+		return users[i] < users[j]
+	})
 	if len(users) > maxPlayers {
 		users = users[:maxPlayers]
 	}
+	sort.Strings(users) // stable presentation order
 	return users
 }
 
@@ -207,7 +227,7 @@ func (p *LearnerProfile) PromptSection() string {
 	}
 	for _, pl := range p.Players {
 		fmt.Fprintf(&b, "Learner %s: mastery %.2f over %d attempts on this skill\n",
-			agent.WrapUntrusted("learner_name", pl.DisplayName), pl.Mastery, pl.Attempts)
+			pl.DisplayName, pl.Mastery, pl.Attempts)
 		if len(pl.Misconceptions) > 0 {
 			b.WriteString("Active misconceptions:\n")
 			for _, n := range pl.Misconceptions {

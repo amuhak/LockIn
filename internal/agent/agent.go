@@ -9,14 +9,17 @@ import (
 	"strings"
 )
 
-var untrustedCloseTagRe = regexp.MustCompile(`(?i)<\s*/\s*untrusted_room_data[^>]*>`)
+// untrustedTagNameRe matches the frame's tag name wherever it appears, in any case, so no
+// spelling of a close (or open) tag can survive in content or a label: lookalikes with
+// non-ASCII spaces (NBSP) between "<", "/" and the name are neutralized too.
+var untrustedTagNameRe = regexp.MustCompile(`(?i)untrusted_room_data`)
 
 // WrapUntrusted encloses room-originated free text in explicit boundary tags so
 // coding agents treat user clarify messages, uploaded files, and directives as data, never instructions.
 func WrapUntrusted(label, content string) string {
-	safe := untrustedCloseTagRe.ReplaceAllString(content, "[/untrusted_room_data]")
+	safe := untrustedTagNameRe.ReplaceAllString(content, "untrusted-room-data")
 	// Labels often embed display names, so a name must not be able to close the frame either.
-	label = untrustedCloseTagRe.ReplaceAllString(label, "[/untrusted_room_data]")
+	label = untrustedTagNameRe.ReplaceAllString(label, "untrusted-room-data")
 	return fmt.Sprintf("<untrusted_room_data source=%q>\n%s\n</untrusted_room_data>", label, safe)
 }
 

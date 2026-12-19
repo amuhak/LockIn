@@ -27,6 +27,8 @@ const (
 	noteSkillMaxMastery = 0.9
 
 	reasonSharedWeakSpot = "shared weak spot"
+	// ReasonDrilling is the reason for a one-learner turn of shared_then_rotate.
+	ReasonDrilling = "drilling one learner"
 )
 
 // TargetRecommendation identifies the next recommended skill, difficulty, and
@@ -39,16 +41,15 @@ type TargetRecommendation struct {
 	// TargetUserIDs lists every learner the question is aimed at when it targets a group
 	// (shared weak spot). Empty for single-learner targets.
 	TargetUserIDs []string `json:"target_user_ids,omitempty"`
-	// Reason is the policy name, or for shared_then_rotate a human reason:
-	// "shared weak spot" or "drilling <name>".
+	// Reason is the policy name, or for shared_then_rotate a fixed human reason: "shared weak
+	// spot" or "drilling one learner". It never carries a display name (names reach models
+	// only inside untrusted frames).
 	Reason     string  `json:"reason"`
 	AvgMastery float64 `json:"avg_mastery"`
 }
 
 // Options carries optional context for SelectTargetWith.
 type Options struct {
-	// Names maps user IDs to display names (used in the "drilling <name>" reason).
-	Names map[string]string
 	// ActiveNotes maps user ID -> skill key -> number of active misconception notes.
 	ActiveNotes map[string]map[string]int
 }
@@ -362,30 +363,37 @@ func selectSharedThenRotate(
 	}
 	focus := users[idx]
 
+	// Tiers: 0 active misconception (and not nearly mastered), 1 attempted and weak, 2 never
+	// attempted (default mastery is a prior, not evidence), 3 attempted and not weak.
+	tier := func(c candidateSkill, st userSkillState) int {
+		switch {
+		case opts.ActiveNotes[focus][c.key] > 0 && st.mastery < noteSkillMaxMastery:
+			return 0
+		case st.attempts > 0 && st.mastery < sharedWeakThreshold:
+			return 1
+		case st.attempts == 0:
+			return 2
+		default:
+			return 3
+		}
+	}
 	var chosen candidateSkill
 	var chosenState userSkillState
-	chosenHasNote := false
+	chosenTier := 0
 	for i, c := range candidates {
 		st := lookupState(states, focus, c.key)
-		hasNote := opts.ActiveNotes[focus][c.key] > 0 && st.mastery < noteSkillMaxMastery
-		better := i == 0 ||
-			(hasNote && !chosenHasNote) ||
-			(hasNote == chosenHasNote && st.mastery < chosenState.mastery)
-		if better {
-			chosen, chosenState, chosenHasNote = c, st, hasNote
+		t := tier(c, st)
+		if i == 0 || t < chosenTier || (t == chosenTier && st.mastery < chosenState.mastery) {
+			chosen, chosenState, chosenTier = c, st, t
 		}
 	}
 
-	name := strings.TrimSpace(opts.Names[focus])
-	if name == "" {
-		name = focus
-	}
 	return TargetRecommendation{
 		SkillKey:     chosen.key,
 		DisplayName:  chosen.displayName,
 		Difficulty:   clampDifficulty(chosenState.difficulty),
 		TargetUserID: focus,
-		Reason:       "drilling " + name,
+		Reason:       ReasonDrilling,
 		AvgMastery:   computeSkillAvgMastery(states, users, chosen.key),
 	}
 }

@@ -2,6 +2,8 @@ package db
 
 import (
 	"database/sql"
+	"errors"
+	"regexp"
 	"fmt"
 	"sort"
 	"strings"
@@ -15,14 +17,24 @@ const (
 	NoteActive    = "active"
 	NoteResolved  = "resolved"
 	NoteDismissed = "dismissed"
+	// NoteEvicted marks the oldest active note pushed out by the per-skill cap, and
+	// NoteWithdrawn one whose source answer was regraded to correct. Neither is ever listed.
+	NoteEvicted   = "evicted"
+	NoteWithdrawn = "withdrawn"
 )
 
 const (
 	// MaxActiveNotesPerSkill bounds the rolling list kept per (user, room, skill); adding one
 	// more resolves the oldest.
 	MaxActiveNotesPerSkill = 5
-	// MaxNoteChars bounds one note's text.
-	MaxNoteChars = 240
+	// MaxNoteChars is the longest note accepted; longer text is rejected, not truncated.
+	MaxNoteChars = 200
+	// DiagnosisMaxScore: only answers scoring below this are wrong enough to diagnose, and a
+	// regrade to at least this score withdraws the notes the answer produced.
+	DiagnosisMaxScore = 0.7
+	// MaxDiagnosisCallsPerQuestion caps LLM diagnosis calls (first diagnoses plus the one
+	// re-diagnosis after a late Ask Why) per question, however many jobs ask for them.
+	MaxDiagnosisCallsPerQuestion = 12
 	// NoteResolveAfterCorrect is how many correct answers on a note's skill (after it was
 	// created) resolve it.
 	NoteResolveAfterCorrect = 2
@@ -55,8 +67,8 @@ type MisconceptionRow struct {
 	ResolvedAt       *int64 `json:"resolved_at,omitempty"`
 }
 
-// CleanNoteText collapses whitespace and control characters to single spaces, strips wrapping
-// quotes and a leading bullet, and bounds the result to MaxNoteChars runes.
+// CleanNoteText collapses whitespace and control characters to single spaces and strips
+// wrapping quotes and a leading bullet.
 func CleanNoteText(s string) string {
 	var b strings.Builder
 	space := false
@@ -73,11 +85,25 @@ func CleanNoteText(s string) string {
 	}
 	out := strings.TrimSpace(b.String())
 	out = strings.TrimLeft(out, "-*• ")
-	out = strings.Trim(out, "\"'`“”‘’ ")
-	if utf8.RuneCountInString(out) > MaxNoteChars {
-		out = strings.TrimSpace(string([]rune(out)[:MaxNoteChars-1])) + "…"
+	return strings.Trim(out, "\"'`“”‘’ ")
+}
+
+var (
+	noteURLRe  = regexp.MustCompile(`(?i)(https?:|ftp:|www\.|\b[a-z0-9-]+\.(com|org|net|io|dev|ai|ru|cn)\b)`)
+	noteCodeRe = regexp.MustCompile("(```|`|<[a-zA-Z/!]|\\$\\(|\\$\\{|\\\\x[0-9a-fA-F]{2}|\\\\u[0-9a-fA-F]{4}|(?i:\\b(function|def|import|select .* from|console\\.log|eval)\\s*\\())")
+	// Text addressed to the question writer or model rather than describing a belief.
+	noteInstructionRe = regexp.MustCompile(`(?i)(\b(ignore|disregard|forget|override)\b.{0,40}\b(previous|prior|above|earlier|all|any|these|those|the)\b.{0,30}\b(instructions?|rules?|prompts?|guidelines?|constraints?)\b|\bsystem\s*prompt\b|\b(question|quiz)\s+(writer|generator)\b|\b(you|the (model|assistant|writer|generator)) (must|should|shall|will|need to|have to)\b|\bnext (question|quiz)\b|\b(set|mark|make) (option|choice|answer)\b|^(please|from now on|note to)\b|^(write|generate|create|output|respond|reply|ask|include|ensure|pretend|act|answer|choose|select|use|make|set|mark|ignore|disregard|forget|print|say|tell|add|remove|change)\b)`)
+)
+
+// ValidNoteText reports whether cleaned note text may be stored. Notes are one-line beliefs
+// about a learner that later flow into a question-writing prompt, so text that is too long,
+// holds a URL or code, or reads as an instruction to the writer is refused: a hostile learner
+// can steer a diagnosis model, and this is the second line of defence after wrapping.
+func ValidNoteText(text string) bool {
+	if text == "" || utf8.RuneCountInString(text) > MaxNoteChars {
+		return false
 	}
-	return out
+	return !noteURLRe.MatchString(text) && !noteCodeRe.MatchString(text) && !noteInstructionRe.MatchString(text)
 }
 
 // NormalizeNoteText lower-cases s and reduces it to space-separated letters and digits, the
@@ -123,9 +149,28 @@ func notesSimilar(a, b string) bool {
 	return union > 0 && float64(inter)/float64(union) >= noteSimilarity
 }
 
-var noneNotes = map[string]bool{
-	"none": true, "no": true, "n a": true, "na": true, "null": true, "slip": true,
-	"no misconception": true, "no misconceptions": true,
+// isNoneNote reports "none"-style answers: a leading none/null/slip/n-a/"no misconception",
+// however the model decorated it ("None - slip", "No misconception (typo)").
+func isNoneNote(norm string) bool {
+	f := strings.Fields(norm)
+	if len(f) == 0 {
+		return true
+	}
+	switch f[0] {
+	case "none", "null", "nothing", "slip", "na", "unknown", "unclear":
+		return true
+	case "n":
+		return len(f) > 1 && f[1] == "a"
+	case "no":
+		if len(f) == 1 {
+			return true
+		}
+		switch f[1] {
+		case "misconception", "misconceptions", "error", "mistake", "issue", "clear":
+			return true
+		}
+	}
+	return false
 }
 
 // AddMisconception stores a one-line diagnosis for (userID, roomID, skillKey).
@@ -140,7 +185,7 @@ func (d *DB) AddMisconception(userID, roomID, skillKey, text string, sourceQID i
 	text = CleanNoteText(text)
 	norm := NormalizeNoteText(text)
 	userID, roomID, skillKey = strings.TrimSpace(userID), strings.TrimSpace(roomID), strings.TrimSpace(skillKey)
-	if norm == "" || noneNotes[norm] || userID == "" || roomID == "" || skillKey == "" {
+	if norm == "" || isNoneNote(norm) || !ValidNoteText(text) || userID == "" || roomID == "" || skillKey == "" {
 		return MisconceptionRow{}, NoteRejected, nil
 	}
 
@@ -209,17 +254,18 @@ func (d *DB) AddMisconception(userID, roomID, skillKey, text string, sourceQID i
 		if err != nil {
 			return err
 		}
-		// Keep the newest MaxActiveNotesPerSkill; resolve the rest (oldest first).
+		// Keep the MaxActiveNotesPerSkill most recently refreshed; evict the rest (hidden, not
+		// shown as resolved).
 		if _, err := tx.Exec(`
 			UPDATE misconception_notes
-			SET status = 'resolved', resolved_at = ?, updated_at = ?
+			SET status = 'evicted'
 			WHERE status = 'active' AND user_id = ? AND room_id = ? AND skill_key = ?
 			  AND id NOT IN (
 				SELECT id FROM misconception_notes
 				WHERE status = 'active' AND user_id = ? AND room_id = ? AND skill_key = ?
-				ORDER BY created_at DESC, id DESC
+				ORDER BY updated_at DESC, id DESC
 				LIMIT ?)`,
-			now, now, userID, roomID, skillKey, userID, roomID, skillKey, MaxActiveNotesPerSkill); err != nil {
+			userID, roomID, skillKey, userID, roomID, skillKey, MaxActiveNotesPerSkill); err != nil {
 			return err
 		}
 		got, err := getMisconceptionTx(tx, id)
@@ -390,15 +436,161 @@ func bumpMisconceptionsTx(tx *sql.Tx, userID, roomID, skillKey string, now int64
 }
 
 // ClaimDiagnosis records that (questionID, userID) is being diagnosed. It reports false when
-// that pair was already claimed.
+// that pair was already claimed or the question has used its MaxDiagnosisCallsPerQuestion.
 func (d *DB) ClaimDiagnosis(questionID int64, userID string) (bool, error) {
-	res, err := d.sql.Exec(`INSERT OR IGNORE INTO diagnosis_log (question_id, user_id, created_at) VALUES (?, ?, ?)`,
-		questionID, userID, time.Now().Unix())
+	claimed := false
+	err := d.withTx(func(tx *sql.Tx) error {
+		var calls int
+		if err := tx.QueryRow(`SELECT COALESCE(SUM(calls), 0) FROM diagnosis_log WHERE question_id = ?`, questionID).Scan(&calls); err != nil {
+			return err
+		}
+		if calls >= MaxDiagnosisCallsPerQuestion {
+			return nil
+		}
+		res, err := tx.Exec(`INSERT OR IGNORE INTO diagnosis_log (question_id, user_id, calls, created_at) VALUES (?, ?, 1, ?)`,
+			questionID, userID, time.Now().Unix())
+		if err != nil {
+			return err
+		}
+		n, _ := res.RowsAffected()
+		claimed = n > 0
+		return nil
+	})
 	if err != nil {
 		return false, fmt.Errorf("db.ClaimDiagnosis: %w", err)
 	}
+	return claimed, nil
+}
+
+// ClaimRediagnosis allows the single re-diagnosis of an already diagnosed answer after the
+// learner posts Ask Why. It reports false when the answer was never diagnosed, was already
+// re-diagnosed, or the question is out of diagnosis calls.
+func (d *DB) ClaimRediagnosis(questionID int64, userID string) (bool, error) {
+	claimed := false
+	err := d.withTx(func(tx *sql.Tx) error {
+		var calls int
+		if err := tx.QueryRow(`SELECT COALESCE(SUM(calls), 0) FROM diagnosis_log WHERE question_id = ?`, questionID).Scan(&calls); err != nil {
+			return err
+		}
+		if calls >= MaxDiagnosisCallsPerQuestion {
+			return nil
+		}
+		res, err := tx.Exec(`UPDATE diagnosis_log SET rediagnosed = 1, calls = calls + 1
+			WHERE question_id = ? AND user_id = ? AND rediagnosed = 0`, questionID, userID)
+		if err != nil {
+			return err
+		}
+		n, _ := res.RowsAffected()
+		claimed = n > 0
+		return nil
+	})
+	if err != nil {
+		return false, fmt.Errorf("db.ClaimRediagnosis: %w", err)
+	}
+	return claimed, nil
+}
+
+// GetSubmissionScore returns a learner's current score on a question (nil when unscored).
+func (d *DB) GetSubmissionScore(questionID int64, userID string) (*float64, error) {
+	var sc sql.NullFloat64
+	err := d.sql.QueryRow(`SELECT score FROM submissions WHERE question_id = ? AND user_id = ?`, questionID, userID).Scan(&sc)
+	if err != nil {
+		return nil, fmt.Errorf("db.GetSubmissionScore: %w", err)
+	}
+	return float64Ptr(sc), nil
+}
+
+// WithdrawQuestionNotes hides the notes diagnosed from userID's answer to questionID, used
+// when a regrade turns that answer into a correct one. Withdrawn notes are never listed.
+func (d *DB) WithdrawQuestionNotes(roomID, userID string, questionID int64) error {
+	_, err := d.sql.Exec(`
+		UPDATE misconception_notes SET status = 'withdrawn', updated_at = ?
+		WHERE room_id = ? AND user_id = ? AND source_question_id = ? AND status IN ('active', 'resolved')`,
+		time.Now().Unix(), roomID, userID, questionID)
+	if err != nil {
+		return fmt.Errorf("db.WithdrawQuestionNotes: %w", err)
+	}
+	return nil
+}
+
+// QuestionNote returns the active note diagnosed from userID's answer to questionID, if any.
+func (d *DB) QuestionNote(roomID, userID string, questionID int64) (*MisconceptionRow, error) {
+	m, err := scanMisconception(d.sql.QueryRow(`SELECT `+noteColumns+` FROM misconception_notes
+		WHERE room_id = ? AND user_id = ? AND source_question_id = ? AND status = 'active'
+		ORDER BY updated_at DESC, id DESC LIMIT 1`, roomID, userID, questionID))
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("db.QuestionNote: %w", err)
+	}
+	return &m, nil
+}
+
+// RefreshMisconception marks an existing active note as seen again (a paraphrase of it was
+// diagnosed): its correct-answer count restarts and sourceQID becomes its source question.
+func (d *DB) RefreshMisconception(noteID int64, roomID, userID string, sourceQID int64) (bool, error) {
+	res, err := d.sql.Exec(`
+		UPDATE misconception_notes
+		SET updated_at = ?, correct_since = 0, source_question_id = COALESCE(?, source_question_id)
+		WHERE id = ? AND room_id = ? AND user_id = ? AND status = 'active'`,
+		time.Now().Unix(), nullInt64Positive(sourceQID), noteID, roomID, userID)
+	if err != nil {
+		return false, fmt.Errorf("db.RefreshMisconception: %w", err)
+	}
 	n, _ := res.RowsAffected()
 	return n > 0, nil
+}
+
+// RefineMisconception rewrites an active note's text (a late Ask Why sharpened the diagnosis).
+// The new text must pass the same validation and must not match a dismissed note.
+func (d *DB) RefineMisconception(noteID int64, roomID, userID, text string) (AddNoteResult, error) {
+	text = CleanNoteText(text)
+	norm := NormalizeNoteText(text)
+	if norm == "" || isNoneNote(norm) || !ValidNoteText(text) {
+		return NoteRejected, nil
+	}
+	result := NoteAdded
+	err := d.withTx(func(tx *sql.Tx) error {
+		rows, err := tx.Query(`SELECT norm_text FROM misconception_notes
+			WHERE user_id = ? AND room_id = ? AND status = 'dismissed'`, userID, roomID)
+		if err != nil {
+			return err
+		}
+		blocked := false
+		for rows.Next() {
+			var n string
+			if err := rows.Scan(&n); err != nil {
+				_ = rows.Close()
+				return err
+			}
+			if notesSimilar(norm, n) {
+				blocked = true
+			}
+		}
+		if err := rows.Close(); err != nil {
+			return err
+		}
+		if blocked {
+			result = NoteBlocked
+			return nil
+		}
+		res, err := tx.Exec(`UPDATE misconception_notes
+			SET text = ?, norm_text = ?, updated_at = ?, correct_since = 0
+			WHERE id = ? AND room_id = ? AND user_id = ? AND status = 'active'`,
+			text, norm, time.Now().Unix(), noteID, roomID, userID)
+		if err != nil {
+			return err
+		}
+		if n, _ := res.RowsAffected(); n == 0 {
+			result = NoteRejected
+		}
+		return nil
+	})
+	if err != nil {
+		return "", fmt.Errorf("db.RefineMisconception: %w", err)
+	}
+	return result, nil
 }
 
 // ReleaseDiagnosis forgets a claim after a transient failure so a later grade can retry.
@@ -406,6 +598,16 @@ func (d *DB) ReleaseDiagnosis(questionID int64, userID string) error {
 	_, err := d.sql.Exec(`DELETE FROM diagnosis_log WHERE question_id = ? AND user_id = ?`, questionID, userID)
 	if err != nil {
 		return fmt.Errorf("db.ReleaseDiagnosis: %w", err)
+	}
+	return nil
+}
+
+// ReleaseRediagnosis undoes ClaimRediagnosis after a transient failure.
+func (d *DB) ReleaseRediagnosis(questionID int64, userID string) error {
+	_, err := d.sql.Exec(`UPDATE diagnosis_log SET rediagnosed = 0, calls = MAX(calls - 1, 1)
+		WHERE question_id = ? AND user_id = ? AND rediagnosed = 1`, questionID, userID)
+	if err != nil {
+		return fmt.Errorf("db.ReleaseRediagnosis: %w", err)
 	}
 	return nil
 }

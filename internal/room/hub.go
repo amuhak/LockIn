@@ -208,8 +208,9 @@ type PublicRoomState struct {
 	LastAgentHeartbeat int64 `json:"last_agent_heartbeat,omitempty"`
 	ClarifyStreaming   bool  `json:"clarify_streaming"`
 	SelfGradeRequired  bool  `json:"self_grade_required,omitempty"`
-	// WeakRev changes whenever any learner's weak-spot notes may have changed (a diagnosis
-	// landed, a note resolved or was dismissed); clients refetch their own notes then.
+	// WeakRev changes whenever this caller's weak-spot notes may have changed (a diagnosis
+	// landed, a note resolved or was dismissed); the client refetches its own notes then. It is
+	// per user (personal state only), so it reveals nothing about other members' notes.
 	WeakRev int64     `json:"weak_rev"`
 	Me      *UserView `json:"me,omitempty"`
 	// Per-caller capabilities (mirroring the server-side checks) so the UI never offers
@@ -531,7 +532,8 @@ type Hub struct {
 	closed             bool
 
 	scoredObs ScoredObserver // told after learners are scored (see SetScoredObserver)
-	notesRev  int64          // bumped when weak-spot notes change; rides on the state as weak_rev
+	clarifyObs ClarifyObserver // told when a learner posts Ask Why (see SetClarifyObserver)
+	notesRev   map[string]int64 // per user; bumped when that user's weak-spot notes change (weak_rev)
 
 	// Unanswered Ask Why messages on the current question (message ID -> posted at), and the
 	// highest such ID already handed to the brain via a clarify_request.
@@ -622,6 +624,7 @@ func NewHub(database *db.DB, cfg Config) (*Hub, error) {
 		now:      nowFn,
 		room:     r,
 		players:  make(map[string]*playerRuntime),
+		notesRev: make(map[string]int64),
 		dirEdits: make(map[string][]time.Time),
 		sseSubs:  make(map[*SSEClient]struct{}),
 		waiters:  make(map[chan struct{}]struct{}),
@@ -1859,7 +1862,7 @@ func (h *Hub) finalizeRevealLocked(qID int64) error {
 	}
 
 	h.dbCacheValid = false
-	h.notesRev++
+	h.bumpNotesRevLocked() // a reveal can resolve any answerer's notes
 	h.notifyScoredLocked(qID, nil)
 	h.notifyWaitersLocked()
 	return nil
@@ -1933,6 +1936,7 @@ func (h *Hub) SubmitGrades(qID int64, grades []GradeSubmissionInput) error {
 				h.mu.Unlock()
 				return err
 			}
+			h.withdrawRegradedNotesLocked(qID, map[string]float64{uid: g.Score})
 		} else {
 			missNote := ""
 			if g.Score < 1.0 {
@@ -1954,11 +1958,11 @@ func (h *Hub) SubmitGrades(qID int64, grades []GradeSubmissionInput) error {
 		}
 	} else {
 		h.dbCacheValid = false
-		h.notesRev++
 		graded := make([]string, 0, len(grades))
 		for _, g := range grades {
 			graded = append(graded, strings.TrimSpace(g.UserID))
 		}
+		h.bumpNotesRevLocked(graded...)
 		h.notifyScoredLocked(qID, graded)
 		h.notifyWaitersLocked()
 	}
@@ -2066,7 +2070,7 @@ func (h *Hub) SubmitSelfGrade(userID string, qID int64, score float64) error {
 	h.updateReviewScheduleLocked(targetQID, seq, qRow.IsSpacedReplay, qRow.SourceQuestionID, normScore)
 
 	h.dbCacheValid = false
-	h.notesRev++
+	h.bumpNotesRevLocked(userID)
 	h.notifyScoredLocked(targetQID, []string{userID})
 	msgs := h.buildPerClientStateLocked()
 	h.mu.Unlock()
@@ -2458,6 +2462,7 @@ func (h *Hub) PostClarify(userID string, qID int64, content string, isDispute bo
 	}
 	h.dbCacheValid = false
 	h.notifyWaitersLocked()
+	h.notifyClarifyLocked(targetQID, userID)
 
 	clarifyList, _ := h.db.ListClarifyMessages(targetQID)
 	clarifyPayload, _ := json.Marshal(map[string]any{
@@ -3032,6 +3037,15 @@ func (h *Hub) applyRegradeScoresLocked(oldRow, row *db.QuestionRow, qType string
 		}
 	}
 
+	if regraded {
+		newScores := make(map[string]float64, len(subs))
+		for _, sub := range subs {
+			if sub.Score != nil {
+				newScores[sub.UserID] = *sub.Score
+			}
+		}
+		h.withdrawRegradedNotesLocked(row.ID, newScores)
+	}
 	if !regraded {
 		return nil
 	}
@@ -3405,10 +3419,7 @@ func (h *Hub) activeUserIDsLocked() []string {
 func (h *Hub) selectTargetLocked(masteryRows []db.MasteryRow) mastery.TargetRecommendation {
 	skills, _ := h.db.ListRoomSkills(h.cfg.RoomID)
 	active := h.activeUserIDsLocked()
-	opts := mastery.Options{Names: make(map[string]string, len(h.players))}
-	for id, pr := range h.players {
-		opts.Names[id] = pr.displayName
-	}
+	var opts mastery.Options
 	turn := h.turnCounter
 	if strings.TrimSpace(h.room.TargetPolicy) == mastery.PolicySharedThenRotate {
 		opts.ActiveNotes, _ = h.db.CountActiveMisconceptions(h.cfg.RoomID)
@@ -3667,7 +3678,6 @@ func (h *Hub) buildSharedBaseLocked() sharedStateBase {
 		BrainOnline:        h.effectiveBrainOnlineLocked(),
 		LastAgentHeartbeat: lastHB,
 		ClarifyStreaming:   h.clarifyBusyLocked(),
-		WeakRev:            h.notesRev,
 		Players:            h.buildPlayersWithScoresLocked(h.cachedScores),
 		Directives:         h.cachedDirectives,
 		History:            histPreview,
@@ -3721,6 +3731,7 @@ func (h *Hub) personalizeSharedStateLocked(sb sharedStateBase, userID string) Pu
 	}
 
 	if userID != "" {
+		st.WeakRev = h.notesRev[userID]
 		if pr, ok := h.players[userID]; ok {
 			st.Me = &UserView{ID: pr.userID, DisplayName: pr.displayName, Role: pr.role}
 			st.IsHost, st.CanUpload, st.CanSteer = h.capabilitiesLocked(pr)
@@ -3780,6 +3791,7 @@ type stateWireShared struct {
 	CanSteer     *bool           `json:"can_steer,omitempty"`
 	MySubmission *SubmissionView `json:"my_submission,omitempty"`
 	History      []HistoryItem   `json:"history,omitempty"`
+	WeakRev      *int64          `json:"weak_rev,omitempty"` // personal: see stateWirePersonal
 }
 
 type stateWirePersonal struct {
@@ -3789,6 +3801,7 @@ type stateWirePersonal struct {
 	CanSteer     bool            `json:"can_steer"`
 	MySubmission *SubmissionView `json:"my_submission,omitempty"`
 	History      []HistoryItem   `json:"history"`
+	WeakRev      int64           `json:"weak_rev"`
 }
 
 // buildAllClientStatesLocked marshals the shared snapshot once and splices a small per-user
@@ -3810,7 +3823,7 @@ func (h *Hub) buildAllClientStatesLocked() []sseDispatch {
 		data, ok := perUser[client.userID]
 		if !ok {
 			st := h.personalizeSharedStateLocked(sb, client.userID)
-			personal, _ := json.Marshal(stateWirePersonal{Me: st.Me, IsHost: st.IsHost, CanUpload: st.CanUpload, CanSteer: st.CanSteer, MySubmission: st.MySubmission, History: st.History})
+			personal, _ := json.Marshal(stateWirePersonal{Me: st.Me, IsHost: st.IsHost, CanUpload: st.CanUpload, CanSteer: st.CanSteer, MySubmission: st.MySubmission, History: st.History, WeakRev: st.WeakRev})
 			data = make([]byte, 0, len(shared)+len(personal))
 			data = append(data, shared...)
 			data = append(data, ',')

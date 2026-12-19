@@ -133,13 +133,23 @@ func (e *Engine) StartRoom(h *room.Hub) {
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan struct{})
-	e.workers[meta.ID] = &roomWorker{cancel: cancel, done: done, hub: h}
-	e.mu.Unlock()
-
-	// Wrong answers are diagnosed in the background; see diagnose.go.
+	w := &roomWorker{cancel: cancel, done: done, hub: h}
+	e.workers[meta.ID] = w
+	// Wrong answers are diagnosed in the background (diagnose.go). The observers are installed
+	// while e.mu is held, and each fires only while w is still the room's current worker, so a
+	// racing StopRoom/RefreshRoom (or a switch to agent mode) can never leave a live observer
+	// behind a stopped worker.
 	h.SetScoredObserver(func(roomID string, qID int64, userIDs []string) {
-		e.enqueueDiagnosis(diagJob{hub: h, cfg: effCfg, roomID: roomID, questionID: qID, userIDs: userIDs})
+		if e.isCurrentWorker(roomID, w) {
+			e.enqueueDiagnosis(diagJob{hub: h, cfg: effCfg, roomID: roomID, questionID: qID, userIDs: userIDs})
+		}
 	})
+	h.SetClarifyObserver(func(roomID string, qID int64, userID string) {
+		if e.isCurrentWorker(roomID, w) {
+			e.enqueueDiagnosis(diagJob{hub: h, cfg: effCfg, roomID: roomID, questionID: qID, userIDs: []string{userID}, thread: true})
+		}
+	})
+	e.mu.Unlock()
 
 	go e.runRoomWorker(ctx, done, h, effCfg, meta.ID)
 }
@@ -156,13 +166,21 @@ func (e *Engine) StopRoom(roomID string) {
 	}
 	e.mu.Unlock()
 
+	e.recentMu.Lock()
+	delete(e.recentChunks, roomID)
+	e.recentMu.Unlock()
+
 	if ok && w != nil {
-		if w.hub != nil {
-			w.hub.SetScoredObserver(nil)
-		}
 		w.cancel()
 		<-w.done
 	}
+}
+
+// isCurrentWorker reports whether w is still the running worker for roomID.
+func (e *Engine) isCurrentWorker(roomID string, w *roomWorker) bool {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return !e.closed && e.workers[roomID] == w
 }
 
 // RefreshRoom reconciles the worker for h after room settings or brain_mode change.
@@ -191,9 +209,6 @@ func (e *Engine) CloseAll() {
 	e.mu.Unlock()
 
 	for _, w := range toStop {
-		if w.hub != nil {
-			w.hub.SetScoredObserver(nil)
-		}
 		w.cancel()
 	}
 	for _, w := range toStop {

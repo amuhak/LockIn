@@ -130,6 +130,8 @@
     weakLoaded: false,
     weakBusy: false,
     weakQueued: false,
+    weakFails: 0,
+    weakRetryAt: 0,
     setupQueue: Promise.resolve(),
     setupSourcesEmbedded: false,
     setupSourcesHome: null,
@@ -2388,6 +2390,7 @@
     if (!joined) return;
     const rev = Number((state && state.weak_rev) || 0);
     if (app.weakLoaded && app.weakRev === rev) return;
+    if (Date.now() < app.weakRetryAt) return; // backing off after a failed fetch
     refreshWeakSpots(rev);
   }
 
@@ -2401,16 +2404,20 @@
       const res = await apiRequest('/weak-spots');
       app.weakRev = rev === undefined ? app.weakRev : rev;
       app.weakLoaded = true;
+      app.weakFails = 0;
+      app.weakRetryAt = 0;
       renderWeakSpots((res && res.skills) || []);
     } catch (err) {
-      // A transient failure keeps the last list; the next state change retries.
+      // A failure keeps the last list and backs off (2s, 4s, ... 60s) instead of refetching on
+      // every state push.
       app.weakLoaded = false;
+      app.weakFails += 1;
+      app.weakRetryAt = Date.now() + Math.min(60000, 2000 * Math.pow(2, app.weakFails - 1));
     } finally {
       app.weakBusy = false;
-      if (app.weakQueued) {
-        app.weakQueued = false;
-        refreshWeakSpots(Number((app.roomState && app.roomState.weak_rev) || 0));
-      }
+      const again = app.weakQueued && Date.now() >= app.weakRetryAt;
+      app.weakQueued = false;
+      if (again) refreshWeakSpots(Number((app.roomState && app.roomState.weak_rev) || 0));
     }
   }
 
