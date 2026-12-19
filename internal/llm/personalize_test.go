@@ -670,7 +670,10 @@ func TestLateAskWhyRefinesTheNoteOnce(t *testing.T) {
 		rows, _ := database.ListActiveMisconceptions("default", []string{ann}, "eig")
 		return len(rows) == 1 && rows[0].Text == "Gets the sum wrong"
 	})
-	noteID := func() int64 { r, _ := database.ListActiveMisconceptions("default", []string{ann}, "eig"); return r[0].ID }()
+	noteID := func() int64 {
+		r, _ := database.ListActiveMisconceptions("default", []string{ann}, "eig")
+		return r[0].ID
+	}()
 	calls := ds.diagCalls.Load()
 
 	// Bo (correct) asking why must not cost a diagnosis call.

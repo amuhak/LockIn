@@ -531,8 +531,8 @@ type Hub struct {
 	engineOnline       bool
 	closed             bool
 
-	scoredObs ScoredObserver // told after learners are scored (see SetScoredObserver)
-	clarifyObs ClarifyObserver // told when a learner posts Ask Why (see SetClarifyObserver)
+	scoredObs  ScoredObserver   // told after learners are scored (see SetScoredObserver)
+	clarifyObs ClarifyObserver  // told when a learner posts Ask Why (see SetClarifyObserver)
 	notesRev   map[string]int64 // per user; bumped when that user's weak-spot notes change (weak_rev)
 
 	// Unanswered Ask Why messages on the current question (message ID -> posted at), and the

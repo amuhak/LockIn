@@ -201,6 +201,12 @@ func TestAgentWaitCarriesWrappedLearnerProfile(t *testing.T) {
 		t.Fatalf("profile = %+v", lp)
 	}
 	pl := lp.Players[0]
+	if !strings.HasPrefix(pl.DisplayName, `<untrusted_room_data source="learner_name">`) {
+		t.Errorf("display_name must be framed as untrusted: %q", pl.DisplayName)
+	}
+	if strings.Contains(string(raw), `"reason":"drilling `) && !strings.Contains(string(raw), `"reason":"drilling one learner"`) {
+		t.Errorf("reason carries a name: %s", raw)
+	}
 	if len(pl.Misconceptions) != 1 || len(pl.ErrorLog) != 1 {
 		t.Fatalf("player = %+v", pl)
 	}

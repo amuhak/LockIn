@@ -3,8 +3,8 @@ package db
 import (
 	"database/sql"
 	"errors"
-	"regexp"
 	"fmt"
+	"regexp"
 	"sort"
 	"strings"
 	"time"
