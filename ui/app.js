@@ -3534,6 +3534,7 @@
     });
   }
 
+  // BEGIN RETRY (loaded by ui/tests/retry.test.mjs; keep it free of other app.js state)
   // A full conversion queue (429) or a room whose storage is held by files still converting (413
   // quota) is temporary during a bulk upload: wait and retry with backoff instead of skipping the
   // file. A quota error with nothing converting is real and is rethrown.
@@ -3572,6 +3573,8 @@
       }
     }
   }
+
+  // END RETRY
 
   async function uploadOneSourceFile(item, tag) {
     const file = item.file;
