@@ -29,7 +29,7 @@ const (
 	// (an ordering with one pair swapped, a short answer graded 0.85) are not misconceptions.
 	diagMaxScore = 0.7
 	diagCallTimeout    = 90 * time.Second
-	diagMaxTokens      = 1500 // headroom for reasoning models that think before the JSON
+	diagMaxTokens      = 2000 // headroom for reasoning models that think before the JSON
 	diagAskWhyMessages = 4
 	diagAskWhyChars    = 300
 )

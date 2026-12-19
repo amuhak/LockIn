@@ -29,6 +29,9 @@ const (
 	enginePausedSleep     = 500 * time.Millisecond
 	engineErrorBackoff    = 500 * time.Millisecond
 	maxGenerationAttempts = 3 // 1 initial + 2 retries
+	// generationMaxTokens leaves room for a reasoning model's thinking (about 1,100 tokens on
+	// qwen) plus the question JSON; at 1,600 the JSON was often cut off mid-object.
+	generationMaxTokens   = 2800
 	maxSourceChunkChars   = 5600
 	maxExamExcerptChars   = 1000
 	maxClarifyChunkChars  = 1200
@@ -427,7 +430,7 @@ func (e *Engine) generateAndPushQuestion(
 			return ctx.Err()
 		}
 
-		rawJSON, _, err := e.client.ChatCompletionJSON(ctx, roomID, cfg.LLM, messages, 0.7, 1600)
+		rawJSON, _, err := e.client.ChatCompletionJSON(ctx, roomID, cfg.LLM, messages, 0.7, generationMaxTokens)
 		if err != nil {
 			genErr = err
 			continue
