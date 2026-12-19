@@ -174,7 +174,10 @@
                 <div class="micro">ROOM PROVISIONING // NEW INSTANCE</div>
                 <h2 class="rams-h2">CREATE STUDY ROOM</h2>
               </div>
-              <span class="micro" id="dash-user-badge">SIGNED IN</span>
+              <div class="rams-room-actions">
+                <span class="micro" id="dash-user-badge">SIGNED IN</span>
+                <a class="rams-mini-btn" id="dash-admin-link" href="./admin" hidden>ADMIN</a>
+              </div>
             </div>
             <form id="create-room-form" class="rams-form-grid">
               <label class="rams-field rams-field-wide">
@@ -201,6 +204,28 @@
             <div id="rooms-list" class="rams-rooms-list"></div>
           </div>
 
+          <!-- Own usage (questions answered, AI tokens triggered) -->
+          <div class="rams-hosted-section" id="my-stats-wrap" hidden>
+            <div class="rams-hosted-head">
+              <div>
+                <div class="micro">YOUR ACTIVITY // ALL ROOMS · TOKENS = YOUR ASK WHY, MISS DIAGNOSES AND UPLOADS (SHARED QUESTION GENERATION COUNTS TO THE ROOM)</div>
+                <h2 class="rams-h2">YOUR USAGE</h2>
+              </div>
+            </div>
+            <div class="rams-stat-row">
+              <div class="rams-stat"><span class="micro">QUESTIONS ANSWERED</span><span class="rams-stat-val tabnum" id="my-stat-answered">0</span></div>
+              <div class="rams-stat"><span class="micro">CORRECT</span><span class="rams-stat-val tabnum" id="my-stat-correct">0</span></div>
+              <div class="rams-stat"><span class="micro">AI TOKENS, YOUR ACTIONS</span><span class="rams-stat-val tabnum" id="my-stat-tokens">0</span></div>
+              <div class="rams-stat"><span class="micro">TOKENS, LAST 30 DAYS</span><span class="rams-stat-val tabnum" id="my-stat-tokens-30d">0</span></div>
+            </div>
+            <div class="rams-table-wrap">
+              <table class="rams-table" id="my-stats-table">
+                <thead><tr><th>AI TASK</th><th>CALLS</th><th>PROMPT TOKENS</th><th>COMPLETION TOKENS</th></tr></thead>
+                <tbody id="my-stats-body"></tbody>
+              </table>
+            </div>
+          </div>
+
           <!-- Cross-Room Mastery Rollup -->
           <div class="rams-hosted-section" id="mastery-rollup-wrap">
             <div class="rams-hosted-head">
@@ -222,6 +247,70 @@
                   </tr>
                 </thead>
                 <tbody id="mastery-rollup-body"></tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- Admin usage page (/admin) -->
+      <section class="rams-hosted-view" id="admin-view" hidden>
+        <div class="rams-hosted-section" id="admin-gate" hidden>
+          <div class="micro">ADMIN // USAGE</div>
+          <h1 class="rams-h1">USAGE STATS</h1>
+          <p class="rams-empty-note" id="admin-gate-msg"></p>
+          <a class="rams-mini-btn" id="admin-gate-link" href="./">DASHBOARD</a>
+        </div>
+        <div id="admin-content" hidden>
+          <div class="rams-hosted-section">
+            <div class="rams-hosted-head">
+              <div>
+                <div class="micro">ADMIN // ALL USERS &amp; ROOMS</div>
+                <h1 class="rams-h1">USAGE STATS</h1>
+              </div>
+              <div class="rams-room-actions">
+                <button type="button" class="rams-mini-btn" id="admin-refresh">REFRESH</button>
+                <a class="rams-mini-btn" id="admin-back" href="./">&larr; DASHBOARD</a>
+              </div>
+            </div>
+            <div class="rams-stat-row">
+              <div class="rams-stat"><span class="micro">AI CALLS</span><span class="rams-stat-val tabnum" id="admin-stat-calls">0</span></div>
+              <div class="rams-stat"><span class="micro">PROMPT TOKENS</span><span class="rams-stat-val tabnum" id="admin-stat-prompt">0</span></div>
+              <div class="rams-stat"><span class="micro">COMPLETION TOKENS</span><span class="rams-stat-val tabnum" id="admin-stat-completion">0</span></div>
+              <div class="rams-stat"><span class="micro">TOKENS, LAST 30 DAYS</span><span class="rams-stat-val tabnum" id="admin-stat-30d">0</span></div>
+            </div>
+            <div class="micro rams-caption">TOKENS BY AI TASK</div>
+            <div class="rams-table-wrap">
+              <table class="rams-table" id="admin-purpose-table">
+                <thead><tr><th>AI TASK</th><th>CALLS</th><th>PROMPT TOKENS</th><th>COMPLETION TOKENS</th></tr></thead>
+                <tbody id="admin-purpose-body"></tbody>
+              </table>
+            </div>
+          </div>
+          <div class="rams-hosted-section">
+            <div class="rams-hosted-head"><div><div class="micro">UTC DAYS WITH AI CALLS</div><h2 class="rams-h2">LAST 30 DAYS</h2></div></div>
+            <div class="rams-table-wrap">
+              <table class="rams-table" id="admin-daily-table">
+                <thead><tr><th>DAY</th><th>CALLS</th><th>PROMPT TOKENS</th><th>COMPLETION TOKENS</th></tr></thead>
+                <tbody id="admin-daily-body"></tbody>
+              </table>
+            </div>
+          </div>
+          <div class="rams-hosted-section">
+            <div class="rams-hosted-head"><div><div class="micro">MOST RECENTLY ACTIVE FIRST &middot; AI CALLS = ONES THE USER TRIGGERED (SHARED GENERATION HAS NO USER)</div><h2 class="rams-h2">USERS</h2></div></div>
+            <div class="rams-table-wrap">
+              <table class="rams-table" id="admin-users-table">
+                <thead><tr><th>USER</th><th>ANSWERED</th><th>CORRECT</th><th>AI CALLS</th><th>PROMPT TOKENS</th><th>COMPLETION TOKENS</th><th>LAST ACTIVE</th></tr></thead>
+                <tbody id="admin-users-body"></tbody>
+              </table>
+            </div>
+          </div>
+          <div class="rams-hosted-section">
+            <div class="rams-hosted-head"><div><div class="micro">MOST TOKENS FIRST &middot; DELETED ROOMS KEEP THEIR TOKENS</div><h2 class="rams-h2">ROOMS</h2></div></div>
+            <div class="rams-table-wrap">
+              <table class="rams-table" id="admin-rooms-table">
+                <thead><tr><th>ROOM</th><th>OWNER</th><th>QUESTIONS GENERATED</th><th>ANSWERED</th><th>CORRECT</th><th>AI CALLS</th><th>TOKENS</th><th>TOKENS BY AI TASK</th></tr></thead>
+                <tbody id="admin-rooms-body"></tbody>
               </table>
             </div>
           </div>

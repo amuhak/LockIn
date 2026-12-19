@@ -125,6 +125,7 @@ type serveConfig struct {
 	RoomToken          string
 	Hosted             bool
 	InviteCode         string
+	Admins             string // comma-separated usernames allowed on /admin; "" disables it when hosted
 	BrainMode          string
 	TargetPolicy       string
 	AutoApproveUploads bool
@@ -240,6 +241,7 @@ func parseServeConfig(args []string, getenv func(string) string) (*serveConfig, 
 	fsFlags.StringVar(&cfg.RoomToken, "room-token", envStr(getenv, "LOCKIN_ROOM_TOKEN", ""), "Override room agent bearer token (env: LOCKIN_ROOM_TOKEN)")
 	fsFlags.BoolVar(&cfg.Hosted, "hosted", defHosted, "Enable hosted multi-room account mode (env: LOCKIN_HOSTED)")
 	fsFlags.StringVar(&cfg.InviteCode, "invite-code", envStr(getenv, "LOCKIN_INVITE_CODE", ""), "Optional invite code required for registration in hosted mode (env: LOCKIN_INVITE_CODE)")
+	fsFlags.StringVar(&cfg.Admins, "admins", envStr(getenv, "LOCKIN_ADMINS", ""), "Comma-separated usernames allowed on the /admin usage page; empty disables it in hosted mode (env: LOCKIN_ADMINS)")
 	fsFlags.StringVar(&cfg.BrainMode, "brain-mode", envStr(getenv, "LOCKIN_BRAIN_MODE", "agent"), "Room brain mode: agent, api, or hybrid (env: LOCKIN_BRAIN_MODE)")
 	fsFlags.StringVar(&cfg.TargetPolicy, "target-policy", envStr(getenv, "LOCKIN_TARGET_POLICY", "shared_then_rotate"), "Adaptive target policy: shared_then_rotate, weakest_active, rotating_focus, or group_average (env: LOCKIN_TARGET_POLICY)")
 	fsFlags.BoolVar(&cfg.AutoApproveUploads, "auto-approve-uploads", defAutoApprove, "Automatically approve uploaded library sources (env: LOCKIN_AUTO_APPROVE_UPLOADS)")
@@ -548,6 +550,7 @@ func runServe(args []string) error {
 		TrustNames:         cfg.TrustNames,
 		Hosted:             cfg.Hosted,
 		InviteCode:         cfg.InviteCode,
+		Admins:             strings.Split(cfg.Admins, ","),
 		LLM:                llmEng,
 		Library:            libStore,
 		ExtractorCmd:       cfg.Extractor,

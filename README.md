@@ -61,6 +61,17 @@ docker compose run --rm --no-deps --entrypoint sh lockin -c \
 docker compose start lockin
 ```
 
+### Usage stats & admins
+
+Every call to the LLM or vision model is logged (`llm_usage`: time, room, triggering user, purpose, model, prompt/completion tokens; no prompt text, IPs or user agents). Servers that omit `usage` in replies log 0 tokens. Questions answered/correct come from scored submissions (correct = score ≥ 1.0), so they disappear with a deleted room; token totals survive it.
+
+- Everyone sees their own numbers on the dashboard (`GET /api/me/stats`).
+- `/admin` (`GET /api/admin/stats`) shows per-purpose, per-user, per-room and daily totals to admins only.
+
+| Env / flag | Default | |
+| --- | --- | --- |
+| `LOCKIN_ADMINS` / `--admins` | empty | Comma-separated usernames (case-insensitive) of registered accounts allowed on `/admin`. Empty disables the page (404) in hosted mode; in local mode the loopback operator is always admin. Register the account before listing it: an unregistered name goes to whoever signs up with it first. |
+
 ---
 
 ## 3. Built-In LLM & Hybrid Mode

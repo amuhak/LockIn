@@ -265,3 +265,22 @@ CREATE INDEX IF NOT EXISTS idx_questions_room_seq ON questions(room_id, seq_num)
 CREATE INDEX IF NOT EXISTS idx_clarify_q_id ON clarify_messages(question_id, id);
 CREATE INDEX IF NOT EXISTS idx_directives_room_active ON directives(room_id, active);
 CREATE INDEX IF NOT EXISTS idx_misconceptions_user ON misconception_notes(room_id, user_id, skill_key, status);
+
+-- AI usage log: one row per HTTP response from the LLM/vision endpoint (retries included).
+-- Counts only: no prompt text, IPs or user agents. room_id/user_id go NULL when the room/user is
+-- deleted so totals survive; room_title is a snapshot taken at insert so deleted rooms stay named.
+CREATE TABLE IF NOT EXISTS llm_usage (
+    id                INTEGER PRIMARY KEY AUTOINCREMENT,
+    created_at        INTEGER NOT NULL,
+    room_id           TEXT REFERENCES rooms(id) ON DELETE SET NULL,
+    room_title        TEXT NOT NULL DEFAULT '',
+    user_id           TEXT REFERENCES users(id) ON DELETE SET NULL,
+    purpose           TEXT NOT NULL,   -- generate|verify|diagnose|clarify|grade|index_source|vision|bench|other
+    model             TEXT NOT NULL DEFAULT '',
+    prompt_tokens     INTEGER NOT NULL DEFAULT 0,
+    completion_tokens INTEGER NOT NULL DEFAULT 0,
+    ok                INTEGER NOT NULL DEFAULT 1  -- 0: HTTP error or unusable reply
+);
+CREATE INDEX IF NOT EXISTS idx_llm_usage_room ON llm_usage(room_id);
+CREATE INDEX IF NOT EXISTS idx_llm_usage_user ON llm_usage(user_id);
+CREATE INDEX IF NOT EXISTS idx_llm_usage_created ON llm_usage(created_at);

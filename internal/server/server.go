@@ -41,6 +41,7 @@ import (
 	"github.com/amuhak/lockin/internal/llm"
 	"github.com/amuhak/lockin/internal/question"
 	"github.com/amuhak/lockin/internal/room"
+	"github.com/amuhak/lockin/internal/usage"
 	"github.com/amuhak/lockin/internal/vision"
 	"github.com/amuhak/lockin/ui"
 )
@@ -81,6 +82,10 @@ type Options struct {
 	// TrustedProxies are extra peer ranges (besides loopback) whose X-Forwarded-For is trusted for
 	// per-IP rate limits, e.g. the Docker network a published port arrives from. Never grants host trust.
 	TrustedProxies []netip.Prefix
+
+	// Admins lists usernames (case-insensitive) that may use the admin page. Empty disables it
+	// when hosted; local mode always treats the loopback operator as admin.
+	Admins []string
 }
 
 type cachedAsset struct {
@@ -161,6 +166,7 @@ type Server struct {
 	baseCtx      context.Context // parent of every conversion job; cancelled by Close
 	baseCancel   context.CancelFunc
 	opts         Options
+	admins       map[string]bool
 	mux          *http.ServeMux
 	assets       map[string]cachedAsset
 	sseKeepalive time.Duration
@@ -241,6 +247,7 @@ func newServer(database *db.DB, authMgr *auth.Manager, mgr *room.Manager, defaul
 		assets:       make(map[string]cachedAsset),
 		sseKeepalive: opts.SSEKeepalive,
 		version:      ver,
+		admins:       parseAdmins(opts.Admins),
 	}
 
 	s.baseCtx, s.baseCancel = context.WithCancel(context.Background())
@@ -250,6 +257,7 @@ func newServer(database *db.DB, authMgr *auth.Manager, mgr *room.Manager, defaul
 			vcfg.Logf = log.Printf
 		}
 		s.visionConv = vision.NewConverter(vcfg, visionDBCache{db: database})
+		s.visionConv.SetUsageSink(database)
 		s.convQ = newConvertQueue(s.visionConv.Config().Concurrency, s.runConvertJob)
 	}
 
@@ -349,6 +357,9 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("POST /api/auth/login", s.handleAuthLogin)
 	s.mux.HandleFunc("POST /api/auth/logout", s.handleAuthLogout)
 	s.mux.HandleFunc("GET /api/me/mastery", s.handleMyMastery)
+	s.mux.HandleFunc("GET /api/me/stats", s.handleMyStats)
+	s.mux.HandleFunc("GET /api/admin/stats", s.handleAdminStats)
+	s.mux.HandleFunc("GET /admin", s.handleAdminHTML)
 	s.mux.HandleFunc("GET /api/rooms", s.handleListRooms)
 	s.mux.HandleFunc("POST /api/rooms", s.handleCreateRoom)
 	s.mux.HandleFunc("PATCH /api/rooms/{id}/settings", s.handleUpdateRoomSettings)
@@ -667,6 +678,7 @@ func (s *Server) handleGlobalMeta(w http.ResponseWriter, r *http.Request) {
 		"invite_required":  s.opts.InviteCode != "",
 		"user":             uDTO,
 		"has_fallback_llm": s.hasFallbackLLM(),
+		"is_admin":         s.adminEnabled() && s.requestIsAdmin(r),
 	})
 }
 
@@ -680,7 +692,8 @@ func (s *Server) handleAuthMe(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, r, http.StatusOK, map[string]any{
-		"user": toUserDTO(user),
+		"user":     toUserDTO(user),
+		"is_admin": s.adminEnabled() && s.isAdmin(r, user),
 	})
 }
 
@@ -2856,8 +2869,13 @@ func (s *Server) startSourceIndexing(roomID, brainMode, sourceID, filename strin
 		return
 	}
 	_ = s.db.SetSourceIndexStatus(sourceID, db.SourceIndexProcessing, "")
+	uploader := ""
+	if src, err := s.db.GetSource(roomID, sourceID); err == nil && src.UploadedBy != nil {
+		uploader = *src.UploadedBy
+	}
 	go func() {
-		if err := s.opts.LLM.IndexSource(context.Background(), roomID, sourceID); err != nil {
+		ctx := usage.With(context.Background(), usage.Tag{UserID: uploader})
+		if err := s.opts.LLM.IndexSource(ctx, roomID, sourceID); err != nil {
 			log.Printf("lockin: skill indexing for source %s (%s) in room %s failed: %v", sourceID, filename, roomID, err)
 			_ = s.db.SetSourceIndexStatus(sourceID, db.SourceIndexFailed, "skill indexing failed; see the server log")
 			return

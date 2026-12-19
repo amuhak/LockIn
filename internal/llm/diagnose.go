@@ -14,6 +14,7 @@ import (
 	"github.com/amuhak/lockin/internal/db"
 	"github.com/amuhak/lockin/internal/profile"
 	"github.com/amuhak/lockin/internal/room"
+	"github.com/amuhak/lockin/internal/usage"
 )
 
 // Diagnosis runs off the hot path: the hub hands over "learners were scored on question N" and
@@ -284,6 +285,7 @@ func (e *Engine) runDiagnosis(job diagJob) {
 		}
 
 		ctx, cancel := context.WithTimeout(e.diag.ctx, diagCallTimeout)
+		ctx = usage.With(ctx, usage.Tag{RoomID: job.roomID, UserID: sub.UserID, Purpose: usage.PurposeDiagnose})
 		v, err := e.diagnoseOne(ctx, job, in)
 		cancel()
 		if err != nil {

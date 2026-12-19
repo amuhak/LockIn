@@ -1845,6 +1845,50 @@ code, pre {
   vertical-align: top;
 }
 
+/* Usage stats (dashboard "YOUR USAGE" + /admin) */
+.rams-stat-row {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+  gap: 10px;
+  margin-bottom: 16px;
+}
+
+.rams-stat {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 10px 12px;
+  border: 1px solid var(--rule);
+  background: var(--bg-recess);
+  min-width: 0;
+}
+
+.rams-stat-val {
+  font-family: var(--font-mono);
+  font-size: 20px;
+  line-height: 1.1;
+  color: var(--fg);
+  overflow-wrap: anywhere;
+}
+
+.rams-table td.wrap {
+  overflow-wrap: anywhere;
+  min-width: 140px;
+}
+
+.rams-table td.nowrap {
+  white-space: nowrap;
+}
+
+.rams-caption {
+  margin: 4px 0 8px;
+}
+
+a.rams-mini-btn {
+  display: inline-block;
+  text-decoration: none;
+}
+
 .rams-table th {
   font-size: 10px;
   font-weight: 500;

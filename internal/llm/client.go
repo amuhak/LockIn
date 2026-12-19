@@ -14,6 +14,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/amuhak/lockin/internal/usage"
 )
 
 const (
@@ -217,6 +219,30 @@ type Client struct {
 	httpClient     *http.Client
 	queue          *FairQueue
 	retryBaseDelay time.Duration
+	usageSink      usage.Sink // nil: usage is not recorded
+}
+
+// SetUsageSink makes the client report every HTTP response (retries included) to sink, tagged
+// from the request context (see usage.With). Call before the client is used.
+func (c *Client) SetUsageSink(sink usage.Sink) { c.usageSink = sink }
+
+// recordUsage reports one attempt. It never fails the call and runs outside every lock.
+func (c *Client) recordUsage(ctx context.Context, model string, u usage.Usage, ok bool) {
+	if c.usageSink == nil {
+		return
+	}
+	tag := usage.From(ctx)
+	if tag.Purpose == "" {
+		tag.Purpose = usage.PurposeOther
+	}
+	defer func() { _ = recover() }()
+	c.usageSink.RecordUsage(usage.Record{
+		Tag:              tag,
+		Model:            model,
+		PromptTokens:     max(u.PromptTokens, 0),
+		CompletionTokens: max(u.CompletionTokens, 0),
+		OK:               ok,
+	})
 }
 
 // NewClient constructs a Client bounded by maxConcurrency concurrent requests.
@@ -255,6 +281,7 @@ type chatCompletionResponse struct {
 	Error *struct {
 		Message string `json:"message"`
 	} `json:"error,omitempty"`
+	Usage json.RawMessage `json:"usage,omitempty"`
 }
 
 type httpStatusError struct {
@@ -375,6 +402,7 @@ func (c *Client) doChatRequest(
 	}
 
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		c.recordUsage(ctx, cfg.Model, usage.Usage{}, false)
 		msg := strings.TrimSpace(string(rawBody))
 		if len(msg) > 256 {
 			msg = msg[:256] + "..."
@@ -384,8 +412,13 @@ func (c *Client) doChatRequest(
 
 	var parsed chatCompletionResponse
 	if err := json.Unmarshal(rawBody, &parsed); err != nil {
+		c.recordUsage(ctx, cfg.Model, usage.Usage{}, false)
 		return "", fmt.Errorf("llm: decode response JSON: %w", err)
 	}
+	used := usage.Parse(parsed.Usage)
+	// Tokens were spent whether or not the reply turns out usable; ok marks the usable ones.
+	callOK := false
+	defer func() { c.recordUsage(ctx, cfg.Model, used, callOK) }()
 	if parsed.Error != nil && parsed.Error.Message != "" {
 		return "", fmt.Errorf("llm: api error: %s", parsed.Error.Message)
 	}
@@ -396,6 +429,7 @@ func (c *Client) doChatRequest(
 	if content == "" {
 		return "", errors.New("llm: response choice content was empty")
 	}
+	callOK = true
 	return content, nil
 }
 
