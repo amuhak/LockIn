@@ -48,6 +48,13 @@ type fakeVision struct {
 	lastBody map[string]any
 	finish   func(pages []int, maxTokens int) string // finish_reason; nil = "stop"
 	maxToks  []int
+	strictAt map[int]bool // call numbers whose prompt carried the strict "never abbreviate" instruction
+}
+
+func (f *fakeVision) wasStrict(call int) bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.strictAt[call]
 }
 
 func (f *fakeVision) handler(t *testing.T) http.Handler {
@@ -76,6 +83,7 @@ func (f *fakeVision) handler(t *testing.T) http.Handler {
 		_ = json.Unmarshal(body, &req)
 		_ = json.Unmarshal(body, &raw)
 		var pages []int
+		strict := false
 		for _, m := range req.Messages {
 			parts, ok := m.Content.([]any)
 			if !ok {
@@ -83,6 +91,11 @@ func (f *fakeVision) handler(t *testing.T) http.Handler {
 			}
 			for _, p := range parts {
 				pm := p.(map[string]any)
+				if pm["type"] == "text" {
+					if txt, _ := pm["text"].(string); strings.Contains(txt, "never output a placeholder") {
+						strict = true
+					}
+				}
 				if pm["type"] != "image_url" {
 					continue
 				}
@@ -97,6 +110,12 @@ func (f *fakeVision) handler(t *testing.T) http.Handler {
 		f.mu.Lock()
 		f.calls = append(f.calls, pages)
 		call := len(f.calls)
+		if strict {
+			if f.strictAt == nil {
+				f.strictAt = map[int]bool{}
+			}
+			f.strictAt[call] = true
+		}
 		f.infl++
 		if f.infl > f.maxInfl {
 			f.maxInfl = f.infl
@@ -444,5 +463,155 @@ func TestConvertPagesByContentKeysOnImageBytes(t *testing.T) {
 	// Another room never sees them; nor does a different image.
 	if _, err := c.ConvertPagesByContent(context.Background(), "room2", 1, loader, nil); err != nil || len(f.calls) != n+1 {
 		t.Errorf("other room should miss the cache")
+	}
+}
+
+func TestLooksPlaceholder(t *testing.T) {
+	bad := map[string]string{
+		"empty":                "",
+		"whitespace":           " \n\t ",
+		"only symbols":         "---\n***",
+		"literal dots display": "# Matrix\n\n$$...$$",
+		"ldots display":        "$$\n\\ldots\n$$",
+		"unicode ellipsis":     "Result: $$\u2026$$",
+		"inline dots":          "so $...$ holds",
+		"inline cdots":         "so $\\cdots$ holds",
+		"matrix of dots":       "$$\\begin{pmatrix} \\ldots & \\ldots \\\\ \\vdots & \\ddots \\end{pmatrix}$$",
+		"lone bracket dots":    "Row one\n[...]\nRow three",
+		"lone unicode dots":    "[\u2026]",
+		"content omitted":      "Content omitted for brevity",
+		"omitted note":         "(content omitted)",
+		"rest omitted":         "Text.\nRest of the page omitted",
+	}
+	for name, md := range bad {
+		if ok, why := LooksPlaceholder(md); !ok || why == "" {
+			t.Errorf("%s: %q not flagged (%v %q)", name, md, ok, why)
+		}
+	}
+	good := map[string]string{
+		"page":               pageText(1),
+		"real matrix":        "$$\\begin{pmatrix} 1 & \\cdots & n \\\\ \\vdots & \\ddots & \\vdots \\end{pmatrix}$$",
+		"inline range":       "for $1, \\ldots, n$ we have",
+		"escaped dollars":    "It costs \\$5 and \\$10 in total.",
+		"bare dollars":       "It costs $5 and $10 in total.",
+		"proof omitted":      "The details are omitted in the proof; see Lemma 2.",
+		"figure only":        "# Title\n\n*Figure: a graph of y = x^2*",
+		"code ellipsis":      "```py\nx = [1, ..., n]\n```",
+		"text with ellipsis": "Wait... what?",
+	}
+	for name, md := range good {
+		if ok, why := LooksPlaceholder(md); ok {
+			t.Errorf("%s: %q flagged as %q", name, md, why)
+		}
+	}
+}
+
+func TestPlaceholderIsRetriedOnceWithStrictPrompt(t *testing.T) {
+	f := &fakeVision{}
+	f.reply = func(pages []int, call int) string {
+		if f.wasStrict(call) {
+			return "# Matrix\n\n$$\\begin{pmatrix}1&2\\\\3&4\\end{pmatrix}$$"
+		}
+		return "# Matrix\n\n$$...$$"
+	}
+	cache := &memCache{}
+	c := newConv(t, f, 5, 1, cache)
+	p, err := c.ConvertImageDetailed(context.Background(), "sha", "image/png", []byte("img-1"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if p.Flag != "" || !strings.Contains(p.Markdown, "pmatrix") {
+		t.Fatalf("page = %+v, want the strict retry's transcription, unflagged", p)
+	}
+	if len(f.calls) != 2 || f.wasStrict(1) || !f.wasStrict(2) {
+		t.Errorf("calls = %v strict = %v, want one plain call then one strict call", f.calls, f.strictAt)
+	}
+	if got, ok := cache.GetPage("sha", "", 0); !ok || !strings.Contains(got, "pmatrix") {
+		t.Errorf("good retry result not cached: %q %v", got, ok)
+	}
+}
+
+func TestPlaceholderAfterRetryIsFlaggedAndNeverCached(t *testing.T) {
+	f := &fakeVision{reply: func([]int, int) string { return "# M\n\n$$\\ldots$$" }}
+	cache := &memCache{}
+	c := newConv(t, f, 5, 1, cache)
+	p, err := c.ConvertImageDetailed(context.Background(), "sha", "image/png", []byte("img-1"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if p.Flag == "" || !strings.Contains(p.Markdown, "# M") {
+		t.Fatalf("page = %+v, want the text kept and flagged", p)
+	}
+	if len(f.calls) != 2 {
+		t.Errorf("model called %d times, want exactly one retry (2 calls)", len(f.calls))
+	}
+	if len(cache.m) != 0 {
+		t.Errorf("flagged page was cached: %v", cache.m)
+	}
+	// The plain API still returns the text.
+	if md, err := c.ConvertImage(context.Background(), "sha", "image/png", []byte("img-1")); err != nil || md == "" {
+		t.Errorf("ConvertImage = %q, %v", md, err)
+	}
+}
+
+func TestEmptyReplyIsRetriedThenFlagged(t *testing.T) {
+	f := &fakeVision{reply: func(_ []int, call int) string {
+		if call == 2 {
+			return "# Late text"
+		}
+		return "  "
+	}}
+	c := newConv(t, f, 5, 1, nil)
+	p, err := c.ConvertImageDetailed(context.Background(), "", "image/png", []byte("img-1"))
+	if err != nil || p.Markdown != "# Late text" || p.Flag != "" {
+		t.Fatalf("p=%+v err=%v", p, err)
+	}
+	f2 := &fakeVision{reply: func([]int, int) string { return "" }}
+	c2 := newConv(t, f2, 5, 1, nil)
+	p, err = c2.ConvertImageDetailed(context.Background(), "", "image/png", []byte("img-1"))
+	if err != nil || p.Flag != "empty" || len(f2.calls) != 2 {
+		t.Fatalf("p=%+v err=%v calls=%d", p, err, len(f2.calls))
+	}
+}
+
+// Only the bad page of a batch is redone, alone; the others are kept and cached.
+func TestPlaceholderPageInBatchRetriedAlone(t *testing.T) {
+	f := &fakeVision{}
+	f.reply = func(pages []int, call int) string {
+		if len(pages) > 1 {
+			return "<<<PAGE 1>>>\n" + pageText(1) + "\n<<<PAGE 2>>>\n$$...$$\n<<<PAGE 3>>>\n" + pageText(3)
+		}
+		return pageText(pages[0])
+	}
+	cache := &memCache{}
+	c := newConv(t, f, 3, 1, cache)
+	out, err := c.ConvertPagesDetailed(context.Background(), "sha", "", 3, loader, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if fmt.Sprint(f.calls) != "[[1 2 3] [2]]" || !f.wasStrict(2) {
+		t.Errorf("calls = %v, want the batch then page 2 alone with the strict prompt", f.calls)
+	}
+	for i, p := range out {
+		if p.Flag != "" || p.Markdown != pageText(i+1) {
+			t.Errorf("page %d = %+v", i+1, p)
+		}
+	}
+	if len(cache.m) != 3 {
+		t.Errorf("cache = %v, want all three pages", cache.m)
+	}
+}
+
+func TestCachedPlaceholderIsNotTrusted(t *testing.T) {
+	f := &fakeVision{}
+	cache := &memCache{}
+	cache.PutPage("sha", "", 0, "$$...$$")
+	c := newConv(t, f, 5, 1, cache)
+	out, err := c.ConvertPages(context.Background(), "sha", "", 1, loader, nil)
+	if err != nil || out[0] != pageText(1) || len(f.calls) != 1 {
+		t.Fatalf("out=%q err=%v calls=%v", out, err, f.calls)
+	}
+	if got, _ := cache.GetPage("sha", "", 0); got != pageText(1) {
+		t.Errorf("cache not repaired: %q", got)
 	}
 }

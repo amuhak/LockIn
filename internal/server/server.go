@@ -136,6 +136,9 @@ type sourceDTO struct {
 	// ProgressDone/ProgressTotal count converted pages while index_status is "converting".
 	ProgressDone  int `json:"progress_done,omitempty"`
 	ProgressTotal int `json:"progress_total,omitempty"`
+	// ConversionFlag is set when the vision model's output still looked like a placeholder
+	// ("$$...$$", empty, "[...]") after a retry; the content may be incomplete.
+	ConversionFlag string `json:"conversion_flag,omitempty"`
 
 	// Upload-only diagnostics (e.g. most PDF pages had no extractable text).
 	EmptyPagesSkipped int      `json:"empty_pages_skipped,omitempty"`
@@ -2110,11 +2113,13 @@ func (s *Server) handleUploadSource(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	r.Body = http.MaxBytesReader(w, r.Body, library.MaxUploadBytes+(2<<20))
+	// The filename is only known after parsing, so the body limit allows a .zip; any other file
+	// is held to MaxUploadBytes right after (the multipart parser spools big parts to disk).
+	r.Body = http.MaxBytesReader(w, r.Body, library.MaxZipUploadBytes+(2<<20))
 	if err := r.ParseMultipartForm(library.MaxUploadBytes); err != nil {
 		var maxErr *http.MaxBytesError
 		if errors.As(err, &maxErr) {
-			writeErrorJSON(w, r, http.StatusRequestEntityTooLarge, "upload exceeds 25 MiB limit")
+			writeErrorJSON(w, r, http.StatusRequestEntityTooLarge, "upload exceeds 90 MiB limit (25 MiB for files other than .zip)")
 			return
 		}
 		writeErrorJSON(w, r, http.StatusBadRequest, "invalid multipart upload: "+err.Error())
@@ -2131,13 +2136,22 @@ func (s *Server) handleUploadSource(w http.ResponseWriter, r *http.Request) {
 	}
 	defer file.Close()
 
-	data, err := io.ReadAll(io.LimitReader(file, library.MaxUploadBytes+1))
+	isZip := library.IsZipName(header.Filename)
+	limit, limitMsg := int64(library.MaxUploadBytes), "file size exceeds 25 MiB limit"
+	if isZip {
+		limit, limitMsg = library.MaxZipUploadBytes, "zip size exceeds 90 MiB limit"
+	}
+	if header.Size > limit {
+		writeErrorJSON(w, r, http.StatusRequestEntityTooLarge, limitMsg)
+		return
+	}
+	data, err := io.ReadAll(io.LimitReader(file, limit+1))
 	if err != nil {
 		writeErrorJSON(w, r, http.StatusBadRequest, "failed reading uploaded file")
 		return
 	}
-	if int64(len(data)) > library.MaxUploadBytes {
-		writeErrorJSON(w, r, http.StatusRequestEntityTooLarge, "file size exceeds 25 MiB limit")
+	if int64(len(data)) > limit {
+		writeErrorJSON(w, r, http.StatusRequestEntityTooLarge, limitMsg)
 		return
 	}
 	if len(data) == 0 {
@@ -2182,6 +2196,9 @@ func (s *Server) handleUploadSource(w http.ResponseWriter, r *http.Request) {
 	}
 	res, ierr := s.ingestSource(r.Context(), up)
 	if ierr != nil {
+		if ierr.status == http.StatusTooManyRequests {
+			w.Header().Set("Retry-After", "10")
+		}
 		writeErrorJSON(w, r, ierr.status, ierr.msg)
 		return
 	}
@@ -2275,7 +2292,7 @@ func (s *Server) ingestSource(ctx context.Context, in sourceIngest) (*ingestResu
 			return nil, &ingestError{http.StatusInternalServerError, "", err.Error()}
 		}
 		if n >= maxConvertingPerRoom {
-			return nil, &ingestError{http.StatusTooManyRequests, library.SkipOverQuota, fmt.Sprintf("too many files are converting in this room (max %d); wait for some to finish", maxConvertingPerRoom)}
+			return nil, &ingestError{http.StatusTooManyRequests, library.SkipQueueFull, fmt.Sprintf("the conversion queue for this room is full (%d files waiting); retry shortly", maxConvertingPerRoom)}
 		}
 	}
 
@@ -2379,7 +2396,8 @@ type zipAddedDTO struct {
 	Entry string `json:"entry"`
 }
 
-// zipSlots bounds concurrent zip unpacking server-wide (each holds up to ~2x25 MiB in memory).
+// zipSlots bounds concurrent zip unpacking server-wide (each holds the archive, up to 90 MiB,
+// plus up to ~2x25 MiB for the entry being unpacked).
 var zipSlots = make(chan struct{}, 2)
 
 // handleZipUpload unpacks an uploaded .zip and ingests each entry through ingestSource.
@@ -2845,6 +2863,7 @@ func withIndexState(dto sourceDTO, states map[string]db.SourceIndexState) source
 	if st, ok := states[dto.ID]; ok {
 		dto.IndexStatus, dto.IndexError = st.Status, st.Error
 		dto.ProgressDone, dto.ProgressTotal = st.ProgressDone, st.ProgressTotal
+		dto.ConversionFlag = st.Flag
 	}
 	return dto
 }

@@ -126,6 +126,31 @@ type cacheKey struct {
 // non-nil, is called with the number of finished pages after each batch (cache hits count
 // immediately). If any page fails the whole call fails.
 func (c *Converter) ConvertPages(ctx context.Context, sha256 string, scope string, n int, load PageLoader, progress func(done, total int)) ([]string, error) {
+	pages, err := c.ConvertPagesDetailed(ctx, sha256, scope, n, load, progress)
+	return markdownOf(pages), err
+}
+
+// Page is one converted page. Flag is non-empty when the transcription still looked like a
+// placeholder (empty, "$$...$$", "[...]", "content omitted") after one strict retry; such a page
+// is returned as-is for the caller to mark, and never cached.
+type Page struct {
+	Markdown string
+	Flag     string
+}
+
+func markdownOf(pages []Page) []string {
+	if pages == nil {
+		return nil
+	}
+	out := make([]string, len(pages))
+	for i, p := range pages {
+		out[i] = p.Markdown
+	}
+	return out
+}
+
+// ConvertPagesDetailed is ConvertPages that also reports which pages stayed placeholders.
+func (c *Converter) ConvertPagesDetailed(ctx context.Context, sha256 string, scope string, n int, load PageLoader, progress func(done, total int)) ([]Page, error) {
 	return c.convertPages(ctx, n, load, progress, func(i int) (cacheKey, bool) {
 		return cacheKey{sha256, scope, i}, sha256 != ""
 	})
@@ -135,6 +160,12 @@ func (c *Converter) ConvertPages(ctx context.Context, sha256 string, scope strin
 // page is cached under the SHA-256 of its own image bytes, scoped to scope, so a transcript can
 // only ever be reused for an identical image.
 func (c *Converter) ConvertPagesByContent(ctx context.Context, scope string, n int, load PageLoader, progress func(done, total int)) ([]string, error) {
+	pages, err := c.ConvertPagesByContentDetailed(ctx, scope, n, load, progress)
+	return markdownOf(pages), err
+}
+
+// ConvertPagesByContentDetailed is ConvertPagesByContent that also reports flagged pages.
+func (c *Converter) ConvertPagesByContentDetailed(ctx context.Context, scope string, n int, load PageLoader, progress func(done, total int)) ([]Page, error) {
 	return c.convertPages(ctx, n, load, progress, func(i int) (cacheKey, bool) {
 		data, _, err := load(i)
 		if err != nil {
@@ -153,11 +184,11 @@ func (c *Converter) WithCache(cache Cache) *Converter {
 	return &cp
 }
 
-func (c *Converter) convertPages(ctx context.Context, n int, load PageLoader, progress func(done, total int), keyOf func(int) (cacheKey, bool)) ([]string, error) {
+func (c *Converter) convertPages(ctx context.Context, n int, load PageLoader, progress func(done, total int), keyOf func(int) (cacheKey, bool)) ([]Page, error) {
 	if n <= 0 {
 		return nil, errors.New("vision: no pages to convert")
 	}
-	out := make([]string, n)
+	out := make([]Page, n)
 	keys := make([]cacheKey, n)
 	cacheable := make([]bool, n)
 	var todo []int
@@ -167,10 +198,13 @@ func (c *Converter) convertPages(ctx context.Context, n int, load PageLoader, pr
 			keys[i], cacheable[i] = keyOf(i)
 		}
 		if cacheable[i] {
+			// A cached placeholder (stored before bad results were kept out of the cache) is a miss.
 			if md, ok := c.cache.GetPage(keys[i].sha, keys[i].scope, keys[i].page); ok {
-				out[i] = md
-				done++
-				continue
+				if bad, _ := LooksPlaceholder(md); !bad {
+					out[i] = Page{Markdown: md}
+					done++
+					continue
+				}
 			}
 		}
 		todo = append(todo, i)
@@ -228,8 +262,8 @@ func (c *Converter) convertPages(ctx context.Context, n int, load PageLoader, pr
 			}
 			for i, idx := range batch {
 				out[idx] = res[i]
-				if cacheable[idx] {
-					c.cache.PutPage(keys[idx].sha, keys[idx].scope, keys[idx].page, res[i])
+				if cacheable[idx] && res[i].Flag == "" {
+					c.cache.PutPage(keys[idx].sha, keys[idx].scope, keys[idx].page, res[i].Markdown)
 				}
 			}
 			report(len(batch))
@@ -247,33 +281,48 @@ func (c *Converter) convertPages(ctx context.Context, n int, load PageLoader, pr
 
 // ConvertImage converts a single image to Markdown (page 0 of a one-page document).
 func (c *Converter) ConvertImage(ctx context.Context, sha256, mime string, data []byte) (string, error) {
-	res, err := c.ConvertPages(ctx, sha256, "", 1, func(int) ([]byte, string, error) { return data, mime, nil }, nil)
+	p, err := c.ConvertImageDetailed(ctx, sha256, mime, data)
+	return p.Markdown, err
+}
+
+// ConvertImageDetailed is ConvertImage that also reports a placeholder result.
+func (c *Converter) ConvertImageDetailed(ctx context.Context, sha256, mime string, data []byte) (Page, error) {
+	res, err := c.ConvertPagesDetailed(ctx, sha256, "", 1, func(int) ([]byte, string, error) { return data, mime, nil }, nil)
 	if err != nil {
-		return "", err
+		return Page{}, err
 	}
 	return res[0], nil
 }
 
 // convertBatch returns the Markdown for each page index in batch, in order.
-func (c *Converter) convertBatch(ctx context.Context, batch []int, load PageLoader) ([]string, error) {
+func (c *Converter) convertBatch(ctx context.Context, batch []int, load PageLoader) ([]Page, error) {
 	if len(batch) == 1 {
-		md, err := c.convertSingle(ctx, batch[0], load)
+		p, err := c.convertSingle(ctx, batch[0], load)
 		if err != nil {
 			return nil, err
 		}
-		return []string{md}, nil
+		return []Page{p}, nil
 	}
 
 	images, err := loadImages(batch, load)
 	if err != nil {
 		return nil, err
 	}
-	reply, truncated, err := c.call(ctx, batch, images, min(maxTokensPerPage*len(batch), maxTokensCap))
+	reply, truncated, err := c.call(ctx, batch, images, min(maxTokensPerPage*len(batch), maxTokensCap), false)
 	if err == nil && truncated {
 		c.logf("vision: pages %v hit the output token limit; retrying one page per call", labels(batch))
 	} else if err == nil {
 		if parts, ok := SplitPages(reply, labels(batch)); ok {
-			return parts, nil
+			// A page that came back as a placeholder is redone alone, with a strict prompt.
+			out := make([]Page, len(parts))
+			for i, md := range parts {
+				p, err := c.refine(ctx, batch[i], images[i:i+1], md)
+				if err != nil {
+					return nil, err
+				}
+				out[i] = p
+			}
+			return out, nil
 		}
 		c.logf("vision: pages %v came back without usable page markers (%d bytes, markers found: %v); retrying one page per call",
 			labels(batch), len(reply), markerNumbers(reply))
@@ -284,13 +333,13 @@ func (c *Converter) convertBatch(ctx context.Context, batch []int, load PageLoad
 	}
 
 	// Markers missing/garbled (or the request was too big): one page per call.
-	out := make([]string, len(batch))
+	out := make([]Page, len(batch))
 	for i, idx := range batch {
-		md, err := c.convertSingle(ctx, idx, load)
+		p, err := c.convertSingle(ctx, idx, load)
 		if err != nil {
 			return nil, err
 		}
-		out[i] = md
+		out[i] = p
 	}
 	return out, nil
 }
@@ -301,15 +350,23 @@ func (c *Converter) logf(format string, args ...any) {
 	}
 }
 
-func (c *Converter) convertSingle(ctx context.Context, idx int, load PageLoader) (string, error) {
+func (c *Converter) convertSingle(ctx context.Context, idx int, load PageLoader) (Page, error) {
 	images, err := loadImages([]int{idx}, load)
 	if err != nil {
-		return "", err
+		return Page{}, err
 	}
-	// A reply cut off at max_tokens is never accepted as the page: retry once with the largest
-	// budget, then give up rather than store half a page as the whole.
+	md, err := c.singleReply(ctx, idx, images, false)
+	if err != nil {
+		return Page{}, err
+	}
+	return c.refine(ctx, idx, images, md)
+}
+
+// singleReply transcribes one page. A reply cut off at max_tokens is never accepted as the page:
+// retry once with the largest budget, then give up rather than store half a page as the whole.
+func (c *Converter) singleReply(ctx context.Context, idx int, images []pageImage, strict bool) (string, error) {
 	for _, budget := range []int{singlePageTokens, maxTokensCap} {
-		reply, truncated, err := c.call(ctx, []int{idx}, images, budget)
+		reply, truncated, err := c.call(ctx, []int{idx}, images, budget, strict)
 		if err != nil {
 			return "", err
 		}
@@ -319,6 +376,34 @@ func (c *Converter) convertSingle(ctx context.Context, idx int, load PageLoader)
 		c.logf("vision: page %d hit the %d token output limit", idx+1, budget)
 	}
 	return "", fmt.Errorf("vision: page %d reply was truncated at %d tokens", idx+1, maxTokensCap)
+}
+
+// refine accepts a page's Markdown, or, when it looks like a placeholder, asks once more on its
+// own with a strict prompt. A page that is still bad is returned flagged (the longer of the two
+// replies); a failed retry (other than cancellation) keeps the first reply, flagged.
+func (c *Converter) refine(ctx context.Context, idx int, images []pageImage, md string) (Page, error) {
+	bad, why := LooksPlaceholder(md)
+	if !bad {
+		return Page{Markdown: md}, nil
+	}
+	c.logf("vision: page %d looks like a placeholder (%s); retrying with a strict prompt", idx+1, why)
+	retry, err := c.singleReply(ctx, idx, images, true)
+	if err != nil {
+		if ctx.Err() != nil {
+			return Page{}, err
+		}
+		c.logf("vision: strict retry of page %d failed: %v", idx+1, err)
+		return Page{Markdown: md, Flag: why}, nil
+	}
+	bad2, why2 := LooksPlaceholder(retry)
+	if !bad2 {
+		return Page{Markdown: retry}, nil
+	}
+	c.logf("vision: page %d is still a placeholder after the strict retry (%s)", idx+1, why2)
+	if len(retry) > len(md) {
+		md = retry
+	}
+	return Page{Markdown: md, Flag: why2}, nil
 }
 
 type pageImage struct {
@@ -396,7 +481,7 @@ type chatResponse struct {
 }
 
 // call sends one chat-completions request holding the given pages and returns the raw reply.
-func (c *Converter) call(ctx context.Context, batch []int, images []pageImage, maxTok int) (string, bool, error) {
+func (c *Converter) call(ctx context.Context, batch []int, images []pageImage, maxTok int, strict bool) (string, bool, error) {
 	endpoint := c.cfg.ChatCompletionsURL()
 	if endpoint == "" || strings.TrimSpace(c.cfg.Model) == "" {
 		return "", false, errors.New("vision: endpoint and model must be configured")
@@ -404,7 +489,11 @@ func (c *Converter) call(ctx context.Context, batch []int, images []pageImage, m
 
 	var parts []contentPart
 	multi := len(batch) > 1
-	parts = append(parts, contentPart{Type: "text", Text: userPrompt(labels(batch), multi)})
+	prompt := userPrompt(labels(batch), multi)
+	if strict {
+		prompt += strictSuffix
+	}
+	parts = append(parts, contentPart{Type: "text", Text: prompt})
 	for i, idx := range batch {
 		parts = append(parts, contentPart{Type: "text", Text: fmt.Sprintf("Page %d:", idx+1)})
 		parts = append(parts, contentPart{

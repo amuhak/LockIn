@@ -136,6 +136,7 @@ func migrate(sqlDB *sql.DB) error {
 		{"progress_total", "INTEGER NOT NULL DEFAULT 0"},
 		{"convert_attempts", "INTEGER NOT NULL DEFAULT 0"}, // vision conversion tries (caps restart retries)
 		{"pages_bytes", "INTEGER NOT NULL DEFAULT 0"},      // rasterized page images on disk, counted in the quota
+		{"convert_flag", "TEXT NOT NULL DEFAULT ''"},       // non-empty: vision output still looked like a placeholder after a retry
 	} {
 		if err := sqlDB.QueryRow(`SELECT COUNT(*) FROM pragma_table_info('sources') WHERE name = ?`, c.name).Scan(&n); err != nil {
 			return fmt.Errorf("db.Open: inspect sources: %w", err)

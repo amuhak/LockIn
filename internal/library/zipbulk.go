@@ -67,6 +67,7 @@ const (
 	SkipSystemFile      = "system_file"
 	SkipCompression     = "unsupported_compression"
 	SkipExtractFailed   = "extract_failed"
+	SkipQueueFull       = "queue_full"
 )
 
 // Hard-failure kinds. A *ZipError aborts the whole zip; the caller must roll back anything ingested.
@@ -130,6 +131,16 @@ func IsSupportedExt(name string) bool {
 // IsZipName reports whether filename is a .zip archive.
 func IsZipName(name string) bool {
 	return strings.EqualFold(filepath.Ext(name), ".zip")
+}
+
+// hiddenZipPath reports whether any path segment starts with a dot (.git/, .obsidian/, dotfiles).
+func hiddenZipPath(norm string) bool {
+	for _, seg := range strings.Split(norm, "/") {
+		if strings.HasPrefix(seg, ".") && seg != "." && seg != ".." {
+			return true
+		}
+	}
+	return false
 }
 
 func unsafeZipPath(name string) bool {
@@ -257,6 +268,10 @@ func WalkZip(
 		base := norm[strings.LastIndex(norm, "/")+1:]
 		if strings.HasPrefix(norm, "__MACOSX/") || strings.HasPrefix(base, "._") || base == ".DS_Store" || strings.EqualFold(base, "Thumbs.db") {
 			skip(name, SkipSystemFile, "OS metadata file")
+			continue
+		}
+		if hiddenZipPath(norm) {
+			skip(name, SkipSystemFile, "hidden file or tool folder (.git, .obsidian, dotfiles)")
 			continue
 		}
 		ext := strings.ToLower(filepath.Ext(base))
