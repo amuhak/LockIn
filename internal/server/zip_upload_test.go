@@ -307,3 +307,25 @@ func TestZipUploadRejectsNonZipAndEmpty(t *testing.T) {
 	}
 	e.requireNothingKept(t)
 }
+
+// With every unpack slot taken, a zip is refused (429) before its bytes are read, and
+// nothing is ingested; the slot is free again afterwards.
+func TestZipUploadBusyRefusedBeforeRead(t *testing.T) {
+	e := newZipEnv(t, false)
+	for i := 0; i < cap(zipSlots); i++ {
+		zipSlots <- struct{}{}
+	}
+	status, _, raw := e.upload(t, makeZip(t, zEntry{name: "a.md", data: []byte("# A\nbusy check")}))
+	for i := 0; i < cap(zipSlots); i++ {
+		<-zipSlots
+	}
+	if status != http.StatusTooManyRequests {
+		t.Fatalf("want 429 while all slots are busy, got %d: %s", status, raw)
+	}
+	if srcs, _ := e.db.ListRoomSources(e.roomID); len(srcs) != 0 {
+		t.Fatalf("busy upload ingested %d sources", len(srcs))
+	}
+	if status, _, raw := e.upload(t, makeZip(t, zEntry{name: "a.md", data: []byte("# A\nbusy check")})); status != http.StatusCreated {
+		t.Fatalf("want 201 once a slot is free, got %d: %s", status, raw)
+	}
+}

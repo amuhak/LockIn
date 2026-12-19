@@ -2145,6 +2145,17 @@ func (s *Server) handleUploadSource(w http.ResponseWriter, r *http.Request) {
 		writeErrorJSON(w, r, http.StatusRequestEntityTooLarge, limitMsg)
 		return
 	}
+	if isZip {
+		// Take the unpack slot before reading the archive into memory, so at most
+		// cap(zipSlots) archives are ever resident at once.
+		select {
+		case zipSlots <- struct{}{}:
+			defer func() { <-zipSlots }()
+		default:
+			writeErrorJSON(w, r, http.StatusTooManyRequests, "the server is busy unpacking other zip files; retry shortly")
+			return
+		}
+	}
 	data, err := io.ReadAll(io.LimitReader(file, limit+1))
 	if err != nil {
 		writeErrorJSON(w, r, http.StatusBadRequest, "failed reading uploaded file")
@@ -2408,15 +2419,9 @@ var zipSlots = make(chan struct{}, 2)
 // decompressed ceiling, compression ratio, corrupt/lying entry, timeout) the zip is rolled back:
 // every source this zip already added is deleted (DB rows, chunks and files) and nothing is
 // announced or indexed, so quota accounting returns to its pre-upload state.
+//
+// The caller must hold a zipSlots slot (taken before the archive was read into memory).
 func (s *Server) handleZipUpload(w http.ResponseWriter, r *http.Request, hub *room.Hub, up sourceIngest, zipData []byte) {
-	select {
-	case zipSlots <- struct{}{}:
-		defer func() { <-zipSlots }()
-	default:
-		writeErrorJSON(w, r, http.StatusTooManyRequests, "the server is busy unpacking other zip files; retry shortly")
-		return
-	}
-
 	ctx, cancel := context.WithTimeout(r.Context(), library.BulkZipTimeout)
 	defer cancel()
 
