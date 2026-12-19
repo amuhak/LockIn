@@ -63,6 +63,8 @@ LockIn supports three per-room brain modes (`--brain-mode` / `LOCKIN_BRAIN_MODE`
 
 Adaptive targeting policies (`--target-policy` / `LOCKIN_TARGET_POLICY`): `shared_then_rotate` (default: drill a skill every active player is weak at, then each player's own weak spots in turn), `weakest_active`, `rotating_focus`, or `group_average`.
 
+**Personalized drilling:** questions are written from each learner's weaknesses, not just a skill name. The writer sees the targeted learner's last misses on the skill (their answer as option text, the correct answer, grader feedback) and one-line misconception notes diagnosed after each wrong answer (one small background LLM call per wrong answer; never on the room's hot path). Learners see only their own notes under YOUR WEAK SPOTS and can dismiss wrong ones; dismissed notes never come back, and a note resolves after 2 correct answers on its skill. Coding-agent rooms get the same profile in `need_question` and `lockin_profile`, and can write notes with `lockin_note_misconception`.
+
 ---
 
 ## 4. Coding-Agent Bridge & Stdio MCP (`lockin mcp`)
@@ -103,7 +105,7 @@ Participants (or room hosts/owners) can upload study materials into a room's lib
 - **One Markdown document per upload:** every source is stored as canonical Markdown (headings, lists, pipe tables, `$…$` / `$$…$$` math). Originals are deleted once converted, so the 100 MiB hosted quota counts Markdown bytes only, and agents download the Markdown.
 - **Images and PDFs:** with a vision model (`--vision-url`, `--vision-model`, `--vision-api-key`; default to `--llm-*`), images are transcribed in the background and PDFs are rasterized page by page in the browser (bundled offline `pdf.js`) and transcribed `--vision-pages-per-call` (default 5) pages per request, `--vision-concurrency` at a time. The status shows `converting 35/100`; results are cached by file hash. Without a vision model images stay unread and PDFs use their text layer (browser `pdf.js`, or `--extractor "pdftotext"`).
 - **Office & Text/Code:** Pure-Go conversion of `.pptx` (one section per slide), `.docx` (headings, lists, tables, emphasis; zip-bomb entry and decompressed-byte caps), `.md`, `.txt`, `.tex`, `.json`, `.csv`, and source code (fenced).
-- **Indexing & Retrieval:** Approved chunks are indexed in SQLite FTS5 (`sources_fts`) for grounded question generation and Ask Why citations, and wrapped in `<untrusted_room_data>` tags for prompt-injection defense.
+- **Indexing & Retrieval:** Approved chunks are indexed in SQLite FTS5 (`sources_fts`) for grounded question generation and Ask Why citations, and wrapped in `<untrusted_room_data>` tags for prompt-injection defense. Per question, chunks are bm25-ranked against the target skill plus the learner's misconceptions and missed stems, sampled from the top results, and rotated so the same chunks do not win every turn.
 
 ---
 
