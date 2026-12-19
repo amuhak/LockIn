@@ -296,6 +296,7 @@
                 <label class="rams-field">
                   <span class="micro">WHAT TO PRACTICE NEXT</span>
                   <select id="setup-policy" aria-describedby="setup-policy-hint">
+                    <option value="shared_then_rotate">Shared weak spots first, then each player in turn</option>
                     <option value="weakest_active">Weakest skill in the room</option>
                     <option value="rotating_focus">Take turns</option>
                     <option value="group_average">Lowest group average</option>
@@ -561,6 +562,18 @@
           <span class="micro tabnum" id="rail-sources-count">0 SOURCES</span>
         </div>
         <button type="button" class="rams-rail-btn" id="btn-rail-open-sources">OPEN SOURCES / UPLOAD</button>
+      </section>
+
+      <!-- Zone 4b: Your weak spots (own notes only; dismissible) -->
+      <section class="rams-zone" id="zone-weak" hidden>
+        <div class="rams-zone-head">
+          <span class="micro">YOUR WEAK SPOTS</span>
+          <span class="micro tabnum" id="weak-count" aria-live="polite">0 ACTIVE</span>
+        </div>
+        <div class="rams-weak-list" id="weak-list">
+          <div class="rams-empty-note">NONE YET</div>
+        </div>
+        <div class="micro rams-weak-note">WHAT LOCKIN THINKS YOU GET WRONG, USED TO WRITE YOUR NEXT QUESTIONS. ONLY YOU SEE THIS. DISMISS ANYTHING THAT IS WRONG.</div>
       </section>
 
       <!-- Zone 5: Recent Log -->

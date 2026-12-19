@@ -126,6 +126,10 @@
     disputePending: false,
     directiveRemaining: 5,
     setupPending: 0,
+    weakRev: 0,
+    weakLoaded: false,
+    weakBusy: false,
+    weakQueued: false,
     setupQueue: Promise.resolve(),
     setupSourcesEmbedded: false,
     setupSourcesHome: null,
@@ -332,6 +336,9 @@
 
     recentCount: $('recent-count'),
     recentList: $('recent-list'),
+    weakZone: $('zone-weak'),
+    weakList: $('weak-list'),
+    weakCount: $('weak-count'),
 
     panelBackdrop: $('panel-backdrop'),
     panelPair: $('panel-pair'),
@@ -505,6 +512,10 @@
     }
   };
   const TARGET_POLICIES = {
+    shared_then_rotate: {
+      label: 'Shared weak spots first, then each player in turn',
+      hint: 'If every active player is weak at the same skill, drill it first. Otherwise each question aims at the next player\'s weakest skill, favouring what they keep getting wrong.'
+    },
     weakest_active: {
       label: 'Weakest skill in the room',
       hint: 'Each question targets the skill the active players are weakest at.'
@@ -1542,7 +1553,7 @@
       const parts = [
         'ID: ' + rm.id,
         'QUESTIONS: ' + choiceLabel(BRAIN_MODES, rm.brain_mode || 'agent').toUpperCase(),
-        'NEXT: ' + choiceLabel(TARGET_POLICIES, rm.target_policy || 'weakest_active').toUpperCase(),
+        'NEXT: ' + choiceLabel(TARGET_POLICIES, rm.target_policy || 'shared_then_rotate').toUpperCase(),
         rm.allow_guests === false ? 'AUTH ONLY' : 'GUESTS OK'
       ];
       if (rm.setup) parts.push('NOT STARTED (SETUP)');
@@ -2365,6 +2376,125 @@
     }
   }
 
+  // --------------------------------------------------------------------------
+  // Weak spots: the caller's own misconception notes, grouped by skill (GET /weak-spots).
+  // Refetched when the room state's weak_rev changes (a diagnosis landed, a note resolved or
+  // was dismissed). All text is set with textContent.
+  // --------------------------------------------------------------------------
+  function syncWeakSpots(state) {
+    if (!dom.weakZone) return;
+    const joined = Boolean(getMe()) && !(state && state.setup);
+    dom.weakZone.hidden = !joined;
+    if (!joined) return;
+    const rev = Number((state && state.weak_rev) || 0);
+    if (app.weakLoaded && app.weakRev === rev) return;
+    refreshWeakSpots(rev);
+  }
+
+  async function refreshWeakSpots(rev) {
+    if (app.weakBusy) {
+      app.weakQueued = true;
+      return;
+    }
+    app.weakBusy = true;
+    try {
+      const res = await apiRequest('/weak-spots');
+      app.weakRev = rev === undefined ? app.weakRev : rev;
+      app.weakLoaded = true;
+      renderWeakSpots((res && res.skills) || []);
+    } catch (err) {
+      // A transient failure keeps the last list; the next state change retries.
+      app.weakLoaded = false;
+    } finally {
+      app.weakBusy = false;
+      if (app.weakQueued) {
+        app.weakQueued = false;
+        refreshWeakSpots(Number((app.roomState && app.roomState.weak_rev) || 0));
+      }
+    }
+  }
+
+  function renderWeakSpots(skills) {
+    const list = dom.weakList;
+    list.textContent = '';
+    let active = 0;
+    skills.forEach((sk) => {
+      const group = document.createElement('div');
+      group.className = 'rams-weak-skill';
+
+      const head = document.createElement('div');
+      head.className = 'rams-weak-head';
+      const name = document.createElement('span');
+      name.className = 'rams-weak-name';
+      name.textContent = String(sk.display_name || sk.skill_key || '').toUpperCase();
+      const mastery = Number(sk.mastery);
+      const pct = Number.isFinite(mastery) ? Math.max(0, Math.min(100, Math.round(mastery * 100))) : 0;
+      const m = document.createElement('span');
+      m.className = 'rams-weak-mastery tabnum';
+      m.textContent = pad2(pct) + '%';
+      m.title = 'Your mastery of this skill';
+      head.appendChild(name);
+      head.appendChild(m);
+      group.appendChild(head);
+
+      const track = document.createElement('div');
+      track.className = 'rams-quota-track rams-weak-track';
+      const fill = document.createElement('div');
+      fill.className = 'rams-quota-fill';
+      fill.style.width = pct + '%';
+      track.appendChild(fill);
+      group.appendChild(track);
+
+      (sk.notes || []).forEach((n) => {
+        const isActive = n.status === 'active';
+        if (isActive) active += 1;
+        const row = document.createElement('div');
+        row.className = 'rams-weak-note-row' + (isActive ? '' : ' is-resolved');
+
+        const text = document.createElement('span');
+        text.className = 'rams-weak-text';
+        text.textContent = String(n.text || '');
+
+        const meta = document.createElement('span');
+        meta.className = 'rams-dir-meta';
+        const status = document.createElement('span');
+        status.className = 'micro tabnum' + (isActive ? '' : ' rams-status-ok');
+        status.textContent = isActive
+          ? ('CORRECT ' + Number(n.correct_since || 0) + '/' + Number(n.need_correct || 2))
+          : 'RESOLVED';
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        btn.className = 'rams-mini-btn';
+        btn.dataset.dismissNoteId = String(n.id);
+        btn.setAttribute('aria-label', 'Dismiss this weak spot: ' + String(n.text || ''));
+        btn.textContent = 'DISMISS';
+        meta.appendChild(status);
+        meta.appendChild(btn);
+
+        row.appendChild(text);
+        row.appendChild(meta);
+        group.appendChild(row);
+      });
+      list.appendChild(group);
+    });
+    if (skills.length === 0) {
+      const note = document.createElement('div');
+      note.className = 'rams-empty-note';
+      note.textContent = 'NONE YET. THEY APPEAR AFTER WRONG ANSWERS.';
+      list.appendChild(note);
+    }
+    dom.weakCount.textContent = active + ' ACTIVE';
+  }
+
+  async function dismissWeakSpot(id) {
+    try {
+      await apiRequest('/weak-spots/' + encodeURIComponent(id) + '/dismiss', { method: 'POST' });
+      refreshWeakSpots(app.roomState ? Number(app.roomState.weak_rev || 0) : undefined);
+    } catch (err) {
+      showToast('DISMISS FAILED: ' + err.message, 'err');
+    }
+  }
+
   // The rail list and the setup screen's custom-instructions list show the same directives.
   function renderDirectives(directives) {
     renderDirectiveList(dom.directiveList, directives);
@@ -2442,6 +2572,7 @@
     renderTopStrip(state, q);
     renderRail(state);
     applyCapabilities();
+    syncWeakSpots(state);
 
     // Show Join Gate if no identity cookie / user yet
     if (!me) {
@@ -3896,7 +4027,7 @@
     });
     dom.setupBrain.value = brain;
     dom.setupBrainHint.textContent = (BRAIN_MODES[brain] && BRAIN_MODES[brain].hint) || '';
-    const policy = String(state.target_policy || 'weakest_active');
+    const policy = String(state.target_policy || 'shared_then_rotate');
     dom.setupPolicy.value = policy;
     dom.setupPolicyHint.textContent = (TARGET_POLICIES[policy] && TARGET_POLICIES[policy].hint) || '';
     const guests = state.allow_guests !== false;
@@ -4143,6 +4274,12 @@
       const btn = e.target.closest('[data-delete-directive-id]');
       if (btn) removeDirective(btn.dataset.deleteDirectiveId).then(refreshDirectivesNow);
     });
+    if (dom.weakList) {
+      dom.weakList.addEventListener('click', (e) => {
+        const btn = e.target.closest('[data-dismiss-note-id]');
+        if (btn) dismissWeakSpot(btn.dataset.dismissNoteId);
+      });
+    }
     dom.btnStartRoom.addEventListener('click', startRoom);
     [dom.mobSettingsBtn, dom.btnRailSettings].forEach((b) => {
       if (b) b.addEventListener('click', openSettingsPanel);
