@@ -85,6 +85,7 @@
       const err = new Error(errMsg);
       err.status = res.status;
       err.data = data;
+      err.retryAfterMs = (parseInt(res.headers.get('Retry-After') || '', 10) || 0) * 1000;
       if (base === API_BASE && res.status === 404 && /unknown room/i.test(errMsg)) {
         showRoomGone();
       } else if (base === GLOBAL_API && res.status === 401 && !/^\/(auth|meta)(\/|$)/.test(path)) {
@@ -3172,6 +3173,20 @@
   // zip-bomb guards (library/zipbulk.go) and are enforced on bytes actually produced.
   // --------------------------------------------------------------------------
   // BEGIN ZIPREADER
+  // Whether this browser can inflate zip entries (probed once; the constructor throws for an
+  // unsupported format even where DecompressionStream exists).
+  let zipInflateProbe = null;
+  function deflateRawSupported() {
+    if (zipInflateProbe === null) {
+      try {
+        zipInflateProbe = typeof DecompressionStream === 'function' && Boolean(new DecompressionStream('deflate-raw'));
+      } catch (_) {
+        zipInflateProbe = false;
+      }
+    }
+    return zipInflateProbe;
+  }
+
   const ZIP_MAX_ENTRIES = 500;
   const ZIP_MAX_TOTAL_BYTES = 100 * 1024 * 1024;
   const ZIP_MAX_ENTRY_BYTES = 25 * 1024 * 1024;
@@ -3319,7 +3334,7 @@
   // count (shared by every entry read from it). Limits apply to bytes produced: the stream is
   // cancelled the moment one is exceeded, whatever the headers declared.
   async function readZipEntryFile(zipFile, e, state) {
-    if (e.method === 8 && typeof DecompressionStream !== 'function') {
+    if (e.method === 8 && !deflateRawSupported()) {
       throw new ZipReadError('unsupported', 'THIS BROWSER CANNOT DECOMPRESS ZIP FILES');
     }
     const lh = new DataView(await zipFile.slice(e.localOffset, e.localOffset + 30).arrayBuffer());
@@ -3523,16 +3538,21 @@
   // quota) is temporary during a bulk upload: wait and retry with backoff instead of skipping the
   // file. A quota error with nothing converting is real and is rethrown.
   const SOURCE_BUSY_MAX_WAIT_MS = 45 * 60 * 1000;
-  async function roomHasConversions(exceptId) {
+  async function roomHasConversions() {
     try {
       const res = await apiRequest('/sources');
-      return ((res && res.sources) || []).some((s) => s.index_status === 'converting' && s.id !== exceptId);
+      return ((res && res.sources) || []).some((s) => s.index_status === 'converting');
     } catch (_) {
       return false;
     }
   }
 
-  async function retryWhileBusy(item, fn, ownSourceId) {
+  // Quota waits apply only to creating a source (opts.quota): a PDF's page batches that hit the
+  // quota give up at once and the PDF settles on its text layer, because two PDFs each waiting
+  // on the other's "converting" status would never finish. 429s wait for the server's
+  // Retry-After (at least the backoff), with jitter so parallel uploads do not retry in step.
+  async function retryWhileBusy(item, fn, opts) {
+    const allowQuota = !opts || opts.quota !== false;
     const t0 = Date.now();
     let delay = 2000;
     for (;;) {
@@ -3541,12 +3561,13 @@
       } catch (err) {
         const status = err && err.status;
         const queueFull = status === 429;
-        const quota = status === 413 && /quota/i.test(String((err && err.message) || ''));
+        const quota = allowQuota && status === 413 && /quota/i.test(String((err && err.message) || ''));
         if (!(queueFull || quota) || Date.now() - t0 > SOURCE_BUSY_MAX_WAIT_MS) throw err;
-        if (quota && !(await roomHasConversions(ownSourceId))) throw err;
-        item.note = (queueFull ? 'CONVERSION QUEUE FULL' : 'ROOM STORAGE FULL') + ', WAITING FOR CONVERSIONS';
+        if (quota && !(await roomHasConversions())) throw err;
+        item.note = (queueFull ? 'SERVER BUSY OR CONVERSION QUEUE FULL' : 'ROOM STORAGE FULL') + ', WAITING TO RETRY';
         if (item.onChange) item.onChange();
-        await new Promise((resolve) => setTimeout(resolve, delay));
+        const wait = Math.max(delay, (err && err.retryAfterMs) || 0);
+        await new Promise((resolve) => setTimeout(resolve, wait * (0.75 + Math.random() * 0.5)));
         delay = Math.min(Math.round(delay * 1.5), 20000);
       }
     }
@@ -3594,7 +3615,7 @@
     if (pdfDoc && sendPageImages && created && created.id && created.index_status === 'converting') {
       try {
         await uploadPdfPageImages(pdfDoc, created.id, (note) => { item.note = note; item.onChange(); },
-          (fn) => retryWhileBusy(item, fn, created.id));
+          (fn) => retryWhileBusy(item, fn, { quota: false }));
       } catch (err) {
         await abortPdfPageUpload(created.id);
         warnings.push('PAGE IMAGES FAILED (' + String((err && err.message) || 'ERROR').toUpperCase() + '); USING THE PDF TEXT LAYER');
@@ -3647,7 +3668,7 @@
     const tag = dom.sourcesTagSelect.value || 'notes';
     dom.btnSourceUpload.disabled = true;
     dom.sourcesUploadStatus.hidden = false;
-    const clientUnzip = typeof DecompressionStream === 'function';
+    const clientUnzip = deflateRawSupported();
 
     // Build the queue; types the server would reject are filtered here, before any upload.
     const items = files.map((file, i) => {

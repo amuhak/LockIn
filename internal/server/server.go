@@ -2165,6 +2165,7 @@ func (s *Server) handleUploadSource(w http.ResponseWriter, r *http.Request) {
 				case zipSlots <- struct{}{}:
 					defer func() { <-zipSlots }()
 				default:
+					w.Header().Set("Retry-After", "5")
 					writeErrorJSON(w, r, http.StatusTooManyRequests, "the server is busy unpacking other zip files; retry shortly")
 					return
 				}
