@@ -22,6 +22,7 @@ import (
 	"github.com/amuhak/lockin/internal/profile"
 	"github.com/amuhak/lockin/internal/question"
 	"github.com/amuhak/lockin/internal/room"
+	"github.com/amuhak/lockin/internal/usage"
 )
 
 const (
@@ -84,9 +85,13 @@ func NewEngine(database *db.DB, cfg EngineConfig) *Engine {
 	if retryDelay <= 0 {
 		retryDelay = defaultRetryBaseDelay
 	}
+	client := NewClientWithRetryDelay(cfg.MaxConcurrency, retryDelay)
+	if database != nil {
+		client.SetUsageSink(database)
+	}
 	return &Engine{
 		db:      database,
-		client:  NewClientWithRetryDelay(cfg.MaxConcurrency, retryDelay),
+		client:  client,
 		cfg:     cfg,
 		workers: make(map[string]*roomWorker),
 
@@ -393,6 +398,8 @@ func (e *Engine) generateAndPushQuestion(
 	roomID string,
 	res *room.WaitResult,
 ) error {
+	// Shared generation has a room but no triggering user.
+	ctx = usage.With(ctx, usage.Tag{RoomID: roomID, Purpose: usage.PurposeGenerate})
 	settings := room.QuestionSettingsOf(h.RoomMetaSnapshot())
 	// With a question already buffered, let pending wrong-answer diagnoses land first so this
 	// question can drill them. Bounded, and skipped when the room is waiting on us.
@@ -922,6 +929,7 @@ func verifyChoiceQuestion(
 	sysPrompt := `You are an independent blind answer-key verifier. Solve the multiple-choice question strictly from the prompt and options provided. Output ONLY valid JSON: {"correct": ["A"]} (or multiple IDs like ["A","C"] when exact_count > 1).`
 	userPrompt := "Question to solve:\n" + string(blindBytes)
 
+	ctx = usage.With(ctx, usage.Tag{RoomID: roomID, Purpose: usage.PurposeVerify})
 	raw, _, err := client.ChatCompletionJSON(ctx, roomID, cfg, []ChatMessage{
 		{Role: "system", Content: sysPrompt},
 		{Role: "user", Content: userPrompt},
@@ -971,6 +979,7 @@ func (e *Engine) handleClarify(
 	if res.Clarify == nil {
 		return nil
 	}
+	ctx = usage.With(ctx, usage.Tag{RoomID: roomID, UserID: res.Clarify.AskerID, Purpose: usage.PurposeClarify})
 
 	modelCfg := pickVerifierOrLLM(cfg)
 	senderName := "LOCKIN AI"
@@ -1047,6 +1056,8 @@ func (e *Engine) handleGrade(
 		return nil
 	}
 
+	// One grading call covers every learner's answer, so there is no single triggering user.
+	ctx = usage.With(ctx, usage.Tag{RoomID: roomID, Purpose: usage.PurposeGrade})
 	modelCfg := pickVerifierOrLLM(cfg)
 	gr := res.GradeRequest
 
@@ -1132,6 +1143,7 @@ func (e *Engine) IndexSource(ctx context.Context, roomID, sourceID string) error
 		return errors.New("llm: primary LLM is not configured")
 	}
 
+	ctx = usage.With(ctx, usage.Tag{RoomID: roomID, Purpose: usage.PurposeIndexSource})
 	e.indexMu.Lock()
 	defer e.indexMu.Unlock()
 	// Sources index one at a time; the time budget starts when this one's turn comes, so a long

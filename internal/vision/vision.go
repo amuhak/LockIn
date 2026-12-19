@@ -20,6 +20,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/amuhak/lockin/internal/usage"
 )
 
 const (
@@ -88,6 +90,29 @@ type Converter struct {
 	http  *http.Client
 	cache Cache
 	sem   chan struct{}
+	sink  usage.Sink // nil: usage is not recorded
+}
+
+// SetUsageSink makes the converter report every HTTP response (retries included) to sink, tagged
+// from the request context (see usage.With). Call before the converter is used.
+func (c *Converter) SetUsageSink(sink usage.Sink) { c.sink = sink }
+
+func (c *Converter) recordUsage(ctx context.Context, u usage.Usage, ok bool) {
+	if c.sink == nil {
+		return
+	}
+	tag := usage.From(ctx)
+	if tag.Purpose == "" {
+		tag.Purpose = usage.PurposeVision
+	}
+	defer func() { _ = recover() }()
+	c.sink.RecordUsage(usage.Record{
+		Tag:              tag,
+		Model:            c.cfg.Model,
+		PromptTokens:     u.PromptTokens,
+		CompletionTokens: u.CompletionTokens,
+		OK:               ok,
+	})
 }
 
 // NewConverter builds a Converter. cache may be nil.
@@ -478,6 +503,7 @@ type chatResponse struct {
 	Error *struct {
 		Message string `json:"message"`
 	} `json:"error,omitempty"`
+	Usage json.RawMessage `json:"usage,omitempty"`
 }
 
 // call sends one chat-completions request holding the given pages and returns the raw reply.
@@ -563,6 +589,7 @@ func (c *Converter) doRequest(ctx context.Context, endpoint string, body []byte)
 		return "", false, fmt.Errorf("vision: read response: %w", err)
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		c.recordUsage(ctx, usage.Usage{}, false)
 		msg := strings.TrimSpace(string(raw))
 		if len(msg) > 300 {
 			msg = msg[:300] + "..."
@@ -571,13 +598,18 @@ func (c *Converter) doRequest(ctx context.Context, endpoint string, body []byte)
 	}
 	var parsed chatResponse
 	if err := json.Unmarshal(raw, &parsed); err != nil {
+		c.recordUsage(ctx, usage.Usage{}, false)
 		return "", false, fmt.Errorf("vision: decode response: %w", err)
 	}
+	used := usage.Parse(parsed.Usage)
 	if parsed.Error != nil && parsed.Error.Message != "" {
+		c.recordUsage(ctx, used, false)
 		return "", false, fmt.Errorf("vision: api error: %s", parsed.Error.Message)
 	}
 	if len(parsed.Choices) == 0 {
+		c.recordUsage(ctx, used, false)
 		return "", false, errors.New("vision: response contained no choices")
 	}
+	c.recordUsage(ctx, used, true)
 	return parsed.Choices[0].Message.Content, parsed.Choices[0].FinishReason == "length", nil
 }

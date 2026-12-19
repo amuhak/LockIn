@@ -18,6 +18,7 @@ import (
 
 	"github.com/amuhak/lockin/internal/db"
 	"github.com/amuhak/lockin/internal/library"
+	"github.com/amuhak/lockin/internal/usage"
 )
 
 // Conversion job kinds.
@@ -231,6 +232,11 @@ func (s *Server) runConvertJob(j convertJob) {
 		}
 	}
 	ctx, cancel := context.WithTimeout(s.baseCtx, deadline)
+	uploader := ""
+	if src.UploadedBy != nil {
+		uploader = *src.UploadedBy
+	}
+	ctx = usage.With(ctx, usage.Tag{RoomID: src.RoomID, UserID: uploader, Purpose: usage.PurposeVision})
 	s.conv.mu.Lock()
 	if s.conv.cancels == nil {
 		s.conv.cancels = map[string]context.CancelFunc{}

@@ -9,6 +9,7 @@ import (
 
 	"github.com/amuhak/lockin/internal/mastery"
 	"github.com/amuhak/lockin/internal/question"
+	"github.com/amuhak/lockin/internal/usage"
 )
 
 const maxBenchSampleErrors = 10
@@ -67,6 +68,7 @@ func RunBenchWithClient(ctx context.Context, client *Client, cfg ModelConfig, tu
 		turns = 10
 	}
 
+	ctx = usage.With(ctx, usage.Tag{Purpose: usage.PurposeBench})
 	report := &BenchReport{
 		Model:        cfg.Model,
 		Turns:        turns,

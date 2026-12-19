@@ -64,6 +64,7 @@ type fakeVL struct {
 	hold     chan struct{}                // when set, requests wait here (or for the client to give up)
 	entered  chan struct{}                // receives one value per request that reaches the handler
 	gaveUp   chan struct{}                // receives one value per request whose client disconnected while held
+	usage    map[string]any               // when set, the "usage" object of every successful reply
 }
 
 func newFakeVL(t *testing.T) *fakeVL {
@@ -133,7 +134,11 @@ func newFakeVL(t *testing.T) *fakeVL {
 		if truncate {
 			reason = "length"
 		}
-		_ = json.NewEncoder(w).Encode(map[string]any{"choices": []any{map[string]any{"message": map[string]any{"content": out.String()}, "finish_reason": reason}}})
+		reply := map[string]any{"choices": []any{map[string]any{"message": map[string]any{"content": out.String()}, "finish_reason": reason}}}
+		if f.usage != nil {
+			reply["usage"] = f.usage
+		}
+		_ = json.NewEncoder(w).Encode(reply)
 	}))
 	t.Cleanup(f.srv.Close)
 	return f

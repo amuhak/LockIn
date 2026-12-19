@@ -515,3 +515,18 @@ func TestParseTrustedProxies(t *testing.T) {
 		t.Fatal("expected an error for an invalid entry")
 	}
 }
+
+func TestParseServeConfigAdmins(t *testing.T) {
+	cfg, err := parseServeConfig(nil, mapGetenv(nil))
+	if err != nil || cfg.Admins != "" {
+		t.Fatalf("default admins = %q, %v; want empty (admin page disabled)", cfg.Admins, err)
+	}
+	cfg, err = parseServeConfig(nil, mapGetenv(map[string]string{"LOCKIN_ADMINS": "Alice, bob"}))
+	if err != nil || cfg.Admins != "Alice, bob" {
+		t.Fatalf("env admins = %q, %v", cfg.Admins, err)
+	}
+	cfg, err = parseServeConfig([]string{"--admins", "carol"}, mapGetenv(map[string]string{"LOCKIN_ADMINS": "Alice"}))
+	if err != nil || cfg.Admins != "carol" {
+		t.Fatalf("flag must override env: %q, %v", cfg.Admins, err)
+	}
+}

@@ -29,6 +29,11 @@
       };
     }
 
+    const adminRoot = adminPrefix(pathname);
+    if (adminRoot !== null) {
+      return { roomId: 'default', rootPrefix: adminRoot, isRoomRoute: false, isAdminRoute: true };
+    }
+
     let prefix = pathname.replace(/\/+$/, '');
     if (prefix.endsWith('/index.html')) {
       prefix = prefix.slice(0, -'/index.html'.length);
@@ -51,10 +56,17 @@
     };
   }
 
+  // /admin (or /sub/admin behind a path prefix) is the usage page, not a room.
+  function adminPrefix(pathname) {
+    const m = (pathname || '').match(/^(.*?)\/admin\/?$/);
+    return m ? m[1].replace(/\/+$/, '') : null;
+  }
+
   const ROUTE = resolveRoute();
   const ROOT_PREFIX = ROUTE.rootPrefix;
   const ROOM_ID = ROUTE.roomId;
   const IS_ROOM_ROUTE = ROUTE.isRoomRoute;
+  const IS_ADMIN_ROUTE = ROUTE.isAdminRoute === true;
   const API_BASE = ROOT_PREFIX + '/api/r/' + encodeURIComponent(ROOM_ID);
   const GLOBAL_API = ROOT_PREFIX + '/api';
   const VENDOR_BASE = ROOT_PREFIX + '/vendor';
@@ -1467,7 +1479,8 @@
   // Hosted Chrome, Dashboard & Auth
   // --------------------------------------------------------------------------
   function isHostedMode() {
-    return Boolean(app.globalMeta && app.globalMeta.hosted === true);
+    // The admin page uses the dashboard chrome in every mode.
+    return IS_ADMIN_ROUTE || Boolean(app.globalMeta && app.globalMeta.hosted === true);
   }
 
   function renderHostedChrome() {
@@ -1687,8 +1700,199 @@
     });
   }
 
+  // --------------------------------------------------------------------------
+  // Usage stats (dashboard "YOUR USAGE" and the /admin page)
+  // --------------------------------------------------------------------------
+  // BEGIN USAGE FORMAT
+  const PURPOSE_LABELS = {
+    generate: 'QUESTION GENERATION',
+    verify: 'ANSWER VERIFIER',
+    diagnose: 'MISS DIAGNOSIS',
+    clarify: 'ASK WHY',
+    grade: 'SHORT-ANSWER GRADING',
+    index_source: 'SKILL INDEXING',
+    vision: 'IMAGE / PDF READING',
+    bench: 'BENCHMARK',
+    other: 'OTHER'
+  };
+
+  function purposeLabel(p) {
+    const key = String(p || 'other');
+    return PURPOSE_LABELS[key] || key.toUpperCase();
+  }
+
+  // 1234 -> "1,234"; anything non-numeric -> "0".
+  function fmtCount(n) {
+    const v = Number(n);
+    return Number.isFinite(v) ? Math.round(v).toLocaleString('en-US') : '0';
+  }
+
+  function tokenSum(t) {
+    return (Number(t && t.prompt_tokens) || 0) + (Number(t && t.completion_tokens) || 0);
+  }
+
+  // [{purpose, prompt_tokens, completion_tokens}] -> "QUESTION GENERATION 1,200 · ASK WHY 300"
+  function purposeSummary(list) {
+    const parts = (Array.isArray(list) ? list : [])
+      .map((t) => ({ label: purposeLabel(t.purpose), total: tokenSum(t) }))
+      .filter((t) => t.total > 0)
+      .sort((a, b) => b.total - a.total)
+      .map((t) => t.label + ' ' + fmtCount(t.total));
+    return parts.length ? parts.join(' \u00b7 ') : '--';
+  }
+
+  function fmtWhen(unix) {
+    const v = Number(unix);
+    if (!Number.isFinite(v) || v <= 0) return '--';
+    return new Date(v * 1000).toISOString().slice(0, 16).replace('T', ' ') + ' UTC';
+  }
+  // END USAGE FORMAT
+
+  function setText(id, text) {
+    $(id).textContent = text;
+  }
+
+  function appendRow(tbody, cells, classes) {
+    const tr = document.createElement('tr');
+    cells.forEach((val, idx) => {
+      const td = document.createElement('td');
+      if (classes && classes[idx]) td.className = classes[idx];
+      td.textContent = String(val);
+      tr.appendChild(td);
+    });
+    tbody.appendChild(tr);
+  }
+
+  function emptyRow(tbody, cols, msg) {
+    const tr = document.createElement('tr');
+    const td = document.createElement('td');
+    td.colSpan = cols;
+    td.className = 'rams-empty-note';
+    td.textContent = msg;
+    tr.appendChild(td);
+    tbody.appendChild(tr);
+  }
+
+  function renderPurposeRows(tbody, list, emptyMsg) {
+    tbody.textContent = '';
+    const rows = Array.isArray(list) ? list : [];
+    if (rows.length === 0) {
+      emptyRow(tbody, 4, emptyMsg);
+      return;
+    }
+    rows.forEach((t) => {
+      appendRow(tbody, [purposeLabel(t.purpose), fmtCount(t.calls), fmtCount(t.prompt_tokens), fmtCount(t.completion_tokens)],
+        ['', 'tabnum', 'tabnum', 'tabnum']);
+    });
+  }
+
+  function sumDays(days) {
+    return (Array.isArray(days) ? days : []).reduce((a, d) => a + tokenSum(d), 0);
+  }
+
+  function renderMyStats(st) {
+    const s = st || {};
+    setText('my-stat-answered', fmtCount(s.answered));
+    setText('my-stat-correct', fmtCount(s.correct));
+    const tokens = Array.isArray(s.tokens) ? s.tokens : [];
+    setText('my-stat-tokens', fmtCount(tokens.reduce((a, t) => a + tokenSum(t), 0)));
+    setText('my-stat-tokens-30d', fmtCount(sumDays(s.daily)));
+    renderPurposeRows($('my-stats-body'), tokens, 'NO AI CALLS TRIGGERED BY YOU YET.');
+    $('my-stats-wrap').hidden = false;
+  }
+
+  async function loadMyStats() {
+    try {
+      renderMyStats(await apiGlobal('/me/stats'));
+    } catch (_) {
+      $('my-stats-wrap').hidden = true; // optional section: stay quiet when it cannot load
+    }
+  }
+
+  function renderAdminStats(st) {
+    const s = st || {};
+    const totals = Array.isArray(s.totals) ? s.totals : [];
+    setText('admin-stat-calls', fmtCount(totals.reduce((a, t) => a + (Number(t.calls) || 0), 0)));
+    setText('admin-stat-prompt', fmtCount(totals.reduce((a, t) => a + (Number(t.prompt_tokens) || 0), 0)));
+    setText('admin-stat-completion', fmtCount(totals.reduce((a, t) => a + (Number(t.completion_tokens) || 0), 0)));
+    setText('admin-stat-30d', fmtCount(sumDays(s.daily)));
+    renderPurposeRows($('admin-purpose-body'), totals, 'NO AI CALLS RECORDED YET.');
+
+    const dailyBody = $('admin-daily-body');
+    dailyBody.textContent = '';
+    const days = (Array.isArray(s.daily) ? s.daily : []).filter((d) => Number(d.calls) > 0).reverse();
+    if (days.length === 0) emptyRow(dailyBody, 4, 'NO AI CALLS IN THE LAST 30 DAYS.');
+    days.forEach((d) => {
+      appendRow(dailyBody, [d.day, fmtCount(d.calls), fmtCount(d.prompt_tokens), fmtCount(d.completion_tokens)],
+        ['nowrap', 'tabnum', 'tabnum', 'tabnum']);
+    });
+
+    const usersBody = $('admin-users-body');
+    usersBody.textContent = '';
+    const users = Array.isArray(s.users) ? s.users : [];
+    if (users.length === 0) emptyRow(usersBody, 7, 'NO USERS YET.');
+    users.forEach((u) => {
+      const name = (u.username || u.display_name || u.user_id || '?') + (u.is_guest ? ' (guest)' : '');
+      appendRow(usersBody, [name, fmtCount(u.answered), fmtCount(u.correct), fmtCount(u.calls),
+        fmtCount(u.prompt_tokens), fmtCount(u.completion_tokens), fmtWhen(u.last_activity)],
+      ['wrap', 'tabnum', 'tabnum', 'tabnum', 'tabnum', 'tabnum', 'nowrap']);
+    });
+
+    const roomsBody = $('admin-rooms-body');
+    roomsBody.textContent = '';
+    const rooms = Array.isArray(s.rooms) ? s.rooms : [];
+    if (rooms.length === 0) emptyRow(roomsBody, 8, 'NO ROOMS YET.');
+    rooms.forEach((r) => {
+      appendRow(roomsBody, [(r.title || r.room_id || '?') + (r.deleted ? ' (deleted)' : ''), r.owner || '--',
+        r.deleted ? '--' : fmtCount(r.generated), r.deleted ? '--' : fmtCount(r.answered),
+        r.deleted ? '--' : fmtCount(r.correct), fmtCount(r.calls), fmtCount(tokenSum(r)), purposeSummary(r.tokens)],
+      ['wrap', 'wrap', 'tabnum', 'tabnum', 'tabnum', 'tabnum', 'tabnum', 'wrap']);
+    });
+  }
+
+  function showAdminGate(msg) {
+    $('admin-content').hidden = true;
+    $('admin-gate').hidden = false;
+    setText('admin-gate-msg', msg);
+  }
+
+  async function loadAdminStats() {
+    try {
+      renderAdminStats(await apiGlobal('/admin/stats'));
+      $('admin-gate').hidden = true;
+      $('admin-content').hidden = false;
+    } catch (err) {
+      if (err.status === 404) showAdminGate('THE ADMIN PAGE IS NOT ENABLED ON THIS SERVER.');
+      else if (err.status === 403) showAdminGate('ADMINS ONLY. THIS ACCOUNT IS NOT ON THE ADMIN LIST.');
+      else if (err.status === 401) showAdminGate('SIGN IN FIRST, THEN OPEN THIS PAGE AGAIN.');
+      else showAdminGate('COULD NOT LOAD USAGE STATS: ' + err.message);
+    }
+  }
+
+  async function showAdminView() {
+    const gm = app.globalMeta || {};
+    if (gm.hosted === true && !gm.user) {
+      // Sign in on the dashboard first; ?next brings the visitor back here.
+      window.location.replace((ROOT_PREFIX || '') + '/?next=' + encodeURIComponent((ROOT_PREFIX || '') + '/admin'));
+      return;
+    }
+    hideRoomStages();
+    dom.joinGate.hidden = true;
+    dom.hostedView.hidden = true;
+    renderHostedChrome();
+    dom.stripSession.textContent = 'LOCKIN // ADMIN';
+    dom.stripTopic.textContent = 'USAGE STATS';
+    dom.stripConstraint.textContent = 'ADMINS ONLY';
+    $('admin-view').hidden = false;
+    $('admin-refresh').addEventListener('click', loadAdminStats);
+    await loadAdminStats();
+  }
+
   async function loadHostedDashboard() {
     if (!app.globalMeta || !app.globalMeta.user) return;
+    $('dash-admin-link').href = (ROOT_PREFIX || '') + '/admin';
+    $('dash-admin-link').hidden = app.globalMeta.is_admin !== true;
+    loadMyStats();
     try {
       const res = await apiGlobal('/rooms');
       const rooms = Array.isArray(res) ? res : ((res && (res.rooms || res.items)) || []);
@@ -5790,6 +5994,11 @@
 
     try {
       await fetchGlobalMeta();
+      if (IS_ADMIN_ROUTE) {
+        await showAdminView();
+        initUiBuildWatch();
+        return;
+      }
       if (isHostedMode() && !IS_ROOM_ROUTE) {
         renderHostedView();
         initUiBuildWatch();

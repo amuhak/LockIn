@@ -245,6 +245,8 @@ type ClarifyWaitContext struct {
 	QuestionPrompt string          `json:"question_prompt"`
 	Explanation    string          `json:"explanation"`
 	Thread         []UntrustedText `json:"thread,omitempty"`
+	// AskerID is the learner who sent the message (usage attribution only; never sent to agents).
+	AskerID string `json:"-"`
 }
 
 // GradeSubmissionItem wraps a single learner's short-answer submission for AI/agent grading.
@@ -3280,6 +3282,7 @@ func (h *Hub) checkPendingWaitWorkFilteredLocked(includeClarifyAndGrade, include
 				RoomState:   h.room.State,
 				Clarify: &ClarifyWaitContext{
 					MessageID:      pending.ID,
+					AskerID:        derefStr(pending.UserID),
 					AuthorName:     pending.SenderName,
 					IsDispute:      pending.IsDispute,
 					WrappedText:    agent.WrapUntrusted("clarify:"+pending.SenderName, pending.Content),
