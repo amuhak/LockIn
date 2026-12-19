@@ -173,8 +173,9 @@ func TestRoomCapsConcurrentConversions(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if status, dto := e.upload(t, "one-more.png", pngLabel("more"), nil); status != http.StatusTooManyRequests {
-		t.Errorf("51st converting source = %d %v, want 429", status, dto)
+	r, raw := doMultipartUpload(t, e.owner, e.base+"/sources", "file", "one-more.png", pngLabel("more"), nil)
+	if r.StatusCode != http.StatusTooManyRequests || r.Header.Get("Retry-After") == "" {
+		t.Errorf("source over the cap = %d (Retry-After %q) %s, want 429 with Retry-After", r.StatusCode, r.Header.Get("Retry-After"), raw)
 	}
 	// Text uploads convert synchronously and are not held back.
 	if status, _ := e.upload(t, "notes.md", []byte("# fine\nstill ok"), nil); status != http.StatusCreated {

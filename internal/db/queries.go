@@ -2700,7 +2700,8 @@ type SourceIndexState struct {
 	Error         string
 	ProgressDone  int
 	ProgressTotal int
-	PagesBytes    int64 // rasterized page images on disk (set by GetSourceIndexState only)
+	PagesBytes    int64  // rasterized page images on disk (set by GetSourceIndexState only)
+	Flag          string // set when the vision output still looked like a placeholder (SourceIndexStates only)
 }
 
 // SetSourceIndexStatus records a source's processing status (errMsg only for failures).
@@ -2716,7 +2717,7 @@ func (d *DB) SetSourceIndexStatus(sourceID, status, errMsg string) error {
 
 // SourceIndexStates returns the processing status of every source in a room, keyed by source ID.
 func (d *DB) SourceIndexStates(roomID string) (map[string]SourceIndexState, error) {
-	rows, err := d.sql.Query(`SELECT id, index_status, index_error, progress_done, progress_total FROM sources WHERE room_id = ?`, roomID)
+	rows, err := d.sql.Query(`SELECT id, index_status, index_error, progress_done, progress_total, convert_flag FROM sources WHERE room_id = ?`, roomID)
 	if err != nil {
 		return nil, fmt.Errorf("db.SourceIndexStates: %w", err)
 	}
@@ -2725,7 +2726,7 @@ func (d *DB) SourceIndexStates(roomID string) (map[string]SourceIndexState, erro
 	for rows.Next() {
 		var id string
 		var st SourceIndexState
-		if err := rows.Scan(&id, &st.Status, &st.Error, &st.ProgressDone, &st.ProgressTotal); err != nil {
+		if err := rows.Scan(&id, &st.Status, &st.Error, &st.ProgressDone, &st.ProgressTotal, &st.Flag); err != nil {
 			return nil, fmt.Errorf("db.SourceIndexStates: %w", err)
 		}
 		out[id] = st

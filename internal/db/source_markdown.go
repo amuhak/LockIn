@@ -22,22 +22,28 @@ type SourceContent struct {
 	Markdown string
 	Chunks   []SourceChunkInput
 	// ClearOriginal blanks storage_path (the caller deletes the file) so the source no longer
-	// claims an original, and byte_size becomes the Markdown size.
+	// claims an original, and byte_size becomes the Markdown size. Without it the original and
+	// byte_size are left alone.
 	ClearOriginal bool
+	// Flag marks content that may be incomplete (shown in the UI); "" clears any earlier flag.
+	Flag string
 }
 
 // ReplaceSourceContent atomically swaps a source's Markdown and chunks for new ones and marks
-// its progress finished. byte_size becomes len(Markdown) so quota counts only stored Markdown.
+// its progress finished. With ClearOriginal, byte_size becomes len(Markdown) so quota counts
+// only stored Markdown.
 func (d *DB) ReplaceSourceContent(roomID, sourceID string, c SourceContent) error {
 	err := d.withTx(func(tx *sql.Tx) error {
 		// The status is cleared in the same transaction as the content swap so a crash cannot
 		// leave finished content marked "converting".
-		q := `UPDATE sources SET markdown = ?, byte_size = ?, progress_done = 0, progress_total = 0,
-			pages_bytes = 0, index_status = '', index_error = ''`
+		q := `UPDATE sources SET markdown = ?, progress_done = 0, progress_total = 0,
+			pages_bytes = 0, index_status = '', index_error = '', convert_flag = ?`
+		args := []any{c.Markdown, c.Flag}
 		if c.ClearOriginal {
-			q += `, storage_path = ''`
+			q += `, byte_size = ?, storage_path = ''`
+			args = append(args, len(c.Markdown))
 		}
-		res, err := tx.Exec(q+` WHERE room_id = ? AND id = ?`, c.Markdown, len(c.Markdown), roomID, sourceID)
+		res, err := tx.Exec(q+` WHERE room_id = ? AND id = ?`, append(args, roomID, sourceID)...)
 		if err != nil {
 			return err
 		}
@@ -105,7 +111,7 @@ func (d *DB) ListConvertCandidates() ([]ConvertCandidate, error) {
 		SELECT s.room_id, s.id, s.filename, s.storage_path, s.sha256, s.index_status, s.approved,
 		       r.brain_mode, s.progress_total, s.markdown <> '', s.convert_attempts
 		FROM sources s JOIN rooms r ON r.id = s.room_id
-		WHERE s.index_status = ? OR (s.storage_path <> '' AND (s.index_status IN (?, ?) OR (s.index_status = '' AND s.approved = 0)))
+		WHERE s.index_status = ? OR (s.storage_path <> '' AND s.convert_flag = '' AND (s.index_status IN (?, ?) OR (s.index_status = '' AND s.approved = 0)))
 		ORDER BY s.created_at`, SourceIndexConverting, SourceIndexUnread, SourceIndexFailed)
 	if err != nil {
 		return nil, fmt.Errorf("db.ListConvertCandidates: %w", err)

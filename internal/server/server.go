@@ -136,6 +136,9 @@ type sourceDTO struct {
 	// ProgressDone/ProgressTotal count converted pages while index_status is "converting".
 	ProgressDone  int `json:"progress_done,omitempty"`
 	ProgressTotal int `json:"progress_total,omitempty"`
+	// ConversionFlag is set when the vision model's output still looked like a placeholder
+	// ("$$...$$", empty, "[...]") after a retry; the content may be incomplete.
+	ConversionFlag string `json:"conversion_flag,omitempty"`
 
 	// Upload-only diagnostics (e.g. most PDF pages had no extractable text).
 	EmptyPagesSkipped int      `json:"empty_pages_skipped,omitempty"`
@@ -2110,34 +2113,95 @@ func (s *Server) handleUploadSource(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	r.Body = http.MaxBytesReader(w, r.Body, library.MaxUploadBytes+(2<<20))
-	if err := r.ParseMultipartForm(library.MaxUploadBytes); err != nil {
-		var maxErr *http.MaxBytesError
-		if errors.As(err, &maxErr) {
-			writeErrorJSON(w, r, http.StatusRequestEntityTooLarge, "upload exceeds 25 MiB limit")
-			return
-		}
+	// Parts are streamed, never spooled: the body cap allows a .zip, but the file part's limit is
+	// decided from its sanitized filename as soon as it arrives (25 MiB, or 90 MiB for a zip that
+	// first wins an unpack slot), so a refused upload costs at most that much memory and no disk.
+	r.Body = http.MaxBytesReader(w, r.Body, library.MaxZipUploadBytes+(2<<20))
+	mr, err := r.MultipartReader()
+	if err != nil {
 		writeErrorJSON(w, r, http.StatusBadRequest, "invalid multipart upload: "+err.Error())
 		return
 	}
-	if r.MultipartForm != nil {
-		defer func() { _ = r.MultipartForm.RemoveAll() }()
+	tooBig := func(err error) bool {
+		var maxErr *http.MaxBytesError
+		return errors.As(err, &maxErr)
 	}
-
-	file, header, err := r.FormFile("file")
-	if err != nil {
+	const maxFormFieldBytes = 16 << 20 // extracted_pages carries a PDF's whole text layer
+	var (
+		data      []byte
+		haveFile  bool
+		cleanName string
+		fields    = map[string]string{}
+	)
+	for {
+		part, err := mr.NextPart()
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			if tooBig(err) {
+				writeErrorJSON(w, r, http.StatusRequestEntityTooLarge, "upload exceeds 90 MiB limit (25 MiB for files other than .zip)")
+				return
+			}
+			writeErrorJSON(w, r, http.StatusBadRequest, "invalid multipart upload: "+err.Error())
+			return
+		}
+		switch name := part.FormName(); {
+		case name == "file" && part.FileName() != "" && !haveFile:
+			haveFile = true
+			cleanName = library.SanitizeFilename(part.FileName())
+			if cleanName == "" {
+				writeErrorJSON(w, r, http.StatusBadRequest, "invalid or unsafe filename")
+				return
+			}
+			limit, limitMsg := int64(library.MaxUploadBytes), "file size exceeds 25 MiB limit"
+			if library.IsZipName(cleanName) {
+				limit, limitMsg = library.MaxZipUploadBytes, "zip size exceeds 90 MiB limit"
+				// Take the unpack slot before reading the archive into memory, so at most
+				// cap(zipSlots) archives are ever resident at once. The name is sanitized first:
+				// that is what dispatches below, so a name only sanitizing turns into ".zip"
+				// ("x.zip.") must not dodge the slot.
+				select {
+				case zipSlots <- struct{}{}:
+					defer func() { <-zipSlots }()
+				default:
+					w.Header().Set("Retry-After", "5")
+					writeErrorJSON(w, r, http.StatusTooManyRequests, "the server is busy unpacking other zip files; retry shortly")
+					return
+				}
+			}
+			data, err = io.ReadAll(io.LimitReader(part, limit+1))
+			if err != nil {
+				if tooBig(err) {
+					writeErrorJSON(w, r, http.StatusRequestEntityTooLarge, limitMsg)
+					return
+				}
+				writeErrorJSON(w, r, http.StatusBadRequest, "failed reading uploaded file")
+				return
+			}
+			if int64(len(data)) > limit {
+				writeErrorJSON(w, r, http.StatusRequestEntityTooLarge, limitMsg)
+				return
+			}
+		case name == "tag" || name == "extracted_pages" || name == "page_count":
+			b, err := io.ReadAll(io.LimitReader(part, maxFormFieldBytes+1))
+			if err != nil {
+				if tooBig(err) {
+					writeErrorJSON(w, r, http.StatusRequestEntityTooLarge, "upload exceeds 90 MiB limit (25 MiB for files other than .zip)")
+					return
+				}
+				writeErrorJSON(w, r, http.StatusBadRequest, "invalid multipart upload: "+err.Error())
+				return
+			}
+			if len(b) > maxFormFieldBytes {
+				writeErrorJSON(w, r, http.StatusRequestEntityTooLarge, "form field "+name+" is too large")
+				return
+			}
+			fields[name] = string(b)
+		}
+	}
+	if !haveFile {
 		writeErrorJSON(w, r, http.StatusBadRequest, "missing multipart file field")
-		return
-	}
-	defer file.Close()
-
-	data, err := io.ReadAll(io.LimitReader(file, library.MaxUploadBytes+1))
-	if err != nil {
-		writeErrorJSON(w, r, http.StatusBadRequest, "failed reading uploaded file")
-		return
-	}
-	if int64(len(data)) > library.MaxUploadBytes {
-		writeErrorJSON(w, r, http.StatusRequestEntityTooLarge, "file size exceeds 25 MiB limit")
 		return
 	}
 	if len(data) == 0 {
@@ -2145,13 +2209,7 @@ func (s *Server) handleUploadSource(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	cleanName := library.SanitizeFilename(header.Filename)
-	if cleanName == "" {
-		writeErrorJSON(w, r, http.StatusBadRequest, "invalid or unsafe filename")
-		return
-	}
-
-	tag := strings.TrimSpace(r.FormValue("tag"))
+	tag := strings.TrimSpace(fields["tag"])
 	if tag == "" {
 		tag = "notes"
 	}
@@ -2176,12 +2234,15 @@ func (s *Server) handleUploadSource(w http.ResponseWriter, r *http.Request) {
 
 	up.name = cleanName
 	up.data = data
-	up.clientPages = []byte(strings.TrimSpace(r.FormValue("extracted_pages")))
-	if n, err := strconv.Atoi(strings.TrimSpace(r.FormValue("page_count"))); err == nil && n > 0 {
+	up.clientPages = []byte(strings.TrimSpace(fields["extracted_pages"]))
+	if n, err := strconv.Atoi(strings.TrimSpace(fields["page_count"])); err == nil && n > 0 {
 		up.pageCount = n
 	}
 	res, ierr := s.ingestSource(r.Context(), up)
 	if ierr != nil {
+		if ierr.status == http.StatusTooManyRequests {
+			w.Header().Set("Retry-After", "10")
+		}
 		writeErrorJSON(w, r, ierr.status, ierr.msg)
 		return
 	}
@@ -2275,7 +2336,7 @@ func (s *Server) ingestSource(ctx context.Context, in sourceIngest) (*ingestResu
 			return nil, &ingestError{http.StatusInternalServerError, "", err.Error()}
 		}
 		if n >= maxConvertingPerRoom {
-			return nil, &ingestError{http.StatusTooManyRequests, library.SkipOverQuota, fmt.Sprintf("too many files are converting in this room (max %d); wait for some to finish", maxConvertingPerRoom)}
+			return nil, &ingestError{http.StatusTooManyRequests, library.SkipQueueFull, fmt.Sprintf("the conversion queue for this room is full (%d files waiting); retry shortly", maxConvertingPerRoom)}
 		}
 	}
 
@@ -2379,7 +2440,10 @@ type zipAddedDTO struct {
 	Entry string `json:"entry"`
 }
 
-// zipSlots bounds concurrent zip unpacking server-wide (each holds up to ~2x25 MiB in memory).
+// zipSlots bounds concurrent zip unpacking server-wide. handleUploadSource takes a slot before
+// it reads a zip upload into memory and holds it until the upload is done, so at most
+// cap(zipSlots) archives (each up to 90 MiB, plus ~2x25 MiB for the entry being unpacked) are
+// resident at once. Non-zip uploads read at most 25 MiB each and need no slot.
 var zipSlots = make(chan struct{}, 2)
 
 // handleZipUpload unpacks an uploaded .zip and ingests each entry through ingestSource.
@@ -2390,15 +2454,9 @@ var zipSlots = make(chan struct{}, 2)
 // decompressed ceiling, compression ratio, corrupt/lying entry, timeout) the zip is rolled back:
 // every source this zip already added is deleted (DB rows, chunks and files) and nothing is
 // announced or indexed, so quota accounting returns to its pre-upload state.
+//
+// The caller must hold a zipSlots slot (taken before the archive was read into memory).
 func (s *Server) handleZipUpload(w http.ResponseWriter, r *http.Request, hub *room.Hub, up sourceIngest, zipData []byte) {
-	select {
-	case zipSlots <- struct{}{}:
-		defer func() { <-zipSlots }()
-	default:
-		writeErrorJSON(w, r, http.StatusTooManyRequests, "the server is busy unpacking other zip files; retry shortly")
-		return
-	}
-
 	ctx, cancel := context.WithTimeout(r.Context(), library.BulkZipTimeout)
 	defer cancel()
 
@@ -2845,6 +2903,7 @@ func withIndexState(dto sourceDTO, states map[string]db.SourceIndexState) source
 	if st, ok := states[dto.ID]; ok {
 		dto.IndexStatus, dto.IndexError = st.Status, st.Error
 		dto.ProgressDone, dto.ProgressTotal = st.ProgressDone, st.ProgressTotal
+		dto.ConversionFlag = st.Flag
 	}
 	return dto
 }

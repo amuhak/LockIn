@@ -59,10 +59,11 @@ type fakeVL struct {
 	srv     *httptest.Server
 	lastReq map[string]any
 
-	truncate bool          // finish_reason "length" on every reply
-	hold     chan struct{} // when set, requests wait here (or for the client to give up)
-	entered  chan struct{} // receives one value per request that reaches the handler
-	gaveUp   chan struct{} // receives one value per request whose client disconnected while held
+	truncate bool                         // finish_reason "length" on every reply
+	override func(labels []string) string // when set, the reply content for single-image requests
+	hold     chan struct{}                // when set, requests wait here (or for the client to give up)
+	entered  chan struct{}                // receives one value per request that reaches the handler
+	gaveUp   chan struct{}                // receives one value per request whose client disconnected while held
 }
 
 func newFakeVL(t *testing.T) *fakeVL {
@@ -118,7 +119,9 @@ func newFakeVL(t *testing.T) *fakeVL {
 		var out strings.Builder
 		for i, l := range labels {
 			text := fmt.Sprintf("# Heading %s\n\nContent of %s with $x^2$.", l, l)
-			if len(labels) == 1 {
+			if len(labels) == 1 && f.override != nil {
+				out.WriteString(f.override(labels))
+			} else if len(labels) == 1 {
 				out.WriteString(text)
 			} else if garble {
 				out.WriteString(text + "\n\n")

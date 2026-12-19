@@ -29,6 +29,9 @@ import (
 const (
 	// MaxUploadBytes caps an individual uploaded source file at 25 MiB.
 	MaxUploadBytes = 25 << 20
+	// MaxZipUploadBytes caps an uploaded .zip archive at 90 MiB, so a request stays under
+	// Cloudflare's 100 MB body limit. Its entries are still capped by MaxUploadBytes each.
+	MaxZipUploadBytes = 90 << 20
 	// MaxRoomQuotaBytes caps total stored source bytes per room at 100 MiB in hosted mode.
 	MaxRoomQuotaBytes = 100 << 20
 	// MaxZipEntries caps total entries allowed in an uploaded DOCX/PPTX archive.

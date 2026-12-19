@@ -32,9 +32,11 @@ const (
 	maxPagesBatchBytes = 64 << 20
 	// maxPDFPages is the most pages a PDF upload may announce.
 	maxPDFPages = 2000
-	// maxConvertingPerRoom bounds sources waiting for or in vision conversion in one room, so
-	// one member cannot flood the single FIFO.
-	maxConvertingPerRoom = 50
+	// maxConvertingPerRoom bounds sources waiting for or in vision conversion in one room. It
+	// matches the zip entry cap so a whole notes folder can be queued at once; the queue is
+	// round-robin across rooms, so a big room delays but never starves another, and the storage
+	// quota (raw bytes count until converted) bounds disk.
+	maxConvertingPerRoom = 500
 	// maxConvertAttempts caps automatic vision retries of one source (restarts included).
 	maxConvertAttempts = 3
 )
@@ -69,12 +71,14 @@ func (c visionDBCache) PutPage(sha256, scope string, page int, markdown string) 
 
 type convertJob struct{ kind, roomID, sourceID string }
 
-// convertQueue is a FIFO of conversion jobs run by up to `workers` goroutines that exist only
-// while there is work. Jobs carry no state beyond the source ID: everything else lives in the DB
-// and the uploads dir, so a restart can rebuild the queue.
+// convertQueue runs conversion jobs on up to `workers` goroutines that exist only while there is
+// work. Jobs are FIFO within a room and round-robin between rooms: each pick takes the next
+// room's oldest job, so one room's backlog cannot starve another. Jobs carry no state beyond the
+// source ID: everything else lives in the DB and the uploads dir, so a restart can rebuild the queue.
 type convertQueue struct {
 	mu      sync.Mutex
-	jobs    []convertJob
+	byRoom  map[string][]convertJob
+	ring    []string        // rooms with queued jobs, in service order
 	active  map[string]bool // source IDs queued or running
 	running int
 	workers int
@@ -86,7 +90,7 @@ func newConvertQueue(workers int, run func(convertJob)) *convertQueue {
 	if workers < 1 {
 		workers = 1
 	}
-	return &convertQueue{workers: workers, run: run, active: map[string]bool{}}
+	return &convertQueue{workers: workers, run: run, active: map[string]bool{}, byRoom: map[string][]convertJob{}}
 }
 
 // enqueue adds a job unless one for the same source is already queued or running.
@@ -97,7 +101,10 @@ func (q *convertQueue) enqueue(j convertJob) bool {
 		return false
 	}
 	q.active[j.sourceID] = true
-	q.jobs = append(q.jobs, j)
+	if len(q.byRoom[j.roomID]) == 0 {
+		q.ring = append(q.ring, j.roomID)
+	}
+	q.byRoom[j.roomID] = append(q.byRoom[j.roomID], j)
 	q.idle.Add(1)
 	if q.running < q.workers {
 		q.running++
@@ -106,16 +113,34 @@ func (q *convertQueue) enqueue(j convertJob) bool {
 	return true
 }
 
+// next pops the oldest job of the room at the head of the ring and rotates that room to the back
+// (or drops it when it has nothing left). Caller holds q.mu.
+func (q *convertQueue) next() (convertJob, bool) {
+	if len(q.ring) == 0 {
+		return convertJob{}, false
+	}
+	room := q.ring[0]
+	q.ring = q.ring[1:]
+	jobs := q.byRoom[room]
+	j := jobs[0]
+	if len(jobs) == 1 {
+		delete(q.byRoom, room)
+	} else {
+		q.byRoom[room] = jobs[1:]
+		q.ring = append(q.ring, room)
+	}
+	return j, true
+}
+
 func (q *convertQueue) work() {
 	for {
 		q.mu.Lock()
-		if len(q.jobs) == 0 {
+		j, ok := q.next()
+		if !ok {
 			q.running--
 			q.mu.Unlock()
 			return
 		}
-		j := q.jobs[0]
-		q.jobs = q.jobs[1:]
 		q.mu.Unlock()
 
 		func() {
@@ -239,16 +264,20 @@ func (s *Server) convertImage(ctx context.Context, src *db.SourceRow) {
 	}
 	_ = s.db.SetSourceIndexStatus(src.ID, db.SourceIndexConverting, "")
 	_ = s.db.SetSourceProgress(src.ID, 0, 1)
-	md, err := s.visionConv.ConvertImage(ctx, src.SHA256, library.ImageMIME(src.Filename), raw)
+	page, err := s.visionConv.ConvertImageDetailed(ctx, src.SHA256, library.ImageMIME(src.Filename), raw)
 	if err != nil {
 		s.failConversion(src, err)
 		return
 	}
-	if strings.TrimSpace(md) == "" {
+	if strings.TrimSpace(page.Markdown) == "" {
 		s.failConversion(src, errors.New("the vision model returned no text for this image"))
 		return
 	}
-	s.completeConversion(src, md)
+	flag := ""
+	if page.Flag != "" {
+		flag = "The vision model returned a placeholder (" + page.Flag + ") for this image, even after a retry. The text may be incomplete."
+	}
+	s.completeConversion(src, page.Markdown, flag)
 }
 
 func (s *Server) convertPDF(ctx context.Context, src *db.SourceRow) {
@@ -265,34 +294,57 @@ func (s *Server) convertPDF(ctx context.Context, src *db.SourceRow) {
 	// Page images come from the browser, so transcripts are cached under the hash of each
 	// image (scoped to the room and owned by this source), never under the PDF's hash.
 	conv := s.visionConv.WithCache(visionDBCache{db: s.db, sourceID: src.ID})
-	pages, err := conv.ConvertPagesByContent(ctx, src.RoomID, total,
+	pages, err := conv.ConvertPagesByContentDetailed(ctx, src.RoomID, total,
 		func(i int) ([]byte, string, error) { return s.libStore.ReadPage(src.RoomID, src.ID, i+1) },
 		func(done, total int) { _ = s.db.SetSourceProgress(src.ID, done, total) })
 	if err != nil {
 		s.fallbackToTextLayer(src, err)
 		return
 	}
-	md := library.VisionPagesMarkdown(pages)
+	texts := make([]string, len(pages))
+	var flagged []string
+	for i, p := range pages {
+		texts[i] = p.Markdown
+		if p.Flag != "" {
+			flagged = append(flagged, strconv.Itoa(i+1))
+		}
+	}
+	md := library.VisionPagesMarkdown(texts)
 	if strings.TrimSpace(md) == "" {
 		s.fallbackToTextLayer(src, errors.New("the vision model returned no text for any page"))
 		return
 	}
-	s.completeConversion(src, md)
+	flag := ""
+	if len(flagged) > 0 {
+		shown := flagged
+		if len(shown) > 12 {
+			shown = append(shown[:12:12], "...")
+		}
+		flag = "Page(s) " + strings.Join(shown, ", ") + " still looked like a placeholder or were empty after a retry. The text may be incomplete."
+	}
+	s.completeConversion(src, md, flag)
 }
 
 // completeConversion stores the Markdown and its chunks (clearing the converting state in the
 // same transaction), deletes the original and page images, and hands the source on to skill
-// indexing / agent notification.
-func (s *Server) completeConversion(src *db.SourceRow, md string) {
+// indexing / agent notification. A non-empty flag marks output that still looked like a
+// placeholder: the Markdown is stored and flagged for the UI, and the original file is kept
+// (page images are dropped either way).
+func (s *Server) completeConversion(src *db.SourceRow, md, flag string) {
 	chunks := markdownChunks(md, src.Filename)
-	err := s.db.ReplaceSourceContent(src.RoomID, src.ID, db.SourceContent{Markdown: md, Chunks: chunks, ClearOriginal: true})
+	err := s.db.ReplaceSourceContent(src.RoomID, src.ID, db.SourceContent{Markdown: md, Chunks: chunks, ClearOriginal: flag == "", Flag: flag})
 	if err != nil {
 		if !errors.Is(err, sql.ErrNoRows) {
 			s.failConversion(src, err)
 		}
 		return
 	}
-	s.deleteOriginals(src)
+	if flag != "" {
+		log.Printf("lockin: source %s (%s) in room %s stored flagged: %s", src.ID, src.Filename, src.RoomID, flag)
+		s.deletePageImages(src)
+	} else {
+		s.deleteOriginals(src)
+	}
 	s.afterConversion(src.RoomID, src.ID)
 }
 
@@ -303,6 +355,11 @@ func (s *Server) deleteOriginals(src *db.SourceRow) {
 			log.Printf("lockin: delete original of source %s: %v", src.ID, err)
 		}
 	}
+	s.deletePageImages(src)
+}
+
+// deletePageImages removes a source's rasterized pages from storage.
+func (s *Server) deletePageImages(src *db.SourceRow) {
 	unlock := s.lockSource(src.ID)
 	_ = s.libStore.RemovePages(src.RoomID, src.ID)
 	unlock()

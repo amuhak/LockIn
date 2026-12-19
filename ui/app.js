@@ -85,6 +85,7 @@
       const err = new Error(errMsg);
       err.status = res.status;
       err.data = data;
+      err.retryAfterMs = (parseInt(res.headers.get('Retry-After') || '', 10) || 0) * 1000;
       if (base === API_BASE && res.status === 404 && /unknown room/i.test(errMsg)) {
         showRoomGone();
       } else if (base === GLOBAL_API && res.status === 401 && !/^\/(auth|meta)(\/|$)/.test(path)) {
@@ -1020,7 +1021,8 @@
   }
 
   // Renders every page and POSTs the images in small batches, so only one batch is in memory.
-  async function uploadPdfPageImages(doc, sourceId, onProgress) {
+  async function uploadPdfPageImages(doc, sourceId, onProgress, retry) {
+    const send = retry || ((fn) => fn());
     const total = doc.numPages;
     const url = '/sources/' + encodeURIComponent(sourceId) + '/pages';
     let batch = [];
@@ -1036,7 +1038,7 @@
         const fd = new FormData();
         fd.append('start', String(start));
         batch.forEach((b, i) => fd.append('page', b, 'page-' + (start + i)));
-        await apiRequest(url, { method: 'POST', body: fd });
+        await send(() => apiRequest(url, { method: 'POST', body: fd }));
         start += batch.length;
         batch = [];
         bytes = 0;
@@ -2970,12 +2972,14 @@
     const ready = count('ready');
     const failed = count('failed');
     const unread = count('unread');
+    const flagged = items.filter((s) => s.conversion_flag).length;
     const parts = [];
     if (converting) parts.push(converting + ' CONVERTING');
     if (processing - converting) parts.push((processing - converting) + ' STILL PROCESSING');
     if (ready) parts.push(ready + ' READY');
     if (failed) parts.push(failed + ' FAILED');
     if (unread) parts.push(unread + ' IMAGES NOT READ');
+    if (flagged) parts.push(flagged + ' MAY BE INCOMPLETE');
     dom.sourcesSummary.hidden = parts.length === 0;
     dom.sourcesSummary.textContent = parts.join(' · ');
     dom.sourcesSummary.classList.toggle('is-busy', processing > 0);
@@ -3067,6 +3071,14 @@
         sub.appendChild(stTag);
       }
 
+      if (src.conversion_flag) {
+        const flagTag = document.createElement('span');
+        flagTag.className = 'rams-status-tag warn';
+        flagTag.textContent = 'MAY BE INCOMPLETE';
+        flagTag.title = String(src.conversion_flag);
+        sub.appendChild(flagTag);
+      }
+
       if (src.enabled === false) {
         const enabledTag = document.createElement('span');
         enabledTag.className = 'rams-status-tag err';
@@ -3154,10 +3166,233 @@
   }
 
   // --------------------------------------------------------------------------
+  // Browser-side .zip reader. A zip is opened in the browser and each entry is fed through the
+  // normal per-file upload, so PDFs get rasterized and no request exceeds the per-file cap.
+  // Reads the end-of-central-directory record and the central directory, then decompresses one
+  // entry at a time (stored or deflate, via DecompressionStream). The limits mirror the server's
+  // zip-bomb guards (library/zipbulk.go) and are enforced on bytes actually produced.
+  // --------------------------------------------------------------------------
+  // BEGIN ZIPREADER
+  // Whether this browser can inflate zip entries (probed once; the constructor throws for an
+  // unsupported format even where DecompressionStream exists).
+  let zipInflateProbe = null;
+  function deflateRawSupported() {
+    if (zipInflateProbe === null) {
+      try {
+        zipInflateProbe = typeof DecompressionStream === 'function' && Boolean(new DecompressionStream('deflate-raw'));
+      } catch (_) {
+        zipInflateProbe = false;
+      }
+    }
+    return zipInflateProbe;
+  }
+
+  const ZIP_MAX_ENTRIES = 500;
+  const ZIP_MAX_TOTAL_BYTES = 100 * 1024 * 1024;
+  const ZIP_MAX_ENTRY_BYTES = 25 * 1024 * 1024;
+  const ZIP_MAX_RATIO = 100;
+  const ZIP_RATIO_MIN_BYTES = 1024 * 1024;
+  const ZIP_MAX_DIRECTORY_BYTES = 16 * 1024 * 1024;
+  const ZIP_NESTED_EXTS = new Set(['.zip', '.jar', '.war', '.7z', '.tar', '.gz', '.tgz', '.bz2', '.xz', '.rar', '.zst']);
+
+  // kind: corrupt | zip64 | too_many | too_large | ratio | entry_too_large | unsupported
+  // Only ratio and too_large (whole-archive ceiling) abort the rest of an archive.
+  class ZipReadError extends Error {
+    constructor(kind, message) {
+      super(message);
+      this.kind = kind;
+    }
+  }
+
+  let zipCrcTable = null;
+  function zipCrc32Update(crc, chunk) {
+    if (!zipCrcTable) {
+      zipCrcTable = new Uint32Array(256);
+      for (let n = 0; n < 256; n++) {
+        let c = n;
+        for (let k = 0; k < 8; k++) c = (c & 1) ? (0xEDB88320 ^ (c >>> 1)) : (c >>> 1);
+        zipCrcTable[n] = c >>> 0;
+      }
+    }
+    for (let i = 0; i < chunk.length; i++) crc = zipCrcTable[(crc ^ chunk[i]) & 0xFF] ^ (crc >>> 8);
+    return crc >>> 0;
+  }
+
+  // Parses the central directory without reading any entry data.
+  async function readZipDirectory(file) {
+    const size = file.size;
+    if (size < 22) throw new ZipReadError('corrupt', 'NOT A VALID ZIP ARCHIVE');
+    const tailLen = Math.min(size, 22 + 65535);
+    const tail = new DataView(await file.slice(size - tailLen).arrayBuffer());
+    let eocd = -1;
+    for (let i = tailLen - 22; i >= 0; i--) {
+      if (tail.getUint32(i, true) === 0x06054b50 && i + 22 + tail.getUint16(i + 20, true) <= tailLen) {
+        eocd = i;
+        break;
+      }
+    }
+    if (eocd < 0) throw new ZipReadError('corrupt', 'NOT A VALID ZIP ARCHIVE');
+    const total = tail.getUint16(eocd + 10, true);
+    const cdSize = tail.getUint32(eocd + 12, true);
+    const cdOffset = tail.getUint32(eocd + 16, true);
+    if (total === 0xFFFF || cdSize === 0xFFFFFFFF || cdOffset === 0xFFFFFFFF) {
+      throw new ZipReadError('zip64', 'ZIP64 ARCHIVES ARE NOT SUPPORTED (LIMIT: ' + ZIP_MAX_ENTRIES + ' FILES, 100 MB); RE-ZIP WITH FEWER FILES');
+    }
+    if (tail.getUint16(eocd + 4, true) !== 0 || tail.getUint16(eocd + 6, true) !== 0) {
+      throw new ZipReadError('corrupt', 'MULTI-PART ZIP ARCHIVES ARE NOT SUPPORTED');
+    }
+    if (total > ZIP_MAX_ENTRIES) {
+      throw new ZipReadError('too_many', 'ZIP HAS ' + total + ' ENTRIES; THE LIMIT IS ' + ZIP_MAX_ENTRIES);
+    }
+    if (cdSize > ZIP_MAX_DIRECTORY_BYTES || cdOffset + cdSize > size) {
+      throw new ZipReadError('corrupt', 'ZIP DIRECTORY IS CORRUPT');
+    }
+    const cd = new DataView(await file.slice(cdOffset, cdOffset + cdSize).arrayBuffer());
+    const decoder = new TextDecoder('utf-8');
+    const entries = [];
+    let p = 0;
+    for (let n = 0; n < total; n++) {
+      if (p + 46 > cd.byteLength || cd.getUint32(p, true) !== 0x02014b50) {
+        throw new ZipReadError('corrupt', 'ZIP DIRECTORY IS CORRUPT');
+      }
+      const madeBy = cd.getUint16(p + 4, true);
+      const flags = cd.getUint16(p + 8, true);
+      const method = cd.getUint16(p + 10, true);
+      const crc = cd.getUint32(p + 16, true);
+      const cSize = cd.getUint32(p + 20, true);
+      const uSize = cd.getUint32(p + 24, true);
+      const nameLen = cd.getUint16(p + 28, true);
+      const extraLen = cd.getUint16(p + 30, true);
+      const commentLen = cd.getUint16(p + 32, true);
+      const extAttr = cd.getUint32(p + 38, true);
+      const localOffset = cd.getUint32(p + 42, true);
+      if (p + 46 + nameLen + extraLen + commentLen > cd.byteLength) {
+        throw new ZipReadError('corrupt', 'ZIP DIRECTORY IS CORRUPT');
+      }
+      if (cSize === 0xFFFFFFFF || uSize === 0xFFFFFFFF || localOffset === 0xFFFFFFFF) {
+        throw new ZipReadError('zip64', 'ZIP64 ENTRIES ARE NOT SUPPORTED; RE-ZIP WITH FEWER, SMALLER FILES');
+      }
+      const name = decoder.decode(new Uint8Array(cd.buffer, cd.byteOffset + p + 46, nameLen));
+      const unixMode = (madeBy >> 8) === 3 ? (extAttr >>> 16) : 0;
+      entries.push({
+        name: name,
+        flags: flags,
+        method: method,
+        crc: crc,
+        cSize: cSize,
+        uSize: uSize,
+        localOffset: localOffset,
+        isDir: /[\/\\]$/.test(name) || (extAttr & 0x10) !== 0 || (unixMode & 0xF000) === 0x4000,
+        isSymlink: (unixMode & 0xF000) === 0xA000
+      });
+      p += 46 + nameLen + extraLen + commentLen;
+    }
+    return entries;
+  }
+
+  function zipUnsafePath(name) {
+    if (!name || name.indexOf('\0') >= 0) return true;
+    const n = name.replace(/\\/g, '/');
+    if (n.startsWith('/') || /^[A-Za-z]:/.test(n)) return true;
+    return n.split('/').indexOf('..') >= 0;
+  }
+
+  // Returns a skip reason for entries the server would not ingest, or '' for a candidate.
+  function classifyZipEntry(e, acceptedExts) {
+    if (e.isSymlink) return 'SYMLINK';
+    if (zipUnsafePath(e.name)) return 'UNSAFE PATH';
+    const norm = e.name.replace(/\\/g, '/');
+    const segs = norm.split('/');
+    const base = segs[segs.length - 1];
+    if (/^__macosx$/i.test(segs[0]) || base.startsWith('._') || base === '.DS_Store' || base.toLowerCase() === 'thumbs.db') return 'OS METADATA FILE';
+    if (segs.some((s) => s.startsWith('.') && s !== '.' && s !== '..')) return 'HIDDEN FILE OR TOOL FOLDER';
+    if (segs.some((s) => s.toLowerCase() === 'node_modules')) return 'DEPENDENCY FOLDER';
+    const ext = sourceExt(base);
+    if (ZIP_NESTED_EXTS.has(ext)) return 'NESTED ARCHIVE';
+    if (e.flags & 0x41) return 'ENCRYPTED';
+    if (!acceptedExts.has(ext)) return 'UNSUPPORTED TYPE';
+    if (e.method !== 0 && e.method !== 8) return 'UNSUPPORTED COMPRESSION';
+    if (e.uSize === 0 && e.cSize === 0) return 'EMPTY FILE';
+    if (e.uSize > ZIP_MAX_ENTRY_BYTES) return 'TOO LARGE (> 25 MB)';
+    return '';
+  }
+
+  function zipEntryBaseName(name) {
+    const segs = name.replace(/\\/g, '/').split('/');
+    return segs[segs.length - 1];
+  }
+
+  function zipLooksLikeArchive(b) {
+    const starts = (sig) => sig.every((v, i) => b[i] === v);
+    return b.length >= 2 && (
+      starts([0x50, 0x4B, 3, 4]) || starts([0x1F, 0x8B]) || starts([0x37, 0x7A, 0xBC, 0xAF, 0x27, 0x1C]) ||
+      starts([0x52, 0x61, 0x72, 0x21, 0x1A, 0x07]) || starts([0x42, 0x5A, 0x68]) ||
+      starts([0xFD, 0x37, 0x7A, 0x58, 0x5A, 0x00]) || starts([0x28, 0xB5, 0x2F, 0xFD]));
+  }
+
+  // Decompresses one entry into a File. state.total is the archive's running decompressed byte
+  // count (shared by every entry read from it). Limits apply to bytes produced: the stream is
+  // cancelled the moment one is exceeded, whatever the headers declared.
+  async function readZipEntryFile(zipFile, e, state) {
+    if (e.method === 8 && !deflateRawSupported()) {
+      throw new ZipReadError('unsupported', 'THIS BROWSER CANNOT DECOMPRESS ZIP FILES');
+    }
+    const lh = new DataView(await zipFile.slice(e.localOffset, e.localOffset + 30).arrayBuffer());
+    if (lh.byteLength < 30 || lh.getUint32(0, true) !== 0x04034b50) throw new ZipReadError('corrupt', 'CORRUPT ENTRY');
+    const start = e.localOffset + 30 + lh.getUint16(26, true) + lh.getUint16(28, true);
+    if (start + e.cSize > zipFile.size) throw new ZipReadError('corrupt', 'CORRUPT ENTRY (TRUNCATED)');
+    if (e.method === 0 && e.cSize !== e.uSize) throw new ZipReadError('corrupt', 'CORRUPT ENTRY');
+
+    // The smallest cap is the bound; on a tie the archive-level limits win (as on the server).
+    let limit = ZIP_MAX_TOTAL_BYTES - state.total;
+    let kind = 'total';
+    const ratioCap = Math.max(ZIP_RATIO_MIN_BYTES, ZIP_MAX_RATIO * e.cSize);
+    if (ratioCap < limit) { limit = ratioCap; kind = 'ratio'; }
+    if (ZIP_MAX_ENTRY_BYTES < limit) { limit = ZIP_MAX_ENTRY_BYTES; kind = 'entry'; }
+
+    const slice = zipFile.slice(start, start + e.cSize);
+    const stream = e.method === 8 ? slice.stream().pipeThrough(new DecompressionStream('deflate-raw')) : slice.stream();
+    const reader = stream.getReader();
+    const parts = [];
+    let n = 0;
+    let crc = 0xFFFFFFFF;
+    try {
+      for (;;) {
+        const r = await reader.read();
+        if (r.done) break;
+        n += r.value.length;
+        state.total += r.value.length;
+        if (n > limit) {
+          if (kind === 'total') throw new ZipReadError('too_large', 'ZIP EXPANDS BEYOND 100 MB; ABORTED');
+          if (kind === 'ratio') throw new ZipReadError('ratio', 'ENTRY EXCEEDS THE ' + ZIP_MAX_RATIO + ':1 COMPRESSION-RATIO LIMIT (ZIP BOMB GUARD); ABORTED');
+          throw new ZipReadError('entry_too_large', 'TOO LARGE (> 25 MB)');
+        }
+        crc = zipCrc32Update(crc, r.value);
+        parts.push(r.value);
+      }
+    } catch (err) {
+      try { await reader.cancel(); } catch (_) { /* already closed */ }
+      if (err instanceof ZipReadError) throw err;
+      throw new ZipReadError('corrupt', 'CORRUPT ENTRY');
+    }
+    if (n !== e.uSize || ((crc ^ 0xFFFFFFFF) >>> 0) !== e.crc) throw new ZipReadError('corrupt', 'CORRUPT ENTRY (SIZE OR CHECKSUM MISMATCH)');
+    if (n === 0) throw new ZipReadError('empty', 'EMPTY FILE');
+    const base = zipEntryBaseName(e.name);
+    if (parts.length && zipLooksLikeArchive(parts[0]) && !/\.(docx|pptx)$/i.test(base)) {
+      throw new ZipReadError('nested', 'NESTED ARCHIVE');
+    }
+    const out = new File(parts, base);
+    out.__relPath = e.name.replace(/\\/g, '/');
+    return out;
+  }
+  // END ZIPREADER
+
+  // --------------------------------------------------------------------------
   // Sources upload: multi-file, folder drop and .zip, with a per-file status list
   // --------------------------------------------------------------------------
   const SOURCE_NO_FILE_TEXT = 'NO FILE SELECTED (.PDF, .PPTX, .DOCX, .MD, .TXT, CODE, .ZIP)';
   const SOURCE_MAX_FILE_BYTES = 25 * 1024 * 1024; // mirrors library.MaxUploadBytes
+  const SOURCE_MAX_ZIP_BYTES = 90 * 1024 * 1024;  // mirrors library.MaxZipUploadBytes (server-side unzip fallback only)
   const SOURCE_MAX_QUEUE = 500;                   // files accepted per batch (mirrors the server's zip entry cap)
   const SOURCE_UPLOAD_CONCURRENCY = 2;
   const SOURCE_WALK_SKIP_DIRS = new Set(['node_modules', '.git', '__macosx']);
@@ -3299,6 +3534,45 @@
     });
   }
 
+  // A full conversion queue (429) or a room whose storage is held by files still converting (413
+  // quota) is temporary during a bulk upload: wait and retry with backoff instead of skipping the
+  // file. A quota error with nothing converting is real and is rethrown.
+  const SOURCE_BUSY_MAX_WAIT_MS = 45 * 60 * 1000;
+  async function roomHasConversions() {
+    try {
+      const res = await apiRequest('/sources');
+      return ((res && res.sources) || []).some((s) => s.index_status === 'converting');
+    } catch (_) {
+      return false;
+    }
+  }
+
+  // Quota waits apply only to creating a source (opts.quota): a PDF's page batches that hit the
+  // quota give up at once and the PDF settles on its text layer, because two PDFs each waiting
+  // on the other's "converting" status would never finish. 429s wait for the server's
+  // Retry-After (at least the backoff), with jitter so parallel uploads do not retry in step.
+  async function retryWhileBusy(item, fn, opts) {
+    const allowQuota = !opts || opts.quota !== false;
+    const t0 = Date.now();
+    let delay = 2000;
+    for (;;) {
+      try {
+        return await fn();
+      } catch (err) {
+        const status = err && err.status;
+        const queueFull = status === 429;
+        const quota = allowQuota && status === 413 && /quota/i.test(String((err && err.message) || ''));
+        if (!(queueFull || quota) || Date.now() - t0 > SOURCE_BUSY_MAX_WAIT_MS) throw err;
+        if (quota && !(await roomHasConversions())) throw err;
+        item.note = (queueFull ? 'SERVER BUSY OR CONVERSION QUEUE FULL' : 'ROOM STORAGE FULL') + ', WAITING TO RETRY';
+        if (item.onChange) item.onChange();
+        const wait = Math.max(delay, (err && err.retryAfterMs) || 0);
+        await new Promise((resolve) => setTimeout(resolve, wait * (0.75 + Math.random() * 0.5)));
+        delay = Math.min(Math.round(delay * 1.5), 20000);
+      }
+    }
+  }
+
   async function uploadOneSourceFile(item, tag) {
     const file = item.file;
     const fd = new FormData();
@@ -3337,10 +3611,11 @@
     }
     item.note = lower.endsWith('.zip') ? 'UNPACKING' : 'UPLOADING & INDEXING';
     item.onChange();
-    const created = await apiRequest('/sources', { method: 'POST', body: fd });
+    const created = await retryWhileBusy(item, () => apiRequest('/sources', { method: 'POST', body: fd }));
     if (pdfDoc && sendPageImages && created && created.id && created.index_status === 'converting') {
       try {
-        await uploadPdfPageImages(pdfDoc, created.id, (note) => { item.note = note; item.onChange(); });
+        await uploadPdfPageImages(pdfDoc, created.id, (note) => { item.note = note; item.onChange(); },
+          (fn) => retryWhileBusy(item, fn, { quota: false }));
       } catch (err) {
         await abortPdfPageUpload(created.id);
         warnings.push('PAGE IMAGES FAILED (' + String((err && err.message) || 'ERROR').toUpperCase() + '); USING THE PDF TEXT LAYER');
@@ -3350,6 +3625,33 @@
       created.warnings.forEach((w) => warnings.push(String(w).toUpperCase()));
     }
     return { created, warnings };
+  }
+
+  // Builds the child work items of a .zip opened in the browser: skipped entries become
+  // finished "skipped" rows, the rest are queued and decompressed lazily by the worker.
+  async function expandZipItem(item, counts) {
+    const entries = await readZipDirectory(item.file);
+    let declared = 0;
+    const state = { total: 0, aborted: false };
+    entries.forEach((e) => {
+      if (e.isDir) return;
+      const display = e.name.replace(/\\/g, '/');
+      const why = classifyZipEntry(e, sourceAcceptedExts);
+      if (why) {
+        item.children.push({ name: display, status: 'skipped', note: why });
+        counts.skipped++;
+        return;
+      }
+      declared += e.uSize;
+      if (declared > ZIP_MAX_TOTAL_BYTES) {
+        throw new ZipReadError('too_large', 'ZIP DECLARES MORE THAN 100 MB OF CONTENT');
+      }
+      item.children.push({
+        name: display, status: 'queued', note: '', children: [], onChange: item.onChange,
+        zip: { file: item.file, entry: e, state: state }
+      });
+    });
+    return item.children.filter((c) => c.zip);
   }
 
   // Upload the current selection (one or many files, .zip included). Same entry point and
@@ -3366,6 +3668,7 @@
     const tag = dom.sourcesTagSelect.value || 'notes';
     dom.btnSourceUpload.disabled = true;
     dom.sourcesUploadStatus.hidden = false;
+    const clientUnzip = deflateRawSupported();
 
     // Build the queue; types the server would reject are filtered here, before any upload.
     const items = files.map((file, i) => {
@@ -3375,8 +3678,10 @@
         item.status = 'skipped'; item.note = 'TOO MANY FILES (MAX ' + SOURCE_MAX_QUEUE + ')';
       } else if (!sourceAcceptedExts.has(ext) && ext !== '.zip') {
         item.status = 'skipped'; item.note = 'UNSUPPORTED TYPE';
-      } else if (file.size > SOURCE_MAX_FILE_BYTES) {
-        item.status = 'skipped'; item.note = 'TOO LARGE (' + formatBytes(file.size) + ' > 25 MB)';
+      } else if (ext === '.zip' && clientUnzip) {
+        item.isZip = true; // opened in the browser below; its size is no concern of the server
+      } else if (file.size > (ext === '.zip' ? SOURCE_MAX_ZIP_BYTES : SOURCE_MAX_FILE_BYTES)) {
+        item.status = 'skipped'; item.note = 'TOO LARGE (' + formatBytes(file.size) + ' > ' + (ext === '.zip' ? '90' : '25') + ' MB)';
       } else if (file.size === 0) {
         item.status = 'skipped'; item.note = 'EMPTY FILE';
       }
@@ -3384,28 +3689,87 @@
     });
 
     const counts = { uploaded: 0, skipped: 0, failed: 0 };
-    const rerender = () => {
+    let work = [];
+    const rowsOf = () => {
       const rows = [];
       items.forEach((it) => {
-        rows.push({ name: it.name, status: it.status, note: it.note });
-        it.children.forEach((c) => rows.push(Object.assign({ child: true }, c)));
+        let note = it.note;
+        if (it.isZip && it.children.length && it.status === 'done') {
+          const n = (st) => it.children.filter((c) => c.status === st).length;
+          note = n('done') + ' UPLOADED, ' + n('skipped') + ' SKIPPED' + (n('failed') ? ', ' + n('failed') + ' FAILED' : '') +
+            (it.children.some((c) => c.status === 'queued' || c.status === 'uploading') ? ' (IN PROGRESS)' : '');
+        }
+        rows.push({ name: it.name, status: it.status, note: note });
+        it.children.forEach((c) => rows.push(Object.assign({}, c, { child: true })));
       });
-      renderUploadList(rows);
-      const doneN = items.filter((it) => it.status !== 'queued' && it.status !== 'uploading').length;
-      dom.sourcesUploadStatus.textContent = 'UPLOADING ' + doneN + ' / ' + items.length + '...';
+      return rows;
+    };
+    const rerender = () => {
+      renderUploadList(rowsOf());
+      const doneN = work.filter((it) => it.status !== 'queued' && it.status !== 'uploading').length;
+      dom.sourcesUploadStatus.textContent = 'UPLOADING ' + doneN + ' / ' + work.length + '...';
     };
     items.forEach((it) => { it.onChange = rerender; });
     rerender();
 
+    // Open each .zip: its entries join the queue as individual files.
+    work = items.filter((it) => !it.isZip);
+    for (const it of items) {
+      if (!it.isZip) continue;
+      it.status = 'uploading';
+      it.note = 'READING ARCHIVE';
+      rerender();
+      try {
+        const kids = await expandZipItem(it, counts);
+        it.status = 'done';
+        it.note = '';
+        work = work.concat(kids);
+      } catch (err) {
+        if (err instanceof ZipReadError || /valid zip/i.test(String((err && err.message) || ''))) {
+          it.status = 'failed';
+          it.note = String(err.message || 'COULD NOT READ ZIP').toUpperCase();
+          counts.failed++;
+        } else {
+          it.status = 'failed'; it.note = 'COULD NOT READ ZIP: ' + String((err && err.message) || err).toUpperCase(); counts.failed++;
+        }
+      }
+      rerender();
+    }
+    items.forEach((it) => { if (!it.isZip && it.status === 'skipped') counts.skipped++; });
+
     let cursor = 0;
     async function worker() {
-      while (cursor < items.length) {
-        const item = items[cursor++];
+      while (cursor < work.length) {
+        const item = work[cursor++];
         if (item.status !== 'queued') continue;
         item.status = 'uploading';
         item.note = '';
         rerender();
         try {
+          if (item.zip) {
+            if (item.zip.state.aborted) {
+              item.status = 'skipped'; item.note = 'ARCHIVE ABORTED (SEE ABOVE)'; counts.skipped++;
+              rerender();
+              continue;
+            }
+            item.note = 'UNPACKING';
+            rerender();
+            try {
+              item.file = await readZipEntryFile(item.zip.file, item.zip.entry, item.zip.state);
+            } catch (zerr) {
+              if (!(zerr instanceof ZipReadError)) throw zerr;
+              if (zerr.kind === 'ratio' || zerr.kind === 'too_large') {
+                item.zip.state.aborted = true;
+                item.status = 'failed'; item.note = zerr.message; counts.failed++;
+              } else if (zerr.kind === 'unsupported') {
+                item.status = 'failed'; item.note = zerr.message; counts.failed++;
+              } else {
+                item.status = 'skipped'; item.note = zerr.kind === 'entry_too_large' ? 'TOO LARGE (> 25 MB)' : zerr.message; counts.skipped++;
+              }
+              rerender();
+              continue;
+            }
+          }
           const { created, warnings } = await uploadOneSourceFile(item, tag);
           item.status = 'done';
           item.note = '';
@@ -3431,12 +3795,12 @@
             item.status = 'failed'; item.note = String((err && err.message) || 'UPLOAD FAILED').toUpperCase(); counts.failed++;
           }
         }
+        if (item.zip) item.file = null; // release the decompressed bytes
         rerender();
       }
     }
 
     try {
-      items.forEach((it) => { if (it.status === 'skipped') counts.skipped++; });
       const workers = [];
       for (let i = 0; i < SOURCE_UPLOAD_CONCURRENCY; i++) workers.push(worker());
       await Promise.all(workers);
@@ -3448,12 +3812,7 @@
 
       setSelectedSourceFiles([]);
       // setSelectedSourceFiles clears the result list; draw the final state again.
-      const rows = [];
-      items.forEach((it) => {
-        rows.push({ name: it.name, status: it.status, note: it.note });
-        it.children.forEach((c) => rows.push(Object.assign({ child: true }, c)));
-      });
-      renderUploadList(rows);
+      renderUploadList(rowsOf());
       dom.sourcesUploadStatus.hidden = false;
       dom.sourcesFileInput.value = '';
       await refreshSourcesList();

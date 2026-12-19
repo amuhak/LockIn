@@ -351,3 +351,27 @@ func TestWalkZipEntryFloodRejectedBeforeParse(t *testing.T) {
 	out := walk(t, z, ZipLimits{}, defaultCap)
 	wantZipErr(t, out.err, ZipTooManyEntries)
 }
+
+func TestWalkZipSkipsHiddenPaths(t *testing.T) {
+	z := buildZip(t,
+		testEntry{name: "notes/a.md", data: []byte("# a")},
+		testEntry{name: ".git/config.txt", data: []byte("x")},
+		testEntry{name: "vault/.obsidian/workspace.json", data: []byte("{}")},
+		testEntry{name: ".hidden.md", data: []byte("# h")},
+	)
+	out := walk(t, z, ZipLimits{}, defaultCap)
+	if out.err != nil {
+		t.Fatal(out.err)
+	}
+	if len(out.visited) != 1 || out.visited[0] != "a.md" {
+		t.Errorf("ingested %v, want only a.md", out.visited)
+	}
+	if len(out.skipped) != 3 {
+		t.Fatalf("skipped = %+v", out.skipped)
+	}
+	for _, sk := range out.skipped {
+		if sk.Code != SkipSystemFile {
+			t.Errorf("%s skipped as %s", sk.Name, sk.Code)
+		}
+	}
+}
