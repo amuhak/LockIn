@@ -54,8 +54,8 @@ func TestParseServeConfigDefaults(t *testing.T) {
 	if cfg.BrainMode != "agent" {
 		t.Errorf("BrainMode = %q, want agent", cfg.BrainMode)
 	}
-	if cfg.TargetPolicy != "weakest_active" {
-		t.Errorf("TargetPolicy = %q, want weakest_active", cfg.TargetPolicy)
+	if cfg.TargetPolicy != "shared_then_rotate" {
+		t.Errorf("TargetPolicy = %q, want shared_then_rotate", cfg.TargetPolicy)
 	}
 	if cfg.LLMMaxConcurrency != 2 {
 		t.Errorf("LLMMaxConcurrency = %d, want 2", cfg.LLMMaxConcurrency)
@@ -208,7 +208,7 @@ func TestParseServeConfigEnvAndCLIOverride(t *testing.T) {
 	if err != nil {
 		t.Fatalf("parseServeConfig(empty env values): %v", err)
 	}
-	if emptyEnvCfg.Port != 8080 || emptyEnvCfg.BrainMode != "agent" || emptyEnvCfg.TargetPolicy != "weakest_active" {
+	if emptyEnvCfg.Port != 8080 || emptyEnvCfg.BrainMode != "agent" || emptyEnvCfg.TargetPolicy != "shared_then_rotate" {
 		t.Fatalf("unexpected defaults with empty env strings: %+v", emptyEnvCfg)
 	}
 }

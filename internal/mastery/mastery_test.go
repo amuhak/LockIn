@@ -2,6 +2,7 @@ package mastery
 
 import (
 	"math"
+	"reflect"
 	"testing"
 
 	"github.com/amuhak/lockin/internal/db"
@@ -16,7 +17,7 @@ func TestSelectTargetDefaultEmpty(t *testing.T) {
 		Difficulty: 2,
 		Reason:     "default",
 	}
-	if got != want {
+	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("SelectTarget(empty) = %+v, want %+v", got, want)
 	}
 }

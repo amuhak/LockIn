@@ -163,9 +163,17 @@ Because learners have individual skill levels even inside a shared room, mastery
   - Increase difficulty by `+1` (max `5`) when `m >= 0.80` and this `score >= 0.5`, or after 2 consecutive `score >= 0.9` at the current level.
   - Otherwise decrease by `-1` (min `1`) when `m <= 0.35` and this `score < 0.9`, or after 2 consecutive misses (`score < 0.5`).
 - **Configurable Group Targeting Policy (per room):**
-  1. `weakest_active` *(default)*: Targets the lowest-mastery skill among active (non-`:zzz:`) players, weighted toward skills where at least one active player is below `0.65`.
+  0. `shared_then_rotate` *(default for new rooms; "Shared weak spots first, then each player in turn")*: With two or more active players, if some skill is one every active player has attempted and sits below `0.5` mastery on, drill the weakest such skill for the group (`reason: "shared weak spot"`). Otherwise rotate over the active players: question N targets player `N mod len(players)` and that player's weakest skill, preferring a skill with an active misconception note (`reason: "drilling one learner"`, a fixed string: names reach models only inside untrusted frames). Within a player's turn the skill is chosen in tiers: one with an active misconception, then an attempted skill below `0.5`, then a never-attempted skill (the default `0.30` is a prior, not evidence), then the weakest of the rest. The rotation index is the number of questions generated so far, so back-to-back generations for the prefetch buffer aim at different players. A solo room is the rotation with one player.
+  1. `weakest_active`: Targets the lowest-mastery skill among active (non-`:zzz:`) players, weighted toward skills where at least one active player is below `0.65`.
   2. `rotating_focus`: Round-robins whose personal weakest skill drives each turn so nobody gets permanently bored or drowned.
   3. `group_average`: Targets the lowest mean mastery across active players.
+
+### Personalized Drilling: Error Log, Misconception Notes & Weak-Spots Panel
+Mastery says *how much* a learner knows; the question writer also needs to know *how they get it wrong*.
+
+- **Learner profile** (`internal/profile`): for the targeted learner(s) and skill, the last ~5 misses from `submissions` + `questions` (3 each when targeting a group), rendered readably (option text instead of IDs, numeric value with unit, ordering as item text, short-answer text vs sample answer, grader feedback; every field length-bounded), plus the learner's active misconception notes. Learner-derived text is always wrapped with `WrapUntrusted`. Built-in AI rooms render it into the generation prompt with drill instructions (distractors from the learner's actual mistakes, attack each misconception from a new angle, never repeat a missed question). Agent rooms get the same object as `learner_profile` on `need_question`, from `GET /profile`, and from the `lockin_profile` MCP tool.
+- **Misconception notes** (`misconception_notes`): one line per diagnosed wrong belief, per `(user, room, skill)`, `status active|resolved|dismissed`. After each reveal (or late grade) the built-in engine makes one small LLM call per wrong answer (score below `0.7`, never on the room's hot path; the answer, correct answer, feedback, explanation, that learner's Ask Why messages and their active notes on the skill (with IDs) go in; the model returns `{"misconception": false}` for a slip, `{"same_as": <id>}` when the answer shows an existing belief worded differently, or a one-line diagnosis). Spend is capped: `diagnosis_log` counts calls per question (12, first diagnoses and re-diagnoses together), each room may queue 8 jobs and make 30 calls a minute, and a worker pool of 2 serves all rooms. A learner who posts Ask Why on a question they were diagnosed on gets one re-diagnosis with the thread, which refines that note in place. Before storing, the score is re-read (a regrade to correct drops the diagnosis) and the text is validated: over 200 characters, URLs, code, or anything reading as an instruction to the question writer is rejected. A diagnosis matching an active note (normalized, Jaccard `>= 0.8`) refreshes it; one matching a note the learner dismissed is never re-added; at most 5 stay active per skill (the least recently refreshed is evicted, hidden); a note resolves after 2 correct answers on its skill; a regrade that makes the source answer correct withdraws its notes (hidden, never shown as resolved). Coding agents write notes through `POST /misconceptions` (`lockin_note_misconception`) or a `misconception` field on a `/grade` entry, under the same rules.
+- **Weak-spots panel:** the rail's YOUR WEAK SPOTS zone lists only the caller's own active and recently resolved notes (`GET /api/r/{id}/weak-spots`), grouped by skill with mastery; DISMISS calls `POST /api/r/{id}/weak-spots/{note_id}/dismiss`, which only the note's owner may use (anyone else gets 404). The per-user part of the room state carries `weak_rev`, so a client refetches only when its own notes change (a diagnosis landed, a note resolved or was dismissed). The panel says only the learner and the room's AI see the notes: the built-in model and a connected agent read them to write questions.
 
 ### Spaced-Repetition Replay (Zero-Cost History Grinding)
 - Every missed question (`score < 1.0`) is automatically enrolled in the player's/room's **Leitner spaced-repetition queue** (`review_schedule`), scheduled to resurface at expanding intervals (e.g., after `+4`, `+12`, `+30` questions).
@@ -240,7 +248,7 @@ Every upload becomes one Markdown document (`sources.markdown`); chunks are deri
 ### Retrieval Without a Vector DB (SQLite FTS5 + Merge-Only Skill Tree)
 1. **FTS5 Chunking:** Split the canonical Markdown at heading boundaries (never inside a table, fenced code block or `$$` math; page/slide markers become page refs) into ~400–800 token chunks in `source_chunks`, automatically synced to `source_chunks_fts` via SQLite triggers.
 2. **Merge-Only Skill Tree Update:** When a new file is uploaded, the LLM receives the **existing `room_skills` list** alongside the new file's headings and is instructed to **map chunks into existing `skill_key`s or append new ones—never rename or delete existing keys**, preventing orphaned mastery.
-3. **Surgical Per-Turn Injection (`<= 2,500` tokens flat forever):** Pulls 2–3 enabled chunks for the target skill (via skill mapping + FTS5 filtered by `room_id`) plus 1 excerpt from any enabled `practice_exam` file for style calibration.
+3. **Surgical Per-Turn Injection (`<= 2,500` tokens flat forever):** Pulls 2–3 enabled chunks for the target skill plus 1 excerpt from any enabled `practice_exam` file for style calibration. Chunks are ranked by FTS5 `bm25` (heading weighted 3x) against a query built from the skill name, the targeted learners' active misconception notes and their missed question stems (`db.BuildFTSQuery`: letters and digits only, every term a quoted literal, so user text cannot alter the query). The engine samples 3 from the top 9 (1 from the top 3 for the exam excerpt) rather than always taking the best, and prefers chunks not used by the room's last 10 generations; with no usable query or no match it falls back to a random pick.
 4. **Live Agent Sync:** In `agent` mode, approved uploads fire a `source_added` event to `GET /wait` with download URLs for raw + extracted Markdown.
 
 ---
@@ -280,6 +288,8 @@ You are running a live multiplayer study room using the course materials in this
 | `POST /api/r/{id}/reply` | Streams/posts a live reply into a question's shared "Ask Why" thread. |
 | `POST /api/r/{id}/grade` | Submits rubric grades for a `GRADING` `short_answer` question. |
 | `POST /api/r/{id}/regrade` | Applies an audited `question_revisions` patch and recalculates scores + mastery. |
+| `GET /api/r/{id}/profile[?user_id=&skill_key=]` | Learner profile for the next question (or a specific learner/skill): targeting reason, targeted learners' mastery, active misconceptions and error log, all learner text wrapped as untrusted. `need_question` carries the same `learner_profile`. |
+| `POST /api/r/{id}/misconceptions` | Records a one-line diagnosis for a learner (`{"user_id","skill_key"?,"question_id"?,"text"}`); `201` added, `200` for refreshed/dismissed/rejected. `/grade` entries accept an optional `misconception` field too. |
 | `GET /api/r/{id}/sources/{file_id}` | Canonical Markdown of an approved upload: `?format=text` frames it as untrusted room data, the bare URL downloads it as `<name>.md`. `?format=raw` returns the original only while one still exists (originals are deleted once converted; 404 afterwards; 409 while an image is still converting). |
 | `POST /api/r/{id}/sources/{file_id}/pages` | Page images of a PDF uploaded with `page_count`: multipart, `start` (1-based) then consecutive `page` files (decodable PNG/JPEG, 64 B–8 MiB, at most 2000 pages and 1 GiB per PDF), streamed to disk and counted in the room quota. Conversion starts when every page is present; `abort=1` keeps the text layer. |
 
@@ -332,7 +342,7 @@ CREATE TABLE rooms (
     owner_id         TEXT REFERENCES users(id) ON DELETE SET NULL,
     title            TEXT NOT NULL,
     brain_mode       TEXT NOT NULL,    -- 'agent' | 'api' | 'hybrid'
-    target_policy    TEXT NOT NULL DEFAULT 'weakest_active',
+    target_policy    TEXT NOT NULL DEFAULT 'shared_then_rotate',
     allow_guests     INTEGER NOT NULL DEFAULT 1,
     allow_guest_uploads INTEGER NOT NULL DEFAULT 0,
     agent_token_hash TEXT,
@@ -438,6 +448,28 @@ CREATE TABLE user_skill_mastery (
     last_miss_note TEXT,
     updated_at     INTEGER NOT NULL,
     PRIMARY KEY (user_id, room_id, skill_key)
+);
+
+-- Per-learner misconception notes + once-per-answer diagnosis claims
+CREATE TABLE misconception_notes (
+    id                 INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_id            TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    room_id            TEXT NOT NULL REFERENCES rooms(id) ON DELETE CASCADE,
+    skill_key          TEXT NOT NULL,
+    text               TEXT NOT NULL,
+    norm_text          TEXT NOT NULL,                  -- lower-cased words, for dedupe and dismissed matching
+    source_question_id INTEGER REFERENCES questions(id) ON DELETE SET NULL,
+    status             TEXT NOT NULL DEFAULT 'active', -- 'active'|'resolved'|'dismissed'
+    correct_since      INTEGER NOT NULL DEFAULT 0,     -- resolves at 2
+    created_at         INTEGER NOT NULL,
+    updated_at         INTEGER NOT NULL,
+    resolved_at        INTEGER
+);
+CREATE TABLE diagnosis_log (
+    question_id INTEGER NOT NULL REFERENCES questions(id) ON DELETE CASCADE,
+    user_id     TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    created_at  INTEGER NOT NULL,
+    PRIMARY KEY (question_id, user_id)
 );
 
 -- Question Queue & History

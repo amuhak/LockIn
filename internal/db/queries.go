@@ -11,6 +11,9 @@ import (
 	"unicode"
 )
 
+// DefaultTargetPolicy is the targeting policy of rooms created without an explicit choice.
+const DefaultTargetPolicy = "shared_then_rotate"
+
 // ErrConflict indicates a unique-constraint violation (e.g. duplicate username or room ID).
 var ErrConflict = errors.New("db: unique conflict")
 
@@ -408,8 +411,8 @@ func (d *DB) EnsureDefaultRoom(id, title, brainMode, agentTokenHash string) (*Ro
 		INSERT OR IGNORE INTO rooms (
 			id, title, brain_mode, target_policy, allow_guests, allow_guest_uploads,
 			agent_token_hash, state, created_at
-		) VALUES (?, ?, ?, 'weakest_active', 1, 0, ?, 'WAITING_FOR_Q', ?)`,
-		id, title, brainMode, nullStr(agentTokenHash), now,
+		) VALUES (?, ?, ?, ?, 1, 0, ?, 'WAITING_FOR_Q', ?)`,
+		id, title, brainMode, DefaultTargetPolicy, nullStr(agentTokenHash), now,
 	)
 	if err != nil {
 		return nil, fmt.Errorf("db.EnsureDefaultRoom: %w", err)
@@ -506,7 +509,7 @@ func (d *DB) CreateRoom(r *Room) (*Room, error) {
 	}
 	targetPolicy := strings.TrimSpace(r.TargetPolicy)
 	if targetPolicy == "" {
-		targetPolicy = "weakest_active"
+		targetPolicy = DefaultTargetPolicy
 	}
 	brainMode := strings.TrimSpace(r.BrainMode)
 	if brainMode == "" {
@@ -1791,7 +1794,13 @@ func stepUserSkillMasteryTx(tx *sql.Tx, userID, roomID, skillKey string, score f
 		noteToStore = sql.NullString{String: missNote, Valid: true}
 	}
 
-	return upsertUserSkillMasteryTx(tx, userID, roomID, skillKey, st, noteToStore, now)
+	if err := upsertUserSkillMasteryTx(tx, userID, roomID, skillKey, st, noteToStore, now); err != nil {
+		return err
+	}
+	if score >= 1.0 {
+		return bumpMisconceptionsTx(tx, userID, roomID, skillKey, now)
+	}
+	return nil
 }
 
 // RevealGrade is one scored submission to persist at reveal time.

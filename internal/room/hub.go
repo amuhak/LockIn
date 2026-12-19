@@ -23,6 +23,7 @@ import (
 	"github.com/amuhak/lockin/internal/agent"
 	"github.com/amuhak/lockin/internal/db"
 	"github.com/amuhak/lockin/internal/mastery"
+	"github.com/amuhak/lockin/internal/profile"
 	"github.com/amuhak/lockin/internal/question"
 )
 
@@ -200,14 +201,18 @@ type PublicRoomState struct {
 	// Setup is true until the host presses START; no question is generated or served before.
 	Setup bool `json:"setup"`
 	QuestionSettings
-	TimerRemaining     *int      `json:"timer_remaining"`
-	BufferCount        int       `json:"buffer_count"`
-	SpacedRepDue       int       `json:"spaced_rep_due"`
-	BrainOnline        bool      `json:"brain_online"`
-	LastAgentHeartbeat int64     `json:"last_agent_heartbeat,omitempty"`
-	ClarifyStreaming   bool      `json:"clarify_streaming"`
-	SelfGradeRequired  bool      `json:"self_grade_required,omitempty"`
-	Me                 *UserView `json:"me,omitempty"`
+	TimerRemaining     *int  `json:"timer_remaining"`
+	BufferCount        int   `json:"buffer_count"`
+	SpacedRepDue       int   `json:"spaced_rep_due"`
+	BrainOnline        bool  `json:"brain_online"`
+	LastAgentHeartbeat int64 `json:"last_agent_heartbeat,omitempty"`
+	ClarifyStreaming   bool  `json:"clarify_streaming"`
+	SelfGradeRequired  bool  `json:"self_grade_required,omitempty"`
+	// WeakRev changes whenever this caller's weak-spot notes may have changed (a diagnosis
+	// landed, a note resolved or was dismissed); the client refetches its own notes then. It is
+	// per user (personal state only), so it reveals nothing about other members' notes.
+	WeakRev int64     `json:"weak_rev"`
+	Me      *UserView `json:"me,omitempty"`
 	// Per-caller capabilities (mirroring the server-side checks) so the UI never offers
 	// controls that would be rejected. Local loopback operators are hosts via /meta is_host.
 	IsHost       bool             `json:"is_host"`
@@ -263,6 +268,9 @@ type GradeSubmissionInput struct {
 	UserID   string  `json:"user_id"`
 	Score    float64 `json:"score"`
 	Feedback string  `json:"feedback"`
+	// Misconception optionally records a one-line diagnosis of why a wrong answer was wrong; it
+	// follows the same dedupe, dismissed-note and cap rules as POST /misconceptions.
+	Misconception string `json:"misconception,omitempty"`
 }
 
 // SourceWaitContext packages an approved library upload notification for GET /wait.
@@ -289,6 +297,10 @@ type WaitResult struct {
 	RecentTitles   []string            `json:"recent_titles,omitempty"`
 	SuggestedSkill string              `json:"suggested_skill,omitempty"`
 	SuggestedDiff  int                 `json:"suggested_difficulty,omitempty"`
+	// LearnerProfile accompanies need_question: why the skill was targeted plus the targeted
+	// learner(s)' error log and misconception notes, every learner-derived string wrapped
+	// as untrusted. Write the question to drill these (see /agent.md).
+	LearnerProfile *profile.LearnerProfile `json:"learner_profile,omitempty"`
 	// Settings (flattened) accompany need_question / directives_changed: the host's allowed
 	// types, difficulty and timer that every pushed question must respect.
 	*QuestionSettings
@@ -519,6 +531,10 @@ type Hub struct {
 	engineOnline       bool
 	closed             bool
 
+	scoredObs  ScoredObserver   // told after learners are scored (see SetScoredObserver)
+	clarifyObs ClarifyObserver  // told when a learner posts Ask Why (see SetClarifyObserver)
+	notesRev   map[string]int64 // per user; bumped when that user's weak-spot notes change (weak_rev)
+
 	// Unanswered Ask Why messages on the current question (message ID -> posted at), and the
 	// highest such ID already handed to the brain via a clarify_request.
 	clarifyPending      map[int64]time.Time
@@ -608,6 +624,7 @@ func NewHub(database *db.DB, cfg Config) (*Hub, error) {
 		now:      nowFn,
 		room:     r,
 		players:  make(map[string]*playerRuntime),
+		notesRev: make(map[string]int64),
 		dirEdits: make(map[string][]time.Time),
 		sseSubs:  make(map[*SSEClient]struct{}),
 		waiters:  make(map[chan struct{}]struct{}),
@@ -985,11 +1002,18 @@ func (h *Hub) Start() error {
 // TargetRecommendation returns the next recommended skill, difficulty, and focus user
 // under the room's active target_policy.
 func (h *Hub) TargetRecommendation() mastery.TargetRecommendation {
+	rec, _ := h.NextTarget()
+	return rec
+}
+
+// NextTarget returns the next target together with its learner profile (error log and active
+// misconceptions of the targeted learner(s)), both computed from one consistent snapshot.
+func (h *Hub) NextTarget() (mastery.TargetRecommendation, *profile.LearnerProfile) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	skills, _ := h.db.ListRoomSkills(h.cfg.RoomID)
 	mRows, _ := h.db.ListRoomMastery(h.cfg.RoomID)
-	return mastery.SelectTarget(h.room.TargetPolicy, h.activeUserIDsLocked(), skills, mRows, h.turnCounter)
+	rec := h.selectTargetLocked(mRows)
+	return rec, h.learnerProfileLocked(rec, mRows)
 }
 
 func (h *Hub) isEffectivelyIdleLocked(p *playerRuntime) bool {
@@ -1838,6 +1862,8 @@ func (h *Hub) finalizeRevealLocked(qID int64) error {
 	}
 
 	h.dbCacheValid = false
+	h.bumpNotesRevLocked() // a reveal can resolve any answerer's notes
+	h.notifyScoredLocked(qID, nil)
 	h.notifyWaitersLocked()
 	return nil
 }
@@ -1886,10 +1912,14 @@ func (h *Hub) SubmitGrades(qID int64, grades []GradeSubmissionInput) error {
 		}
 	}
 
+	var notes []MisconceptionInput
 	for _, g := range grades {
 		uid := strings.TrimSpace(g.UserID)
 		if selfGraded[uid] {
 			continue
+		}
+		if g.Score < 1.0 && strings.TrimSpace(g.Misconception) != "" {
+			notes = append(notes, MisconceptionInput{UserID: uid, SkillKey: qRow.SkillKey, Text: g.Misconception, QuestionID: qID})
 		}
 		fb := strings.TrimSpace(g.Feedback)
 		if err := h.db.UpdateSubmissionGrade(qID, uid, g.Score, fb); err != nil {
@@ -1906,6 +1936,7 @@ func (h *Hub) SubmitGrades(qID int64, grades []GradeSubmissionInput) error {
 				h.mu.Unlock()
 				return err
 			}
+			h.withdrawRegradedNotesLocked(qID, map[string]float64{uid: g.Score})
 		} else {
 			missNote := ""
 			if g.Score < 1.0 {
@@ -1927,6 +1958,12 @@ func (h *Hub) SubmitGrades(qID int64, grades []GradeSubmissionInput) error {
 		}
 	} else {
 		h.dbCacheValid = false
+		graded := make([]string, 0, len(grades))
+		for _, g := range grades {
+			graded = append(graded, strings.TrimSpace(g.UserID))
+		}
+		h.bumpNotesRevLocked(graded...)
+		h.notifyScoredLocked(qID, graded)
 		h.notifyWaitersLocked()
 	}
 
@@ -1934,6 +1971,10 @@ func (h *Hub) SubmitGrades(qID int64, grades []GradeSubmissionInput) error {
 	h.mu.Unlock()
 
 	deliverSSE(msgs)
+	// Agent-written diagnoses ride on the grade call; a bad one must not fail the grade itself.
+	for _, n := range notes {
+		_, _, _ = h.AddMisconception(n)
+	}
 	return nil
 }
 
@@ -2029,6 +2070,8 @@ func (h *Hub) SubmitSelfGrade(userID string, qID int64, score float64) error {
 	h.updateReviewScheduleLocked(targetQID, seq, qRow.IsSpacedReplay, qRow.SourceQuestionID, normScore)
 
 	h.dbCacheValid = false
+	h.bumpNotesRevLocked(userID)
+	h.notifyScoredLocked(targetQID, []string{userID})
 	msgs := h.buildPerClientStateLocked()
 	h.mu.Unlock()
 
@@ -2419,6 +2462,7 @@ func (h *Hub) PostClarify(userID string, qID int64, content string, isDispute bo
 	}
 	h.dbCacheValid = false
 	h.notifyWaitersLocked()
+	h.notifyClarifyLocked(targetQID, userID)
 
 	clarifyList, _ := h.db.ListClarifyMessages(targetQID)
 	clarifyPayload, _ := json.Marshal(map[string]any{
@@ -2993,6 +3037,15 @@ func (h *Hub) applyRegradeScoresLocked(oldRow, row *db.QuestionRow, qType string
 		}
 	}
 
+	if regraded {
+		newScores := make(map[string]float64, len(subs))
+		for _, sub := range subs {
+			if sub.Score != nil {
+				newScores[sub.UserID] = *sub.Score
+			}
+		}
+		h.withdrawRegradedNotesLocked(row.ID, newScores)
+	}
 	if !regraded {
 		return nil
 	}
@@ -3314,9 +3367,11 @@ func (h *Hub) checkPendingWaitWorkFilteredLocked(includeClarifyAndGrade, include
 
 	// Priority 5: Low question buffer (< 2); not while PAUSED (nobody is active to answer).
 	if buf < 2 && h.room.State != StatePaused {
-		skill, diff := h.suggestTargetLocked(masteryRows)
+		rec := h.selectTargetLocked(masteryRows)
+		skill, diff := h.suggestionFromLocked(rec)
 		diff = question.ClampDifficulty(settings.Difficulty, diff)
 		return &WaitResult{
+			LearnerProfile:   h.learnerProfileLocked(rec, masteryRows),
 			QuestionSettings: &settings,
 			Event:            "need_question",
 			BufferCount:      buf,
@@ -3358,9 +3413,38 @@ func (h *Hub) activeUserIDsLocked() []string {
 	return ids
 }
 
-func (h *Hub) suggestTargetLocked(masteryRows []db.MasteryRow) (string, int) {
+// selectTargetLocked applies the room's targeting policy. shared_then_rotate also sees each
+// learner's active misconception counts and rotates on the number of questions generated so far
+// (not on revealed turns) so back-to-back generations for the buffer aim at different players.
+func (h *Hub) selectTargetLocked(masteryRows []db.MasteryRow) mastery.TargetRecommendation {
 	skills, _ := h.db.ListRoomSkills(h.cfg.RoomID)
-	rec := mastery.SelectTarget(h.room.TargetPolicy, h.activeUserIDsLocked(), skills, masteryRows, h.turnCounter)
+	active := h.activeUserIDsLocked()
+	var opts mastery.Options
+	turn := h.turnCounter
+	if strings.TrimSpace(h.room.TargetPolicy) == mastery.PolicySharedThenRotate {
+		opts.ActiveNotes, _ = h.db.CountActiveMisconceptions(h.cfg.RoomID)
+		if n, err := h.db.CountGeneratedQuestions(h.cfg.RoomID); err == nil {
+			turn = n
+		}
+	}
+	return mastery.SelectTargetWith(h.room.TargetPolicy, active, skills, masteryRows, turn, opts)
+}
+
+// learnerProfileLocked builds the weakness profile for rec; a lookup failure degrades to an
+// empty profile rather than blocking question generation.
+func (h *Hub) learnerProfileLocked(rec mastery.TargetRecommendation, masteryRows []db.MasteryRow) *profile.LearnerProfile {
+	names := make(map[string]string, len(h.players))
+	for id, pr := range h.players {
+		names[id] = pr.displayName
+	}
+	prof, err := profile.Build(h.db, h.cfg.RoomID, rec, h.activeUserIDsLocked(), names, masteryRows)
+	if err != nil || prof == nil {
+		return &profile.LearnerProfile{SkillKey: rec.SkillKey, SkillName: rec.DisplayName, Kind: profile.KindGroup, Reason: rec.Reason}
+	}
+	return prof
+}
+
+func (h *Hub) suggestionFromLocked(rec mastery.TargetRecommendation) (string, int) {
 	diff := rec.Difficulty
 	if diff < 1 || diff > 5 {
 		diff = 2
@@ -3647,6 +3731,7 @@ func (h *Hub) personalizeSharedStateLocked(sb sharedStateBase, userID string) Pu
 	}
 
 	if userID != "" {
+		st.WeakRev = h.notesRev[userID]
 		if pr, ok := h.players[userID]; ok {
 			st.Me = &UserView{ID: pr.userID, DisplayName: pr.displayName, Role: pr.role}
 			st.IsHost, st.CanUpload, st.CanSteer = h.capabilitiesLocked(pr)
@@ -3706,6 +3791,7 @@ type stateWireShared struct {
 	CanSteer     *bool           `json:"can_steer,omitempty"`
 	MySubmission *SubmissionView `json:"my_submission,omitempty"`
 	History      []HistoryItem   `json:"history,omitempty"`
+	WeakRev      *int64          `json:"weak_rev,omitempty"` // personal: see stateWirePersonal
 }
 
 type stateWirePersonal struct {
@@ -3715,6 +3801,7 @@ type stateWirePersonal struct {
 	CanSteer     bool            `json:"can_steer"`
 	MySubmission *SubmissionView `json:"my_submission,omitempty"`
 	History      []HistoryItem   `json:"history"`
+	WeakRev      int64           `json:"weak_rev"`
 }
 
 // buildAllClientStatesLocked marshals the shared snapshot once and splices a small per-user
@@ -3736,7 +3823,7 @@ func (h *Hub) buildAllClientStatesLocked() []sseDispatch {
 		data, ok := perUser[client.userID]
 		if !ok {
 			st := h.personalizeSharedStateLocked(sb, client.userID)
-			personal, _ := json.Marshal(stateWirePersonal{Me: st.Me, IsHost: st.IsHost, CanUpload: st.CanUpload, CanSteer: st.CanSteer, MySubmission: st.MySubmission, History: st.History})
+			personal, _ := json.Marshal(stateWirePersonal{Me: st.Me, IsHost: st.IsHost, CanUpload: st.CanUpload, CanSteer: st.CanSteer, MySubmission: st.MySubmission, History: st.History, WeakRev: st.WeakRev})
 			data = make([]byte, 0, len(shared)+len(personal))
 			data = append(data, shared...)
 			data = append(data, ',')

@@ -14,17 +14,44 @@ const (
 	defaultMastery    = 0.30
 	defaultDifficulty = 2
 	weakThreshold     = 0.65
+
+	// PolicySharedThenRotate is the default targeting policy: drill a skill every active
+	// player is weak at first, then each player's own weak spots in turn.
+	PolicySharedThenRotate = "shared_then_rotate"
+
+	// sharedWeakThreshold is the mastery below which a player counts as weak at a skill for
+	// the shared-weak-spot check (they must also have attempted it).
+	sharedWeakThreshold = 0.5
+	// noteSkillMaxMastery caps the "prefer a skill with an active misconception" rule so a
+	// nearly mastered skill never outranks a clearly weaker one.
+	noteSkillMaxMastery = 0.9
+
+	reasonSharedWeakSpot = "shared weak spot"
+	// ReasonDrilling is the reason for a one-learner turn of shared_then_rotate.
+	ReasonDrilling = "drilling one learner"
 )
 
 // TargetRecommendation identifies the next recommended skill, difficulty, and
 // focus player selected by a room's targeting policy.
 type TargetRecommendation struct {
-	SkillKey     string  `json:"skill_key"`
-	DisplayName  string  `json:"display_name"`
-	Difficulty   int     `json:"difficulty"`
-	TargetUserID string  `json:"target_user_id"`
-	Reason       string  `json:"reason"`
-	AvgMastery   float64 `json:"avg_mastery"`
+	SkillKey     string `json:"skill_key"`
+	DisplayName  string `json:"display_name"`
+	Difficulty   int    `json:"difficulty"`
+	TargetUserID string `json:"target_user_id"`
+	// TargetUserIDs lists every learner the question is aimed at when it targets a group
+	// (shared weak spot). Empty for single-learner targets.
+	TargetUserIDs []string `json:"target_user_ids,omitempty"`
+	// Reason is the policy name, or for shared_then_rotate a fixed human reason: "shared weak
+	// spot" or "drilling one learner". It never carries a display name (names reach models
+	// only inside untrusted frames).
+	Reason     string  `json:"reason"`
+	AvgMastery float64 `json:"avg_mastery"`
+}
+
+// Options carries optional context for SelectTargetWith.
+type Options struct {
+	// ActiveNotes maps user ID -> skill key -> number of active misconception notes.
+	ActiveNotes map[string]map[string]int
 }
 
 // SkillRollup summarizes a user's cross-room mastery state for a single skill.
@@ -40,6 +67,7 @@ type SkillRollup struct {
 type userSkillState struct {
 	mastery    float64
 	difficulty int
+	attempts   int
 }
 
 type candidateSkill struct {
@@ -48,14 +76,26 @@ type candidateSkill struct {
 }
 
 // SelectTarget chooses the next skill and difficulty to target based on policy
-// ("weakest_active", "rotating_focus", or "group_average"), active players,
-// room skills, mastery rows, and the current turn index.
+// ("shared_then_rotate", "weakest_active", "rotating_focus", or "group_average"), active
+// players, room skills, mastery rows, and the current turn index.
 func SelectTarget(
 	policy string,
 	activeUserIDs []string,
 	skills []db.RoomSkillRow,
 	mastery []db.MasteryRow,
 	turnIndex int,
+) TargetRecommendation {
+	return SelectTargetWith(policy, activeUserIDs, skills, mastery, turnIndex, Options{})
+}
+
+// SelectTargetWith is SelectTarget with optional display names and misconception counts.
+func SelectTargetWith(
+	policy string,
+	activeUserIDs []string,
+	skills []db.RoomSkillRow,
+	mastery []db.MasteryRow,
+	turnIndex int,
+	opts Options,
 ) TargetRecommendation {
 	candidates := buildCandidateSkills(skills, mastery)
 	if len(candidates) == 0 {
@@ -70,6 +110,8 @@ func SelectTarget(
 	users := normalizeUsers(activeUserIDs, userSet)
 
 	switch strings.TrimSpace(policy) {
+	case PolicySharedThenRotate:
+		return selectSharedThenRotate(candidates, users, states, turnIndex, opts)
 	case "rotating_focus":
 		return selectRotatingFocus(candidates, users, states, turnIndex)
 	case "group_average":
@@ -207,6 +249,7 @@ func indexMasteryStates(mastery []db.MasteryRow) (map[string]struct{}, map[userS
 		states[userSkillKey{userID: uid, skillKey: skey}] = userSkillState{
 			mastery:    m.Mastery,
 			difficulty: clampDifficulty(m.Difficulty),
+			attempts:   m.Attempts,
 		}
 	}
 	return userSet, states
@@ -254,6 +297,105 @@ func computeSkillAvgMastery(states map[userSkillKey]userSkillState, users []stri
 		sum += lookupState(states, uid, skillKey).mastery
 	}
 	return sum / float64(len(users))
+}
+
+// selectSharedThenRotate drills a skill every active player is weak at (two or more active
+// players, each with attempts and mastery below sharedWeakThreshold) before anything else.
+// Otherwise it rotates over the active players: turn N aims at player N mod len(users) and
+// picks their weakest skill, preferring a skill with an active misconception note.
+func selectSharedThenRotate(
+	candidates []candidateSkill,
+	users []string,
+	states map[userSkillKey]userSkillState,
+	turnIndex int,
+	opts Options,
+) TargetRecommendation {
+	if len(users) == 0 {
+		first := candidates[0]
+		return TargetRecommendation{
+			SkillKey:    first.key,
+			DisplayName: first.displayName,
+			Difficulty:  defaultDifficulty,
+			Reason:      PolicySharedThenRotate,
+			AvgMastery:  defaultMastery,
+		}
+	}
+
+	if len(users) >= 2 {
+		var best TargetRecommendation
+		found := false
+		for _, c := range candidates {
+			shared := true
+			var sumM, sumD float64
+			for _, uid := range users {
+				st := lookupState(states, uid, c.key)
+				if st.attempts <= 0 || st.mastery >= sharedWeakThreshold {
+					shared = false
+					break
+				}
+				sumM += st.mastery
+				sumD += float64(st.difficulty)
+			}
+			if !shared {
+				continue
+			}
+			avg := sumM / float64(len(users))
+			if !found || avg < best.AvgMastery {
+				found = true
+				best = TargetRecommendation{
+					SkillKey:      c.key,
+					DisplayName:   c.displayName,
+					Difficulty:    clampDifficulty(int(math.Round(sumD / float64(len(users))))),
+					TargetUserIDs: append([]string(nil), users...),
+					Reason:        reasonSharedWeakSpot,
+					AvgMastery:    avg,
+				}
+			}
+		}
+		if found {
+			return best
+		}
+	}
+
+	idx := turnIndex % len(users)
+	if idx < 0 {
+		idx += len(users)
+	}
+	focus := users[idx]
+
+	// Tiers: 0 active misconception (and not nearly mastered), 1 attempted and weak, 2 never
+	// attempted (default mastery is a prior, not evidence), 3 attempted and not weak.
+	tier := func(c candidateSkill, st userSkillState) int {
+		switch {
+		case opts.ActiveNotes[focus][c.key] > 0 && st.mastery < noteSkillMaxMastery:
+			return 0
+		case st.attempts > 0 && st.mastery < sharedWeakThreshold:
+			return 1
+		case st.attempts == 0:
+			return 2
+		default:
+			return 3
+		}
+	}
+	var chosen candidateSkill
+	var chosenState userSkillState
+	chosenTier := 0
+	for i, c := range candidates {
+		st := lookupState(states, focus, c.key)
+		t := tier(c, st)
+		if i == 0 || t < chosenTier || (t == chosenTier && st.mastery < chosenState.mastery) {
+			chosen, chosenState, chosenTier = c, st, t
+		}
+	}
+
+	return TargetRecommendation{
+		SkillKey:     chosen.key,
+		DisplayName:  chosen.displayName,
+		Difficulty:   clampDifficulty(chosenState.difficulty),
+		TargetUserID: focus,
+		Reason:       ReasonDrilling,
+		AvgMastery:   computeSkillAvgMastery(states, users, chosen.key),
+	}
 }
 
 func selectWeakestActive(

@@ -378,6 +378,8 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("POST /api/r/{id}/clarify", s.handleClarify)
 	s.mux.HandleFunc("POST /api/r/{id}/directives", s.handleAddDirective)
 	s.mux.HandleFunc("DELETE /api/r/{id}/directives/{dir_id}", s.handleDeleteDirective)
+	s.mux.HandleFunc("GET /api/r/{id}/weak-spots", s.handleWeakSpots)
+	s.mux.HandleFunc("POST /api/r/{id}/weak-spots/{note_id}/dismiss", s.handleDismissWeakSpot)
 	s.mux.HandleFunc("GET /api/r/{id}/history", s.handleHistoryList)
 	s.mux.HandleFunc("GET /api/r/{id}/history/{q_id}", s.handleHistoryDetail)
 
@@ -399,6 +401,8 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("POST /api/r/{id}/reply", s.requireAgentBearer(s.handleAgentReply))
 	s.mux.HandleFunc("POST /api/r/{id}/grade", s.requireAgentBearer(s.handleAgentGrade))
 	s.mux.HandleFunc("POST /api/r/{id}/regrade", s.requireAgentBearer(s.handleAgentRegrade))
+	s.mux.HandleFunc("GET /api/r/{id}/profile", s.requireAgentBearer(s.handleAgentProfile))
+	s.mux.HandleFunc("POST /api/r/{id}/misconceptions", s.requireAgentBearer(s.handleAgentMisconception))
 
 	// Static UI (must come last)
 	s.mux.HandleFunc("GET /", s.handleStatic)
@@ -906,10 +910,10 @@ func (s *Server) handleCreateRoom(w http.ResponseWriter, r *http.Request) {
 	}
 	targetPolicy := strings.TrimSpace(req.TargetPolicy)
 	if targetPolicy == "" {
-		targetPolicy = "weakest_active"
+		targetPolicy = db.DefaultTargetPolicy
 	}
 	if !isValidTargetPolicy(targetPolicy) {
-		writeErrorJSON(w, r, http.StatusBadRequest, "target_policy must be weakest_active, rotating_focus, or group_average")
+		writeErrorJSON(w, r, http.StatusBadRequest, "target_policy must be shared_then_rotate, weakest_active, rotating_focus, or group_average")
 		return
 	}
 
@@ -1061,7 +1065,7 @@ func (s *Server) handleUpdateRoomSettings(w http.ResponseWriter, r *http.Request
 	if req.TargetPolicy != nil {
 		p := strings.TrimSpace(*req.TargetPolicy)
 		if !isValidTargetPolicy(p) {
-			writeErrorJSON(w, r, http.StatusBadRequest, "target_policy must be weakest_active, rotating_focus, or group_average")
+			writeErrorJSON(w, r, http.StatusBadRequest, "target_policy must be shared_then_rotate, weakest_active, rotating_focus, or group_average")
 			return
 		}
 		cleanPolicy = &p
@@ -1954,6 +1958,48 @@ func (s *Server) guestMayPostUntrusted(w http.ResponseWriter, r *http.Request, h
 		return false
 	}
 	return true
+}
+
+// handleWeakSpots returns the caller's own misconception notes (active and recently resolved),
+// grouped by skill with their mastery. Nobody else's notes are ever included.
+func (s *Server) handleWeakSpots(w http.ResponseWriter, r *http.Request) {
+	_, hub, ok := s.resolveHub(w, r)
+	if !ok {
+		return
+	}
+	user, _, ok := s.requireRoomMemberOrOwner(w, r, hub)
+	if !ok {
+		return
+	}
+	skills, err := hub.WeakSpots(user.ID)
+	if err != nil {
+		writeRoomErrJSON(w, r, err)
+		return
+	}
+	writeJSON(w, r, http.StatusOK, map[string]any{"skills": skills})
+}
+
+// handleDismissWeakSpot lets a learner dismiss one of their own notes. A note owned by someone
+// else (or an unknown ID) is a 404, so IDs cannot be probed.
+func (s *Server) handleDismissWeakSpot(w http.ResponseWriter, r *http.Request) {
+	_, hub, ok := s.resolveHub(w, r)
+	if !ok {
+		return
+	}
+	user, _, ok := s.requireRoomMemberOrOwner(w, r, hub)
+	if !ok {
+		return
+	}
+	noteID, err := strconv.ParseInt(r.PathValue("note_id"), 10, 64)
+	if err != nil || noteID <= 0 {
+		writeErrorJSON(w, r, http.StatusBadRequest, "invalid note id")
+		return
+	}
+	if err := hub.DismissWeakSpot(user.ID, noteID); err != nil {
+		writeRoomErrJSON(w, r, err)
+		return
+	}
+	writeJSON(w, r, http.StatusOK, map[string]any{"ok": true})
 }
 
 func (s *Server) handleHistoryList(w http.ResponseWriter, r *http.Request) {
@@ -3083,6 +3129,37 @@ func (s *Server) handleAgentGrade(w http.ResponseWriter, r *http.Request, _ stri
 	writeJSON(w, r, http.StatusOK, map[string]any{"ok": true})
 }
 
+// handleAgentProfile returns the learner profile (targeting reason, error log, active
+// misconceptions; learner text wrapped as untrusted) for the room's next question, or for
+// ?user_id= / ?skill_key= when the agent wants to drill someone specific.
+func (s *Server) handleAgentProfile(w http.ResponseWriter, r *http.Request, _ string, hub *room.Hub) {
+	prof, err := hub.ProfileFor(r.URL.Query().Get("user_id"), r.URL.Query().Get("skill_key"))
+	if err != nil {
+		writeRoomErrJSON(w, r, err)
+		return
+	}
+	writeJSON(w, r, http.StatusOK, prof)
+}
+
+// handleAgentMisconception records an agent-written diagnosis for one learner.
+func (s *Server) handleAgentMisconception(w http.ResponseWriter, r *http.Request, _ string, hub *room.Hub) {
+	var req room.MisconceptionInput
+	if err := decodeJSONBody(r, &req, maxAPIBodyBytes); err != nil {
+		writeErrorJSON(w, r, http.StatusBadRequest, err.Error())
+		return
+	}
+	res, row, err := hub.AddMisconception(req)
+	if err != nil {
+		writeRoomErrJSON(w, r, err)
+		return
+	}
+	status := http.StatusCreated
+	if res != db.NoteAdded {
+		status = http.StatusOK // refreshed, dismissed by the learner, or not a diagnosis
+	}
+	writeJSON(w, r, status, map[string]any{"result": res, "note": row})
+}
+
 func (s *Server) handleAgentRegrade(w http.ResponseWriter, r *http.Request, _ string, hub *room.Hub) {
 	var req struct {
 		QuestionID int64           `json:"question_id"`
@@ -3451,7 +3528,7 @@ func isValidBrainMode(mode string) bool {
 }
 
 func isValidTargetPolicy(policy string) bool {
-	return policy == "weakest_active" || policy == "rotating_focus" || policy == "group_average"
+	return policy == "shared_then_rotate" || policy == "weakest_active" || policy == "rotating_focus" || policy == "group_average"
 }
 
 func generateRoomSlug(title string) (string, error) {

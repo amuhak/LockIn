@@ -24,6 +24,13 @@ func TestRenderAgentMDAndPromptV04(t *testing.T) {
 		"kendall",
 		"/grade",
 		"/regrade",
+		"/profile",
+		"/misconceptions",
+		"learner_profile",
+		"lockin_profile",
+		"lockin_note_misconception",
+		"Personalized Drilling",
+		"new angle",
 		"/sources",
 		"?format=text",
 		"approved_sources",
@@ -241,6 +248,9 @@ func TestServeMCPProtocolAndTools(t *testing.T) {
 		"lockin_regrade":      false,
 		"lockin_list_sources": false,
 		"lockin_get_source":   false,
+
+		"lockin_profile":            false,
+		"lockin_note_misconception": false,
 	}
 	for _, tl := range listRes.Tools {
 		if _, ok := wantTools[tl.Name]; !ok {

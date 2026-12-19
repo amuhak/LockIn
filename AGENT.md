@@ -8,7 +8,8 @@ If you are modifying or operating inside this repository:
   - `internal/db` — Pure-Go SQLite (`modernc.org/sqlite`, WAL + `foreign_keys = ON`), FTS5 source chunks, rooms, questions, submissions, mastery, and revisions.
   - `internal/auth` — Scoped room bearer tokens, Argon2id user passwords, and HMAC-signed session cookies.
   - `internal/question` — Validation, canonicalization, `answer.expr` math evaluator, option shuffling, structural dedup, grading (`single`, `multiple`, `numeric`, `short_answer`, `ordering`), and `PublicQuestionDTO` stripping.
-  - `internal/mastery` — Per-skill EMA mastery updates, SM-2-style spaced repetition, and targeting policies (`weakest_active`, `rotating_focus`, `group_average`).
+  - `internal/mastery` — Per-skill EMA mastery updates, SM-2-style spaced repetition, and targeting policies (`shared_then_rotate`, `weakest_active`, `rotating_focus`, `group_average`).
+  - `internal/profile` — Per-learner weakness profile (targeting reason, error log, active misconception notes; learner text wrapped untrusted) shared by the built-in prompt, `/wait` and the MCP `lockin_profile` tool.
   - `internal/room` — In-memory `Hub` state machine, adaptive timers, idle/disconnect handling, vote-to-next, clarify locks, and multi-room `Manager`.
   - `internal/llm` — Fair per-room round-robin OpenAI-compatible client, JSON/LaTeX repair, background Mastery Engine (`api`/`hybrid`), blind verifier, and `RunBench`.
   - `internal/library` — Path-traversal-safe upload store, text/code/`docx`/`pptx` extraction with zip-bomb caps, `pdf.js` page parsing, and chunking.

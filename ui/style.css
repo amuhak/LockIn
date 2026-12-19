@@ -1241,6 +1241,68 @@ code, pre {
 }
 
 /* ============================================================================
+   WEAK SPOTS (rail zone): the learner's own misconception notes, grouped by skill
+   ============================================================================ */
+.rams-weak-list {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  max-height: 320px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  padding-right: 6px;
+}
+
+.rams-weak-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: baseline;
+  gap: 8px;
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  letter-spacing: 0.06em;
+  color: var(--fg);
+}
+
+.rams-weak-mastery {
+  color: var(--fg-dim);
+}
+
+.rams-weak-track {
+  height: 4px;
+  margin: 4px 0 2px;
+}
+
+.rams-weak-note-row {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 6px 0;
+  border-bottom: 1px dotted var(--rule);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--fg-dim);
+}
+
+.rams-weak-note-row.is-resolved {
+  color: var(--fg-mute);
+}
+
+.rams-weak-note-row .rams-dir-meta {
+  justify-content: space-between;
+}
+
+.rams-weak-text {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.rams-weak-note {
+  margin-top: 10px;
+  line-height: 1.5;
+}
+
+/* ============================================================================
    MODAL / DRAWER PANELS (PAIR, AGENT, HISTORY) — FLAT ENGRAVED HAIRLINE
    ============================================================================ */
 .rams-panel-backdrop {
