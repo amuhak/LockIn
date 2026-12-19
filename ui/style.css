@@ -827,6 +827,15 @@ code, pre {
   margin-top: 10px;
 }
 
+.rams-based-on {
+  margin-top: 10px;
+  font-family: var(--font-mono);
+  font-size: 10px;
+  letter-spacing: 0.06em;
+  color: var(--fg-dim);
+  overflow-wrap: anywhere;
+}
+
 .rams-qa {
   padding: 14px 24px 18px;
 }
@@ -2114,6 +2123,7 @@ code, pre {
   flex-direction: column;
   gap: 4px;
   min-width: 0;
+  max-width: 100%;
 }
 
 .rams-source-name {
@@ -2121,7 +2131,9 @@ code, pre {
   font-size: 12.5px;
   font-weight: 500;
   color: var(--fg);
-  word-break: break-word;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .rams-source-sub {

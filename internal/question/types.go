@@ -123,6 +123,16 @@ type RevealedQuestionDTO struct {
 	SampleAnswer string                 `json:"sample_answer,omitempty"`
 	CorrectOrder []string               `json:"correct_order,omitempty"`
 	Explanation  string                 `json:"explanation"`
+	// BasedOn lists the uploaded passages the question was generated from. Reveal-only; filled by
+	// the room hub (the question package knows nothing of the database).
+	BasedOn []BasedOnRef `json:"based_on,omitempty"`
+}
+
+// BasedOnRef names one source passage behind a generated question.
+type BasedOnRef struct {
+	SourceName string `json:"source_name"`
+	Heading    string `json:"heading,omitempty"`
+	Page       string `json:"page,omitempty"`
 }
 
 // ToPublicDTO returns an answer-stripped PublicQuestionDTO safe to send before reveal.
