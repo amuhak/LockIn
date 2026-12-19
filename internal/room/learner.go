@@ -9,6 +9,8 @@ import (
 	"time"
 
 	"github.com/amuhak/lockin/internal/db"
+	"github.com/amuhak/lockin/internal/mastery"
+	"github.com/amuhak/lockin/internal/profile"
 )
 
 // ScoredObserver is told, off the hub's lock and in its own goroutine, that learners were
@@ -197,6 +199,60 @@ func (h *Hub) AddMisconception(in MisconceptionInput) (db.AddNoteResult, *db.Mis
 		return res, &row, nil
 	}
 	return res, nil, nil
+}
+
+// AgentProfile is the GET /profile response: the target and the learner profile behind it.
+type AgentProfile struct {
+	Target         mastery.TargetRecommendation `json:"target"`
+	LearnerProfile *profile.LearnerProfile      `json:"learner_profile"`
+}
+
+// ProfileFor returns the learner profile a coding agent should write its next question from.
+// With no arguments it is the room's next target (what need_question carries). userID and/or
+// skillKey narrow it: a specific learner's weak spots, optionally on a specific skill (default:
+// that learner's weakest skill under the room's policy).
+func (h *Hub) ProfileFor(userID, skillKey string) (AgentProfile, error) {
+	userID, skillKey = strings.TrimSpace(userID), strings.TrimSpace(skillKey)
+	if userID == "" && skillKey == "" {
+		rec, prof := h.NextTarget()
+		return AgentProfile{Target: rec, LearnerProfile: prof}, nil
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if userID != "" {
+		if _, ok := h.players[userID]; !ok {
+			return AgentProfile{}, ErrNotFound
+		}
+	}
+	mRows, _ := h.db.ListRoomMastery(h.cfg.RoomID)
+	rec := h.selectTargetLocked(mRows)
+	if userID != "" {
+		rec = mastery.TargetRecommendation{SkillKey: skillKey, TargetUserID: userID, Difficulty: 2, Reason: "requested learner"}
+		if skillKey == "" {
+			// That learner's weakest skill.
+			best := -1.0
+			for _, r := range mRows {
+				if r.UserID == userID && (best < 0 || r.Mastery < best) {
+					best, rec.SkillKey = r.Mastery, r.SkillKey
+				}
+			}
+		}
+		for _, r := range mRows {
+			if r.UserID == userID && r.SkillKey == rec.SkillKey {
+				rec.Difficulty = r.Difficulty
+			}
+		}
+	} else {
+		rec.SkillKey = skillKey
+	}
+	if skills, err := h.db.ListRoomSkills(h.cfg.RoomID); err == nil {
+		for _, sk := range skills {
+			if sk.SkillKey == rec.SkillKey {
+				rec.DisplayName = sk.DisplayName
+			}
+		}
+	}
+	return AgentProfile{Target: rec, LearnerProfile: h.learnerProfileLocked(rec, mRows)}, nil
 }
 
 // PlayerNames maps member user IDs to display names.

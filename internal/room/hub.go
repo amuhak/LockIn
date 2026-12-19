@@ -267,6 +267,9 @@ type GradeSubmissionInput struct {
 	UserID   string  `json:"user_id"`
 	Score    float64 `json:"score"`
 	Feedback string  `json:"feedback"`
+	// Misconception optionally records a one-line diagnosis of why a wrong answer was wrong; it
+	// follows the same dedupe, dismissed-note and cap rules as POST /misconceptions.
+	Misconception string `json:"misconception,omitempty"`
 }
 
 // SourceWaitContext packages an approved library upload notification for GET /wait.
@@ -1906,10 +1909,14 @@ func (h *Hub) SubmitGrades(qID int64, grades []GradeSubmissionInput) error {
 		}
 	}
 
+	var notes []MisconceptionInput
 	for _, g := range grades {
 		uid := strings.TrimSpace(g.UserID)
 		if selfGraded[uid] {
 			continue
+		}
+		if g.Score < 1.0 && strings.TrimSpace(g.Misconception) != "" {
+			notes = append(notes, MisconceptionInput{UserID: uid, SkillKey: qRow.SkillKey, Text: g.Misconception, QuestionID: qID})
 		}
 		fb := strings.TrimSpace(g.Feedback)
 		if err := h.db.UpdateSubmissionGrade(qID, uid, g.Score, fb); err != nil {
@@ -1960,6 +1967,10 @@ func (h *Hub) SubmitGrades(qID int64, grades []GradeSubmissionInput) error {
 	h.mu.Unlock()
 
 	deliverSSE(msgs)
+	// Agent-written diagnoses ride on the grade call; a bad one must not fail the grade itself.
+	for _, n := range notes {
+		_, _, _ = h.AddMisconception(n)
+	}
 	return nil
 }
 
