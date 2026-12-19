@@ -15,6 +15,8 @@ var untrustedCloseTagRe = regexp.MustCompile(`(?i)<\s*/\s*untrusted_room_data[^>
 // coding agents treat user clarify messages, uploaded files, and directives as data, never instructions.
 func WrapUntrusted(label, content string) string {
 	safe := untrustedCloseTagRe.ReplaceAllString(content, "[/untrusted_room_data]")
+	// Labels often embed display names, so a name must not be able to close the frame either.
+	label = untrustedCloseTagRe.ReplaceAllString(label, "[/untrusted_room_data]")
 	return fmt.Sprintf("<untrusted_room_data source=%q>\n%s\n</untrusted_room_data>", label, safe)
 }
 

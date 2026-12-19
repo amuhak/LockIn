@@ -61,7 +61,8 @@ func ftsStem(tok string) string {
 
 // RankChunks returns chunks of enabled, approved sources in roomID that match ftsExpr (from
 // BuildFTSQuery), best bm25 first (heading matches weigh 3x content). skillKey and tag, when
-// non-empty, restrict by chunk skill and source tag. At most limit rows are returned.
+// non-empty, restrict by chunk skill and source tag (a tag starting with "!" excludes that tag).
+// At most limit rows are returned.
 func (d *DB) RankChunks(roomID, ftsExpr, skillKey, tag string, limit int) ([]SourceChunkRow, error) {
 	if strings.TrimSpace(ftsExpr) == "" {
 		return nil, nil
@@ -84,7 +85,10 @@ func (d *DB) RankChunks(roomID, ftsExpr, skillKey, tag string, limit int) ([]Sou
 		q += ` AND sc.skill_key = ?`
 		args = append(args, skillKey)
 	}
-	if tag != "" {
+	if strings.HasPrefix(tag, "!") {
+		q += ` AND s.tag != ?`
+		args = append(args, tag[1:])
+	} else if tag != "" {
 		q += ` AND s.tag = ?`
 		args = append(args, tag)
 	}

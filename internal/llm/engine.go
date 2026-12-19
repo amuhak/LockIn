@@ -540,7 +540,7 @@ func (e *Engine) buildSourceContext(roomID string, target mastery.TargetRecommen
 		},
 		func(limit int) []db.SourceChunkRow {
 			// Skill-tagged chunks ran out: widen to any chunk the query matches.
-			rows, _ := e.db.RankChunks(roomID, ftsExpr, "", "", limit)
+			rows, _ := e.db.RankChunks(roomID, ftsExpr, "", "!practice_exam", limit)
 			return rows
 		},
 		func(limit int) []db.SourceChunkRow {
@@ -781,7 +781,7 @@ func buildGenerationMessages(in generationPromptInput) []ChatMessage {
 		u.WriteString(sec)
 		u.WriteByte('\n')
 	}
-	if in.LastMissNote != "" {
+	if in.LastMissNote != "" && in.Profile.Empty() {
 		fmt.Fprintf(&u, "Recent learner miss note: %s\n", agent.WrapUntrusted("last_miss_note", truncateChars(in.LastMissNote, 200)))
 	}
 	if len(in.Directives) > 0 {

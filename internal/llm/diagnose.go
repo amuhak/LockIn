@@ -25,6 +25,9 @@ const (
 	diagWorkers        = 2
 	diagQueueSize      = 128
 	diagMaxPerQuestion = 12 // wrong answers diagnosed per scored question (rooms can be large)
+	// diagMaxScore: only answers scoring below this are "wrong" enough to diagnose. Near-misses
+	// (an ordering with one pair swapped, a short answer graded 0.85) are not misconceptions.
+	diagMaxScore = 0.7
 	diagCallTimeout    = 90 * time.Second
 	diagMaxTokens      = 1500 // headroom for reasoning models that think before the JSON
 	diagAskWhyMessages = 4
@@ -55,6 +58,8 @@ type diagState struct {
 	pending map[string]int
 	idle    map[string]chan struct{} // closed when a room's pending count returns to 0
 	stopped bool
+
+	lastDropLog time.Time
 }
 
 func (d *diagState) start(e *Engine) {
@@ -139,7 +144,15 @@ func (e *Engine) enqueueDiagnosis(job diagJob) {
 	case d.queue <- job:
 	default:
 		d.done(job.roomID)
-		log.Printf("lockin: room %s: diagnosis queue full, dropping question %d", job.roomID, job.questionID)
+		d.mu.Lock()
+		logIt := time.Since(d.lastDropLog) > 10*time.Second
+		if logIt {
+			d.lastDropLog = time.Now()
+		}
+		d.mu.Unlock()
+		if logIt {
+			log.Printf("lockin: room %s: diagnosis queue full, dropping work (question %d)", job.roomID, job.questionID)
+		}
 	}
 }
 
@@ -186,7 +199,7 @@ func (e *Engine) runDiagnosis(job diagJob) {
 		if done >= diagMaxPerQuestion {
 			break
 		}
-		if sub.Score == nil || *sub.Score >= 1.0 || (len(only) > 0 && !only[sub.UserID]) {
+		if sub.Score == nil || *sub.Score >= diagMaxScore || (len(only) > 0 && !only[sub.UserID]) {
 			continue
 		}
 		miss, ok := profile.RenderMiss(q.ID, q.QType, q.Title, q.PayloadJSON, sub.AnswerJSON, derefString(sub.Feedback))
@@ -273,7 +286,7 @@ func (e *Engine) diagnoseOne(ctx context.Context, job diagJob, m profile.Miss, a
 
 	// A separate fair-queue key so diagnoses take their own round-robin turn next to the room's
 	// question generation instead of queueing in front of it.
-	raw, _, err := e.client.ChatCompletionJSON(ctx, job.roomID+"#diagnose", job.cfg.LLM, []ChatMessage{
+	raw, _, err := e.client.ChatCompletionJSON(ctx, job.roomID+"#diagnose", pickVerifierOrLLM(job.cfg), []ChatMessage{
 		{Role: "system", Content: diagnosisSystemPrompt},
 		{Role: "user", Content: u.String()},
 	}, 0.2, diagMaxTokens)
