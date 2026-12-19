@@ -70,7 +70,7 @@ Every call to the LLM or vision model is logged (`llm_usage`: time, room, trigge
 
 | Env / flag | Default | |
 | --- | --- | --- |
-| `LOCKIN_ADMINS` / `--admins` | empty | Comma-separated usernames (case-insensitive) of registered accounts allowed on `/admin`. Empty disables the page (404) in hosted mode; in local mode the loopback operator is always admin. |
+| `LOCKIN_ADMINS` / `--admins` | empty | Comma-separated usernames (case-insensitive) of registered accounts allowed on `/admin`. Empty disables the page (404) in hosted mode; in local mode the loopback operator is always admin. Register the account before listing it: an unregistered name goes to whoever signs up with it first. |
 
 ---
 
