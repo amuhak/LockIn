@@ -53,7 +53,7 @@ LockIn supports three per-room brain modes (`--brain-mode` / `LOCKIN_BRAIN_MODE`
 ```bash
 ./lockin serve \
   --brain-mode hybrid \
-  --target-policy weakest_active \
+  --target-policy shared_then_rotate \
   --llm-url http://127.0.0.1:11434/v1 \
   --llm-model qwen2.5:14b \
   --verifier-url https://api.openai.com/v1 \
@@ -61,7 +61,7 @@ LockIn supports three per-room brain modes (`--brain-mode` / `LOCKIN_BRAIN_MODE`
   --verifier-model gpt-4o-mini
 ```
 
-Adaptive targeting policies (`--target-policy` / `LOCKIN_TARGET_POLICY`): `weakest_active`, `rotating_focus`, or `group_average`.
+Adaptive targeting policies (`--target-policy` / `LOCKIN_TARGET_POLICY`): `shared_then_rotate` (default: drill a skill every active player is weak at, then each player's own weak spots in turn), `weakest_active`, `rotating_focus`, or `group_average`.
 
 ---
 

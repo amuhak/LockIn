@@ -523,3 +523,28 @@ func TestGenerationDrillsStoredMisconception(t *testing.T) {
 		return false
 	})
 }
+
+func TestDiagnosisSkipsNearMissesAndBlankAnswers(t *testing.T) {
+	ds := newDiagServer(t, func(string) string { return `{"diagnosis":"Should never be requested here"}` })
+	database, _, h := openTestRoomEnv(t, "api")
+	ann := joinOnlinePlayer(t, h, "Ann")
+	bo := joinOnlinePlayer(t, h, "Bo")
+	cy := joinOnlinePlayer(t, h, "Cy")
+	eng := NewEngine(database, EngineConfig{LLM: ModelConfig{BaseURL: ds.URL, Model: "m"}, RetryBaseDelay: 2 * time.Millisecond})
+	defer eng.CloseAll()
+	q, _ := database.InsertQuestion(&db.QuestionInput{RoomID: "default", SkillKey: "eig", QType: "short_answer", Title: "T", DedupSignature: "n",
+		PayloadJSON: `{"type":"short_answer","prompt":"Explain eigenvectors","sample_answer":"Nonzero vectors scaled by A."}`})
+	_ = database.MarkQuestionRevealed(q)
+	for _, s := range []struct {
+		u     string
+		score float64
+		ans   string
+	}{{ann, 0.85, `{"text":"mostly right"}`}, {bo, 0.0, `{"text":""}`}, {cy, 0.0, `{}`}} {
+		sc := s.score
+		_ = database.UpsertSubmission(&db.SubmissionInput{QuestionID: q, UserID: s.u, AnswerJSON: s.ans, IsLockedIn: true, Score: &sc})
+	}
+	eng.runDiagnosis(diagJob{hub: h, cfg: eng.cfg, roomID: "default", questionID: q})
+	if n := ds.diagCalls.Load(); n != 0 {
+		t.Fatalf("%d diagnosis calls for a near-miss and two blank answers, want 0", n)
+	}
+}

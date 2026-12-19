@@ -265,4 +265,3 @@ func (h *Hub) PlayerNames() map[string]string {
 	}
 	return out
 }
-

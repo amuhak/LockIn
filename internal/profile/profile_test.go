@@ -11,8 +11,8 @@ import (
 
 func TestRenderMissEachQuestionType(t *testing.T) {
 	cases := []struct {
-		name                          string
-		qType, payload, answer, fb    string
+		name                            string
+		qType, payload, answer, fb      string
 		wantAnswer, wantCorrect, wantFB string
 	}{
 		{

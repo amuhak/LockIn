@@ -31,10 +31,10 @@ const (
 	maxGenerationAttempts = 3 // 1 initial + 2 retries
 	// generationMaxTokens leaves room for a reasoning model's thinking (about 1,100 tokens on
 	// qwen) plus the question JSON; at 1,600 the JSON was often cut off mid-object.
-	generationMaxTokens   = 2800
-	maxSourceChunkChars   = 5600
-	maxExamExcerptChars   = 1000
-	maxClarifyChunkChars  = 1200
+	generationMaxTokens  = 2800
+	maxSourceChunkChars  = 5600
+	maxExamExcerptChars  = 1000
+	maxClarifyChunkChars = 1200
 
 	// engineOfflineAfterFailures is how many consecutive failed LLM tasks mark the brain offline.
 	engineOfflineAfterFailures = 3
@@ -72,7 +72,7 @@ type Engine struct {
 	recentMu     sync.Mutex
 	recentChunks map[string][][]int64
 
-	diag diagState
+	diag *diagState
 }
 
 // NewEngine creates an Engine backed by database and configured with cfg.
@@ -92,6 +92,7 @@ func NewEngine(database *db.DB, cfg EngineConfig) *Engine {
 
 		rng:          rand.New(rand.NewPCG(uint64(time.Now().UnixNano()), 0x9e3779b97f4a7c15)),
 		recentChunks: make(map[string][][]int64),
+		diag:         newDiagState(),
 	}
 }
 

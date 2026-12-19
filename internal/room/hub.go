@@ -201,17 +201,17 @@ type PublicRoomState struct {
 	// Setup is true until the host presses START; no question is generated or served before.
 	Setup bool `json:"setup"`
 	QuestionSettings
-	TimerRemaining     *int      `json:"timer_remaining"`
-	BufferCount        int       `json:"buffer_count"`
-	SpacedRepDue       int       `json:"spaced_rep_due"`
-	BrainOnline        bool      `json:"brain_online"`
-	LastAgentHeartbeat int64     `json:"last_agent_heartbeat,omitempty"`
-	ClarifyStreaming   bool      `json:"clarify_streaming"`
-	SelfGradeRequired  bool      `json:"self_grade_required,omitempty"`
+	TimerRemaining     *int  `json:"timer_remaining"`
+	BufferCount        int   `json:"buffer_count"`
+	SpacedRepDue       int   `json:"spaced_rep_due"`
+	BrainOnline        bool  `json:"brain_online"`
+	LastAgentHeartbeat int64 `json:"last_agent_heartbeat,omitempty"`
+	ClarifyStreaming   bool  `json:"clarify_streaming"`
+	SelfGradeRequired  bool  `json:"self_grade_required,omitempty"`
 	// WeakRev changes whenever any learner's weak-spot notes may have changed (a diagnosis
 	// landed, a note resolved or was dismissed); clients refetch their own notes then.
 	WeakRev int64     `json:"weak_rev"`
-	Me                 *UserView `json:"me,omitempty"`
+	Me      *UserView `json:"me,omitempty"`
 	// Per-caller capabilities (mirroring the server-side checks) so the UI never offers
 	// controls that would be rejected. Local loopback operators are hosts via /meta is_host.
 	IsHost       bool             `json:"is_host"`

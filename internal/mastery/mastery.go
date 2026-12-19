@@ -32,10 +32,10 @@ const (
 // TargetRecommendation identifies the next recommended skill, difficulty, and
 // focus player selected by a room's targeting policy.
 type TargetRecommendation struct {
-	SkillKey     string  `json:"skill_key"`
-	DisplayName  string  `json:"display_name"`
-	Difficulty   int     `json:"difficulty"`
-	TargetUserID string  `json:"target_user_id"`
+	SkillKey     string `json:"skill_key"`
+	DisplayName  string `json:"display_name"`
+	Difficulty   int    `json:"difficulty"`
+	TargetUserID string `json:"target_user_id"`
 	// TargetUserIDs lists every learner the question is aimed at when it targets a group
 	// (shared weak spot). Empty for single-learner targets.
 	TargetUserIDs []string `json:"target_user_ids,omitempty"`

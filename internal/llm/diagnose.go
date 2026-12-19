@@ -27,7 +27,7 @@ const (
 	diagMaxPerQuestion = 12 // wrong answers diagnosed per scored question (rooms can be large)
 	// diagMaxScore: only answers scoring below this are "wrong" enough to diagnose. Near-misses
 	// (an ordering with one pair swapped, a short answer graded 0.85) are not misconceptions.
-	diagMaxScore = 0.7
+	diagMaxScore       = 0.7
 	diagCallTimeout    = 90 * time.Second
 	diagMaxTokens      = 2000 // headroom for reasoning models that think before the JSON
 	diagAskWhyMessages = 4
@@ -62,13 +62,20 @@ type diagState struct {
 	lastDropLog time.Time
 }
 
+func newDiagState() *diagState {
+	d := &diagState{
+		queue:   make(chan diagJob, diagQueueSize),
+		stopC:   make(chan struct{}),
+		pending: make(map[string]int),
+		idle:    make(map[string]chan struct{}),
+	}
+	d.ctx, d.cancel = context.WithCancel(context.Background())
+	return d
+}
+
+// start launches the workers on first use.
 func (d *diagState) start(e *Engine) {
 	d.once.Do(func() {
-		d.queue = make(chan diagJob, diagQueueSize)
-		d.stopC = make(chan struct{})
-		d.ctx, d.cancel = context.WithCancel(context.Background())
-		d.pending = make(map[string]int)
-		d.idle = make(map[string]chan struct{})
 		for i := 0; i < diagWorkers; i++ {
 			d.wg.Add(1)
 			go func() {
@@ -89,16 +96,13 @@ func (d *diagState) start(e *Engine) {
 
 func (d *diagState) stop() {
 	d.mu.Lock()
-	started := d.stopC != nil
-	if started && !d.stopped {
+	if !d.stopped {
 		d.stopped = true
 		close(d.stopC)
 		d.cancel()
 	}
 	d.mu.Unlock()
-	if started {
-		d.wg.Wait()
-	}
+	d.wg.Wait()
 }
 
 func (d *diagState) add(roomID string) {
@@ -131,7 +135,7 @@ func (e *Engine) enqueueDiagnosis(job diagJob) {
 	if closed {
 		return
 	}
-	d := &e.diag
+	d := e.diag
 	d.start(e)
 	d.mu.Lock()
 	if d.stopped {
@@ -158,7 +162,7 @@ func (e *Engine) enqueueDiagnosis(job diagJob) {
 
 // waitDiagnoses waits up to max for roomID's queued diagnoses to finish.
 func (e *Engine) waitDiagnoses(ctx context.Context, roomID string, max time.Duration) {
-	d := &e.diag
+	d := e.diag
 	d.mu.Lock()
 	ch := d.idle[roomID]
 	d.mu.Unlock()
@@ -219,11 +223,7 @@ func (e *Engine) runDiagnosis(job diagJob) {
 			}
 		}
 
-		parent := e.diag.ctx
-		if parent == nil {
-			parent = context.Background()
-		}
-		ctx, cancel := context.WithTimeout(parent, diagCallTimeout)
+		ctx, cancel := context.WithTimeout(e.diag.ctx, diagCallTimeout)
 		text, err := e.diagnoseOne(ctx, job, miss, askWhy)
 		cancel()
 		if err != nil {
