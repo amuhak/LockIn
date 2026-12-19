@@ -41,6 +41,9 @@ services:
       # from private ranges so per-visitor rate limits see real client IPs behind a tunnel.
       LOCKIN_TRUSTED_PROXIES: "${LOCKIN_TRUSTED_PROXIES:-172.16.0.0/12,192.168.0.0/16,10.0.0.0/8}"
       LOCKIN_UI_DIR: "${LOCKIN_UI_DIR:-}"
+      # Backups land in /data/backups (same volume as the DB) unless LOCKIN_BACKUP_DIR is set.
+      LOCKIN_BACKUP_INTERVAL: "${LOCKIN_BACKUP_INTERVAL:-24h}"
+      LOCKIN_BACKUP_KEEP: "${LOCKIN_BACKUP_KEEP:-7}"
 
 volumes:
   lockin_data:

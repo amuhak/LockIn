@@ -71,6 +71,10 @@ func TestOpenMigratesRoomsWithoutSetupColumns(t *testing.T) {
 			t.Fatalf("simulate old schema (drop %s): %v", col, err)
 		}
 	}
+	// A database from before schema versioning has user_version 0.
+	if _, err := d.SQL().Exec(`PRAGMA user_version = 0`); err != nil {
+		t.Fatal(err)
+	}
 	if err := d.Close(); err != nil {
 		t.Fatal(err)
 	}
