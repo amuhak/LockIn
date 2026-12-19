@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"log"
 	"math"
+	"math/rand/v2"
 	"slices"
 	"sort"
 	"strings"
@@ -18,6 +19,7 @@ import (
 	"github.com/amuhak/lockin/internal/db"
 	"github.com/amuhak/lockin/internal/library"
 	"github.com/amuhak/lockin/internal/mastery"
+	"github.com/amuhak/lockin/internal/profile"
 	"github.com/amuhak/lockin/internal/question"
 	"github.com/amuhak/lockin/internal/room"
 )
@@ -44,6 +46,7 @@ const (
 type roomWorker struct {
 	cancel context.CancelFunc
 	done   chan struct{}
+	hub    *room.Hub // detached from the diagnosis observer when the worker stops
 }
 
 // Engine manages per-room built-in LLM background workers for question
@@ -59,6 +62,14 @@ type Engine struct {
 
 	// indexMu serializes IndexSource so concurrent uploads never race on room_skills.
 	indexMu sync.Mutex
+
+	// Retrieval: a seedable sampler and the chunks used by each room's recent generations.
+	rngMu        sync.Mutex
+	rng          *rand.Rand
+	recentMu     sync.Mutex
+	recentChunks map[string][][]int64
+
+	diag diagState
 }
 
 // NewEngine creates an Engine backed by database and configured with cfg.
@@ -75,6 +86,9 @@ func NewEngine(database *db.DB, cfg EngineConfig) *Engine {
 		client:  NewClientWithRetryDelay(cfg.MaxConcurrency, retryDelay),
 		cfg:     cfg,
 		workers: make(map[string]*roomWorker),
+
+		rng:          rand.New(rand.NewPCG(uint64(time.Now().UnixNano()), 0x9e3779b97f4a7c15)),
+		recentChunks: make(map[string][][]int64),
 	}
 }
 
@@ -115,8 +129,13 @@ func (e *Engine) StartRoom(h *room.Hub) {
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan struct{})
-	e.workers[meta.ID] = &roomWorker{cancel: cancel, done: done}
+	e.workers[meta.ID] = &roomWorker{cancel: cancel, done: done, hub: h}
 	e.mu.Unlock()
+
+	// Wrong answers are diagnosed in the background; see diagnose.go.
+	h.SetScoredObserver(func(roomID string, qID int64, userIDs []string) {
+		e.enqueueDiagnosis(diagJob{hub: h, cfg: effCfg, roomID: roomID, questionID: qID, userIDs: userIDs})
+	})
 
 	go e.runRoomWorker(ctx, done, h, effCfg, meta.ID)
 }
@@ -134,6 +153,9 @@ func (e *Engine) StopRoom(roomID string) {
 	e.mu.Unlock()
 
 	if ok && w != nil {
+		if w.hub != nil {
+			w.hub.SetScoredObserver(nil)
+		}
 		w.cancel()
 		<-w.done
 	}
@@ -165,11 +187,15 @@ func (e *Engine) CloseAll() {
 	e.mu.Unlock()
 
 	for _, w := range toStop {
+		if w.hub != nil {
+			w.hub.SetScoredObserver(nil)
+		}
 		w.cancel()
 	}
 	for _, w := range toStop {
 		<-w.done
 	}
+	e.diag.stop()
 }
 
 func (e *Engine) shouldRunRoom(meta db.Room) bool {
@@ -349,7 +375,12 @@ func (e *Engine) generateAndPushQuestion(
 	res *room.WaitResult,
 ) error {
 	settings := room.QuestionSettingsOf(h.RoomMetaSnapshot())
-	target := h.TargetRecommendation()
+	// With a question already buffered, let pending wrong-answer diagnoses land first so this
+	// question can drill them. Bounded, and skipped when the room is waiting on us.
+	if res.BufferCount > 0 {
+		e.waitDiagnoses(ctx, roomID, diagWaitMax)
+	}
+	target, prof := h.NextTarget()
 	if target.SkillKey == "" {
 		target.SkillKey = res.SuggestedSkill
 	}
@@ -364,18 +395,23 @@ func (e *Engine) generateAndPushQuestion(
 	}
 	target.Difficulty = question.ClampDifficulty(settings.Difficulty, target.Difficulty)
 
-	lastMissNote := findLastMissNote(res.Mastery, target.SkillKey, target.TargetUserID)
-	if lastMissNote == "" && e.db != nil {
-		if mRows, err := e.db.ListRoomMastery(roomID); err == nil {
-			lastMissNote = findLastMissNote(mRows, target.SkillKey, target.TargetUserID)
+	// The legacy one-line miss note only matters when there is no richer profile.
+	lastMissNote := ""
+	if prof.Empty() {
+		lastMissNote = findLastMissNote(res.Mastery, target.SkillKey, target.TargetUserID)
+		if lastMissNote == "" && e.db != nil {
+			if mRows, err := e.db.ListRoomMastery(roomID); err == nil {
+				lastMissNote = findLastMissNote(mRows, target.SkillKey, target.TargetUserID)
+			}
 		}
 	}
 
 	recentTitles, recentDedup := e.loadRecentQuestionContext(roomID, res.RecentTitles)
-	chunksPrompt := e.buildSourceContextPrompt(roomID, target)
+	chunksPrompt, usedChunks := e.buildSourceContext(roomID, target, prof)
 
 	messages := buildGenerationMessages(generationPromptInput{
 		Target:       target,
+		Profile:      prof,
 		LastMissNote: lastMissNote,
 		Directives:   res.Directives,
 		RecentTitles: recentTitles,
@@ -417,6 +453,7 @@ func (e *Engine) generateAndPushQuestion(
 
 		_, pushErr := h.PushQuestion(norm.CanonicalJSON)
 		if pushErr == nil {
+			e.rememberChunks(roomID, usedChunks)
 			return nil
 		}
 		var rej *room.ValidationRejectedError
@@ -471,51 +508,65 @@ func (e *Engine) loadRecentQuestionContext(roomID string, waitTitles []string) (
 	return titles, dedup
 }
 
+// buildSourceContextPrompt is buildSourceContext without a learner profile or chunk accounting.
 func (e *Engine) buildSourceContextPrompt(roomID string, target mastery.TargetRecommendation) string {
+	s, _ := e.buildSourceContext(roomID, target, nil)
+	return s
+}
+
+// buildSourceContext selects the source excerpts for one generation and returns them wrapped,
+// plus the IDs of the chunks that made it into the prompt.
+//
+// Chunks are ranked with FTS5 bm25 against a query built from the skill name, the targeted
+// learners' misconception notes and missed question stems. Rather than always taking the best
+// few, it samples from the top 3x of the ranking, and prefers chunks not used by the room's
+// last recentGenerations generations. When ranking finds nothing (no usable terms, or no
+// matches) it falls back to a random pick, as before.
+func (e *Engine) buildSourceContext(roomID string, target mastery.TargetRecommendation, prof *profile.LearnerProfile) (string, []int64) {
 	if e.db == nil {
-		return ""
+		return "", nil
 	}
+
+	parts := []string{strings.ReplaceAll(target.SkillKey, "_", " "), target.DisplayName}
+	parts = append(parts, prof.RetrievalText()...)
+	ftsExpr := db.BuildFTSQuery(parts...)
+	recent := e.recentChunkSet(roomID)
 
 	seenChunks := make(map[int64]bool)
-	var skillChunks []db.SourceChunkRow
-
-	if rows, err := e.db.ListChunksBySkill(roomID, target.SkillKey, 3); err == nil {
-		for _, c := range rows {
-			if !seenChunks[c.ID] {
-				seenChunks[c.ID] = true
-				skillChunks = append(skillChunks, c)
-			}
-		}
-	}
-	if len(skillChunks) < 2 {
-		query := strings.TrimSpace(strings.ReplaceAll(target.SkillKey, "_", " ") + " " + target.DisplayName)
-		if rows, err := e.db.SearchChunksFTS(roomID, query, 3-len(skillChunks)); err == nil {
-			for _, c := range rows {
-				if !seenChunks[c.ID] {
-					seenChunks[c.ID] = true
-					skillChunks = append(skillChunks, c)
-				}
-			}
-		}
-	}
-
-	var examChunks []db.SourceChunkRow
-	if rows, err := e.db.ListChunksByTag(roomID, "practice_exam", 1); err == nil {
-		for _, c := range rows {
-			if !seenChunks[c.ID] {
-				seenChunks[c.ID] = true
-				examChunks = append(examChunks, c)
-			}
-		}
-	}
+	skillChunks := e.pickChunks(skillChunkCount, recent, seenChunks,
+		func(limit int) []db.SourceChunkRow {
+			rows, _ := e.db.RankChunks(roomID, ftsExpr, target.SkillKey, "", limit)
+			return rows
+		},
+		func(limit int) []db.SourceChunkRow {
+			// Skill-tagged chunks ran out: widen to any chunk the query matches.
+			rows, _ := e.db.RankChunks(roomID, ftsExpr, "", "", limit)
+			return rows
+		},
+		func(limit int) []db.SourceChunkRow {
+			rows, _ := e.db.ListChunksBySkill(roomID, target.SkillKey, limit)
+			return rows
+		},
+	)
+	examChunks := e.pickChunks(examChunkCount, recent, seenChunks,
+		func(limit int) []db.SourceChunkRow {
+			rows, _ := e.db.RankChunks(roomID, ftsExpr, "", "practice_exam", limit)
+			return rows
+		},
+		func(limit int) []db.SourceChunkRow {
+			rows, _ := e.db.ListChunksByTag(roomID, "practice_exam", limit)
+			return rows
+		},
+	)
 
 	if len(skillChunks) == 0 && len(examChunks) == 0 {
-		return ""
+		return "", nil
 	}
 
 	// ~1,400 tokens of source text per turn (DESIGN.md §8), with
 	// maxExamExcerptChars reserved for the practice-exam style excerpt.
 	var b strings.Builder
+	var used []int64
 	remaining := maxSourceChunkChars
 
 	// writeChunk injects c whole when it fits in avail chars (wrapper included).
@@ -541,6 +592,7 @@ func (e *Engine) buildSourceContextPrompt(roomID string, target mastery.TargetRe
 		b.WriteString(wrapped)
 		b.WriteByte('\n')
 		remaining -= size + 1
+		used = append(used, c.ID)
 		return true
 	}
 
@@ -560,11 +612,102 @@ func (e *Engine) buildSourceContextPrompt(roomID string, target mastery.TargetRe
 		writeChunk("practice_exam", c, remaining, true)
 	}
 
-	return strings.TrimSpace(b.String())
+	return strings.TrimSpace(b.String()), used
+}
+
+const (
+	skillChunkCount   = 3
+	examChunkCount    = 1
+	sampleTopFactor   = 3  // sample from the top 3x of the needed count
+	recentGenerations = 10 // skip chunks used by this many recent generations
+)
+
+// pickChunks returns up to n chunks (not already in seen, which it updates). The sources are
+// tried in order, each asked for sampleTopFactor*n candidates plus room for the recently used
+// ones to be skipped; the first source that yields any candidate wins and later ones only top up
+// a shortfall. Recently used chunks are taken only when nothing fresher exists.
+func (e *Engine) pickChunks(n int, recent map[int64]bool, seen map[int64]bool, sources ...func(limit int) []db.SourceChunkRow) []db.SourceChunkRow {
+	var out []db.SourceChunkRow
+	for _, src := range sources {
+		if len(out) >= n {
+			break
+		}
+		cands := src(sampleTopFactor*n + len(recent))
+		var fresh, stale []db.SourceChunkRow
+		for _, c := range cands {
+			if seen[c.ID] {
+				continue
+			}
+			if recent[c.ID] {
+				stale = append(stale, c)
+			} else {
+				fresh = append(fresh, c)
+			}
+		}
+		need := n - len(out)
+		picked := e.sampleTop(fresh, need)
+		if len(picked) < need {
+			picked = append(picked, e.sampleTop(stale, need-len(picked))...)
+		}
+		for _, c := range picked {
+			seen[c.ID] = true
+			out = append(out, c)
+		}
+	}
+	return out
+}
+
+// sampleTop picks n distinct rows at random from the first sampleTopFactor*n of ranked (a
+// best-first list), returned in rank order.
+func (e *Engine) sampleTop(ranked []db.SourceChunkRow, n int) []db.SourceChunkRow {
+	if n <= 0 || len(ranked) == 0 {
+		return nil
+	}
+	pool := ranked
+	if limit := sampleTopFactor * n; len(pool) > limit {
+		pool = pool[:limit]
+	}
+	if len(pool) <= n {
+		return slices.Clone(pool)
+	}
+	e.rngMu.Lock()
+	idx := e.rng.Perm(len(pool))[:n]
+	e.rngMu.Unlock()
+	slices.Sort(idx)
+	out := make([]db.SourceChunkRow, 0, n)
+	for _, i := range idx {
+		out = append(out, pool[i])
+	}
+	return out
+}
+
+func (e *Engine) recentChunkSet(roomID string) map[int64]bool {
+	e.recentMu.Lock()
+	defer e.recentMu.Unlock()
+	set := make(map[int64]bool)
+	for _, gen := range e.recentChunks[roomID] {
+		for _, id := range gen {
+			set[id] = true
+		}
+	}
+	return set
+}
+
+// rememberChunks records the chunks a generation used, keeping only the last recentGenerations.
+func (e *Engine) rememberChunks(roomID string, ids []int64) {
+	e.recentMu.Lock()
+	defer e.recentMu.Unlock()
+	gens := append(e.recentChunks[roomID], slices.Clone(ids))
+	if len(gens) > recentGenerations {
+		gens = gens[len(gens)-recentGenerations:]
+	}
+	e.recentChunks[roomID] = gens
 }
 
 type generationPromptInput struct {
-	Target       mastery.TargetRecommendation
+	Target mastery.TargetRecommendation
+	// Profile is the targeted learner(s)' weakness profile (error log, misconceptions).
+	Profile      *profile.LearnerProfile
 	LastMissNote string
 	Directives   []room.UntrustedText
 	RecentTitles []string
@@ -631,8 +774,12 @@ func buildGenerationMessages(in generationPromptInput) []ChatMessage {
 		fmt.Fprintf(&u, "Topic display name: %s\n", in.Target.DisplayName)
 	}
 	fmt.Fprintf(&u, "Target difficulty (1-5): %d\n", in.Target.Difficulty)
-	if in.Target.Reason != "" {
-		fmt.Fprintf(&u, "Targeting policy: %s (avg_mastery=%.2f)\n", in.Target.Reason, in.Target.AvgMastery)
+	if r := promptReason(in.Target); r != "" {
+		fmt.Fprintf(&u, "Targeting policy: %s (avg_mastery=%.2f)\n", r, in.Target.AvgMastery)
+	}
+	if sec := in.Profile.PromptSection(); sec != "" {
+		u.WriteString(sec)
+		u.WriteByte('\n')
 	}
 	if in.LastMissNote != "" {
 		fmt.Fprintf(&u, "Recent learner miss note: %s\n", agent.WrapUntrusted("last_miss_note", truncateChars(in.LastMissNote, 200)))
@@ -681,6 +828,15 @@ func buildGenerationMessages(in generationPromptInput) []ChatMessage {
 		{Role: "system", Content: systemPromptFor(in.Settings.QuestionTypes)},
 		{Role: "user", Content: u.String()},
 	}
+}
+
+// promptReason words the targeting reason for the model without echoing a learner's display
+// name (the reason for "drilling <name>" carries one; the profile section wraps names).
+func promptReason(t mastery.TargetRecommendation) string {
+	if strings.HasPrefix(t.Reason, "drilling ") {
+		return "drilling one learner's weak spots"
+	}
+	return t.Reason
 }
 
 func appendRetryFeedback(base []ChatMessage, priorOutput, reason string) []ChatMessage {

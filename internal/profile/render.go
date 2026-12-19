@@ -15,6 +15,7 @@ const (
 	maxAnswerChars   = 160
 	maxCorrectChars  = 160
 	maxFeedbackChars = 200
+	maxExplainChars  = 300
 )
 
 // Miss is one rendered error-log entry: what was asked, what the learner answered (option
@@ -25,6 +26,9 @@ type Miss struct {
 	YourAnswer    string
 	CorrectAnswer string
 	Feedback      string
+	// Explanation is the question's own explanation; kept for the diagnoser, not shown in
+	// the error log.
+	Explanation string
 }
 
 // Blank reports whether the learner gave no usable answer, which says nothing about how they
@@ -68,6 +72,7 @@ func RenderMiss(questionID int64, qType, title, payloadJSON, answerJSON, feedbac
 		YourAnswer:    oneLine(renderAnswer(&pay, ans), maxAnswerChars),
 		CorrectAnswer: oneLine(renderCorrect(&pay), maxCorrectChars),
 		Feedback:      oneLine(feedbackFor(pay.Type, feedback), maxFeedbackChars),
+		Explanation:   oneLine(pay.Explanation, maxExplainChars),
 	}
 	return m, true
 }
