@@ -845,6 +845,19 @@ func (d *DB) CreateAccountUser(username, displayName, passwordHash string) (*Use
 }
 
 // GetUserByUsername fetches a registered user by username (case-insensitive).
+// UpdatePasswordHash replaces userID's password hash only if it still equals oldHash,
+// so a concurrent password change is never overwritten by a login-time upgrade.
+func (d *DB) UpdatePasswordHash(userID, oldHash, newHash string) error {
+	res, err := d.sql.Exec(`UPDATE users SET password_hash = ? WHERE id = ? AND password_hash = ?`, newHash, userID, oldHash)
+	if err != nil {
+		return fmt.Errorf("db.UpdatePasswordHash: %w", err)
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return fmt.Errorf("db.UpdatePasswordHash: hash changed concurrently or user gone")
+	}
+	return nil
+}
+
 func (d *DB) GetUserByUsername(username string) (*User, error) {
 	row := d.sql.QueryRow(`
 		SELECT id, username, display_name, password_hash, is_guest, created_at
