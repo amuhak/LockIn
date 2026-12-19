@@ -17,15 +17,23 @@ var (
 	inlineMathRe  = regexp.MustCompile(`(?:^|[^\\$])\$([^$\n]*)\$`)
 	bracketEllRe  = regexp.MustCompile(`(?m)^\s*[\[(]\s*(?:\.{2,}|\x{2026})\s*[\])]\s*$`)
 	omittedRe     = regexp.MustCompile(`(?i)\bomitted for brevity\b|\bcontent (?:omitted|truncated|not shown)\b|\brest of (?:the )?(?:page|content|text) (?:omitted|truncated)|[\[(]\s*(?:content|text|math|equations?|matrix)\s+(?:omitted|truncated|here)\s*[\])]`)
-	// Ellipsis macros and layout commands that carry no content of their own.
-	mathNoiseRe = regexp.MustCompile(`\\(?:[lcvdh]?dots[a-z]*|ldotp|cdotp|left|right|bigg?[lr]?|begin\{[^}]*\}|end\{[^}]*\}|quad|qquad|,|;|:|!)`)
-	mathFillRe  = regexp.MustCompile(`[\s&\\{}()\[\]|.,;:?*_^\x{2026}\x{22ef}\x{22ee}\x{22f1}-]+`)
+	// Horizontal ellipses (what a model writes instead of the real content) vs. the vertical and
+	// diagonal ones, which legitimately stand alone ("$\vdots$" between lines of a derivation).
+	mathEllipsisRe = regexp.MustCompile(`\.{2,}|\x{2026}|\x{22ef}|\\(?:ldots|cdots|dots[a-z]*|ldotp|cdotp|hdots)`)
+	mathDotsRe     = regexp.MustCompile(`\\(?:vdots|ddots|iddots)|\x{22ee}|\x{22f1}`)
+	// Layout commands that carry no content of their own.
+	mathLayoutRe = regexp.MustCompile(`\\(?:left|right|bigg?[lr]?|begin\{[^}]*\}|end\{[^}]*\}|quad|qquad|,|;|:|!|\\)|[\s&{}()\[\]|.,;:?*_^]+`)
 )
 
-// emptyMath reports whether a math body has no content beyond ellipses and layout.
+// emptyMath reports whether a math body is only ellipses (at least one horizontal one) and
+// layout, i.e. a placeholder rather than an equation. "$-$", "$=$" and a lone "$\vdots$" are real.
 func emptyMath(body string) bool {
-	body = mathNoiseRe.ReplaceAllString(body, "")
-	body = mathFillRe.ReplaceAllString(body, "")
+	if !mathEllipsisRe.MatchString(body) {
+		return false
+	}
+	body = mathEllipsisRe.ReplaceAllString(body, "")
+	body = mathDotsRe.ReplaceAllString(body, "")
+	body = mathLayoutRe.ReplaceAllString(body, "")
 	return strings.TrimSpace(body) == ""
 }
 

@@ -498,6 +498,10 @@ func TestLooksPlaceholder(t *testing.T) {
 		"figure only":        "# Title\n\n*Figure: a graph of y = x^2*",
 		"code ellipsis":      "```py\nx = [1, ..., n]\n```",
 		"text with ellipsis": "Wait... what?",
+		"lone vdots":         "First line\n\n$\\vdots$\n\nLast line",
+		"minus and equals":   "Total production $-$ Total internal usage $=$ Total external demand",
+		"vdots matrix":       "$$\\begin{pmatrix} a \\\\ \\vdots \\\\ z \\end{pmatrix}$$",
+		"empty parens":       "A page about $(\\ )$ ordering",
 	}
 	for name, md := range good {
 		if ok, why := LooksPlaceholder(md); ok {
