@@ -289,6 +289,7 @@
     revConvNote: $('rev-conv-note'),
     revRubric: $('rev-rubric'),
     revExplanation: $('rev-explanation'),
+    revBasedOn: $('rev-based-on'),
     revFeedback: $('rev-feedback'),
     revSourceRef: $('rev-source-ref'),
 
@@ -434,6 +435,7 @@
     histSelfGradeBar: $('hist-self-grade-bar'),
     histSelfGradeGroup: $('hist-self-grade-group'),
     histDetailExplanation: $('hist-detail-explanation'),
+    histDetailBasedOn: $('hist-detail-based-on'),
     histDetailSource: $('hist-detail-source'),
     histDetailRevisions: $('hist-detail-revisions'),
     histDetailClarify: $('hist-detail-clarify')
@@ -2204,7 +2206,10 @@
       dom.revFeedback.hidden = true;
     }
 
-    if (q.source_ref) {
+    renderBasedOn(dom.revBasedOn, q.based_on);
+
+    // The model's own citation only when the server has no recorded passages: they say the same.
+    if (q.source_ref && !(q.based_on && q.based_on.length)) {
       dom.revSourceRef.hidden = false;
       dom.revSourceRef.textContent = 'SRC: ' + String(q.source_ref).toUpperCase();
     } else {
@@ -2954,6 +2959,21 @@
   // --------------------------------------------------------------------------
   // Room Library (Sources) Panel
   // --------------------------------------------------------------------------
+  // "Based on: notes.md › Eigenvalues (line 12) · ch3.pdf p.4" under a revealed explanation.
+  // The server sends q.based_on only once the question is revealed; plain text, no markup.
+  function renderBasedOn(el, refs) {
+    const parts = (Array.isArray(refs) ? refs : []).map((r) => {
+      const name = r && r.source_name ? String(r.source_name) : '';
+      if (!name) return '';
+      const heading = r.heading ? String(r.heading) : '';
+      const page = r.page ? String(r.page) : '';
+      if (heading) return name + ' \u203a ' + heading + (page ? ' (' + page + ')' : '');
+      return page ? name + ' ' + page : name;
+    }).filter(Boolean);
+    el.hidden = parts.length === 0;
+    el.textContent = parts.length ? 'Based on: ' + parts.join(' \u00b7 ') : '';
+  }
+
   // Per-source processing status from the server (index_status).
   const SOURCE_INDEX_LABELS = {
     converting: { label: 'CONVERTING', cls: 'warn is-busy', hint: 'A vision model is transcribing this file into Markdown. Questions can use it once it is ready.' },
@@ -3033,6 +3053,7 @@
       const name = document.createElement('div');
       name.className = 'rams-source-name';
       name.textContent = src.filename || src.id;
+      name.title = name.textContent;
 
       const sub = document.createElement('div');
       sub.className = 'rams-source-sub';
@@ -3069,6 +3090,15 @@
         }
         stTag.title = src.index_status === 'failed' && src.index_error ? stInfo.hint + ' (' + src.index_error + ')' : stInfo.hint;
         sub.appendChild(stTag);
+      }
+
+      if (src.approved !== false) {
+        const used = Number(src.used_in_questions) || 0;
+        if (used > 0 || src.index_status === 'ready') {
+          const useSpan = document.createElement('span');
+          useSpan.textContent = used > 0 ? 'USED IN ' + used + (used === 1 ? ' QUESTION' : ' QUESTIONS') : 'NOT USED YET';
+          sub.appendChild(useSpan);
+        }
       }
 
       if (src.conversion_flag) {
@@ -4025,7 +4055,8 @@
       dom.histSelfGradeGroup.querySelectorAll('button').forEach((b) => { b.disabled = false; });
 
       renderMathAndText(dom.histDetailExplanation, q.explanation || 'No explanation recorded.');
-      if (q.source_ref) {
+      renderBasedOn(dom.histDetailBasedOn, q.based_on);
+      if (q.source_ref && !(q.based_on && q.based_on.length)) {
         dom.histDetailSource.hidden = false;
         dom.histDetailSource.textContent = 'SRC: ' + String(q.source_ref).toUpperCase();
       } else {
