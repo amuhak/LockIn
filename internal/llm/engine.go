@@ -470,7 +470,7 @@ func (e *Engine) generateAndPushQuestion(
 			}
 		}
 
-		_, pushErr := h.PushQuestion(norm.CanonicalJSON)
+		_, pushErr := h.PushQuestionFromChunks(norm.CanonicalJSON, usedChunks)
 		if pushErr == nil {
 			e.rememberChunks(roomID, usedChunks)
 			return nil

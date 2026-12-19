@@ -560,6 +560,7 @@ type Hub struct {
 	cachedRevSubs    []SubmissionView
 	cachedRevSubsMap map[string]SubmissionView
 	cachedRevClarify []db.ClarifyRow
+	cachedRevBasedOn []question.BasedOnRef
 }
 
 // NewHub initializes a room Hub from persistent SQLite state and starts its timer/heartbeat loop.
@@ -2686,6 +2687,13 @@ func (h *Hub) buildDirectivesSSELocked() []sseDispatch {
 // PushQuestion validates, checks answer.expr / anti-leak / visuals / dedup, persists the question,
 // and immediately promotes it to ACTIVE if the room was WAITING_FOR_Q.
 func (h *Hub) PushQuestion(rawBody []byte) (*PushResult, error) {
+	return h.PushQuestionFromChunks(rawBody, nil)
+}
+
+// PushQuestionFromChunks is PushQuestion for a question generated from uploaded sources: it also
+// records chunkIDs (the passages in the generation prompt) so the reveal can say what the
+// question was based on. Agent/MCP pushes use PushQuestion and carry no chunks.
+func (h *Hub) PushQuestionFromChunks(rawBody []byte, chunkIDs []int64) (*PushResult, error) {
 	h.mu.Lock()
 	h.touchAgentHeartbeatLocked()
 	if h.room.Setup {
@@ -2725,6 +2733,7 @@ func (h *Hub) PushQuestion(rawBody []byte) (*PushResult, error) {
 		Title:          norm.Title,
 		PayloadJSON:    string(norm.CanonicalJSON),
 		DedupSignature: norm.DedupSignature,
+		SourceChunkIDs: chunkIDs,
 	})
 	if err != nil {
 		h.mu.Unlock()
@@ -3575,14 +3584,33 @@ func (h *Hub) GetHistoryDetail(userID string, qID int64) (*HistoryDetail, error)
 		views = append(views, v)
 	}
 
+	dto := pay.ToRevealedDTO(row.ID, seq, row.IsSpacedReplay)
+	dto.BasedOn = h.basedOn(qID)
 	return &HistoryDetail{
-		Question:     pay.ToRevealedDTO(row.ID, seq, row.IsSpacedReplay),
+		Question:     dto,
 		Clarify:      clarify,
 		MyScore:      myScore,
 		MySubmission: mySub,
 		Submissions:  views,
 		Revisions:    revs,
 	}, nil
+}
+
+// maxBasedOn caps the "Based on" passages shown with a revealed question.
+const maxBasedOn = 3
+
+// basedOn lists the source passages a question was generated from. Call it only for revealed
+// questions: it is the one place the links are exposed, so nothing leaks before the reveal.
+func (h *Hub) basedOn(qID int64) []question.BasedOnRef {
+	refs, err := h.db.QuestionBasedOn(qID, maxBasedOn)
+	if err != nil || len(refs) == 0 {
+		return nil
+	}
+	out := make([]question.BasedOnRef, len(refs))
+	for i, r := range refs {
+		out[i] = question.BasedOnRef{SourceName: r.SourceName, Heading: r.Heading, Page: r.Page}
+	}
+	return out
 }
 
 type sharedStateBase struct {
@@ -3630,6 +3658,7 @@ func (h *Hub) ensureDBCacheLocked() {
 	h.cachedRevSubs = nil
 	h.cachedRevSubsMap = nil
 	h.cachedRevClarify = nil
+	h.cachedRevBasedOn = nil
 	if revQID != 0 {
 		subs, _ := h.db.ListSubmissionsForQuestion(revQID)
 		h.cachedRevSubs = make([]SubmissionView, 0, len(subs))
@@ -3640,6 +3669,7 @@ func (h *Hub) ensureDBCacheLocked() {
 			h.cachedRevSubsMap[s.UserID] = sv
 		}
 		h.cachedRevClarify, _ = h.db.ListClarifyMessages(revQID)
+		h.cachedRevBasedOn = h.basedOn(revQID)
 	}
 	h.dbCacheValid = true
 }
@@ -3695,7 +3725,9 @@ func (h *Hub) buildSharedBaseLocked() sharedStateBase {
 			seq = int(*h.currentRow.SeqNum)
 		}
 		if h.room.State == StateRevealed {
-			sb.base.Question = h.currentPay.ToRevealedDTO(h.currentRow.ID, seq, h.currentRow.IsSpacedReplay)
+			revDTO := h.currentPay.ToRevealedDTO(h.currentRow.ID, seq, h.currentRow.IsSpacedReplay)
+			revDTO.BasedOn = h.cachedRevBasedOn
+			sb.base.Question = revDTO
 			sb.base.Submissions = h.cachedRevSubs
 			sb.revealedSubsMap = h.cachedRevSubsMap
 			sb.base.Clarify = h.cachedRevClarify

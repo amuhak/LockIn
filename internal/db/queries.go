@@ -95,6 +95,9 @@ type QuestionInput struct {
 	DedupSignature   string
 	IsSpacedReplay   bool
 	SourceQuestionID *int64
+	// SourceChunkIDs are the source chunks the generation prompt drew on, in prompt order.
+	// Chunks deleted since are skipped.
+	SourceChunkIDs []int64
 }
 
 // QuestionRow represents a stored question in the queue or history.
@@ -1023,7 +1026,13 @@ func (d *DB) InsertQuestion(q *QuestionInput) (int64, error) {
 	}
 	now := time.Now().Unix()
 
-	res, err := d.sql.Exec(`
+	tx, err := d.sql.Begin()
+	if err != nil {
+		return 0, fmt.Errorf("db.InsertQuestion: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	res, err := tx.Exec(`
 		INSERT INTO questions (
 			room_id, status, skill_key, difficulty, q_type, title,
 			payload_json, dedup_signature, is_spaced_replay, source_question_id, created_at
@@ -1039,7 +1048,82 @@ func (d *DB) InsertQuestion(q *QuestionInput) (int64, error) {
 	if err != nil {
 		return 0, fmt.Errorf("db.InsertQuestion: last insert id: %w", err)
 	}
+	for _, cid := range q.SourceChunkIDs {
+		if _, err := tx.Exec(`
+			INSERT OR IGNORE INTO question_sources (question_id, chunk_id)
+			SELECT ?, id FROM source_chunks WHERE id = ?`, id, cid); err != nil {
+			return 0, fmt.Errorf("db.InsertQuestion: link chunk: %w", err)
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return 0, fmt.Errorf("db.InsertQuestion: commit: %w", err)
+	}
 	return id, nil
+}
+
+// BasedOnRef names the source passage a question drew on.
+type BasedOnRef struct {
+	SourceName string `json:"source_name"`
+	Heading    string `json:"heading,omitempty"`
+	Page       string `json:"page,omitempty"`
+}
+
+// QuestionBasedOn returns up to limit distinct passages the question was generated from, in the
+// order the prompt used them. Empty for agent-pushed questions.
+func (d *DB) QuestionBasedOn(questionID int64, limit int) ([]BasedOnRef, error) {
+	rows, err := d.sql.Query(`
+		SELECT s.filename, COALESCE(c.heading, ''), COALESCE(c.page_ref, '')
+		FROM question_sources qs
+		JOIN source_chunks c ON c.id = qs.chunk_id
+		JOIN sources s ON s.id = c.source_id
+		WHERE qs.question_id = ?
+		ORDER BY qs.rowid`, questionID)
+	if err != nil {
+		return nil, fmt.Errorf("db.QuestionBasedOn: %w", err)
+	}
+	defer rows.Close()
+	var out []BasedOnRef
+	seen := map[BasedOnRef]bool{}
+	for rows.Next() {
+		var r BasedOnRef
+		if err := rows.Scan(&r.SourceName, &r.Heading, &r.Page); err != nil {
+			return nil, fmt.Errorf("db.QuestionBasedOn: scan: %w", err)
+		}
+		if seen[r] {
+			continue
+		}
+		seen[r] = true
+		if limit > 0 && len(out) >= limit {
+			break
+		}
+		out = append(out, r)
+	}
+	return out, rows.Err()
+}
+
+// SourceUsageCounts returns, per source in roomID, the number of distinct questions that drew on
+// at least one of its chunks. Sources never used are absent.
+func (d *DB) SourceUsageCounts(roomID string) (map[string]int, error) {
+	rows, err := d.sql.Query(`
+		SELECT c.source_id, COUNT(DISTINCT qs.question_id)
+		FROM question_sources qs
+		JOIN source_chunks c ON c.id = qs.chunk_id
+		WHERE c.room_id = ?
+		GROUP BY c.source_id`, roomID)
+	if err != nil {
+		return nil, fmt.Errorf("db.SourceUsageCounts: %w", err)
+	}
+	defer rows.Close()
+	out := map[string]int{}
+	for rows.Next() {
+		var id string
+		var n int
+		if err := rows.Scan(&id, &n); err != nil {
+			return nil, fmt.Errorf("db.SourceUsageCounts: scan: %w", err)
+		}
+		out[id] = n
+	}
+	return out, rows.Err()
 }
 
 func scanQuestionRow(s rowScanner) (*QuestionRow, error) {

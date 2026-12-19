@@ -130,6 +130,8 @@ type sourceDTO struct {
 	UploadedByName string  `json:"uploaded_by_name"`
 	CreatedAt      int64   `json:"created_at"`
 	ChunkCount     int     `json:"chunk_count"`
+	// UsedInQuestions counts distinct questions generated from this source's passages.
+	UsedInQuestions int `json:"used_in_questions"`
 	// IndexStatus: converting | processing | ready | failed | unread ("" for sources awaiting approval).
 	IndexStatus string `json:"index_status,omitempty"`
 	IndexError  string `json:"index_error,omitempty"`
@@ -2077,10 +2079,13 @@ func (s *Server) handleListSources(w http.ResponseWriter, r *http.Request) {
 	if s.visionConv != nil {
 		states, _ = s.db.SourceIndexStates(roomID) // settling may have changed statuses
 	}
+	usage, _ := s.db.SourceUsageCounts(roomID)
 	dtos := make([]sourceDTO, 0, len(sources))
 	for _, src := range sources {
 		chunks, _ := s.db.GetSourceChunks(src.ID)
-		dtos = append(dtos, withIndexState(toSourceDTO(src, len(chunks)), states))
+		dto := withIndexState(toSourceDTO(src, len(chunks)), states)
+		dto.UsedInQuestions = usage[src.ID]
+		dtos = append(dtos, dto)
 	}
 
 	writeJSON(w, r, http.StatusOK, map[string]any{
