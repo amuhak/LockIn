@@ -23,7 +23,7 @@ CREATE TABLE IF NOT EXISTS rooms (
     owner_id         TEXT REFERENCES users(id) ON DELETE SET NULL,
     title            TEXT NOT NULL,
     brain_mode       TEXT NOT NULL,    -- 'agent' | 'api' | 'hybrid'
-    target_policy    TEXT NOT NULL DEFAULT 'weakest_active',
+    target_policy    TEXT NOT NULL DEFAULT 'shared_then_rotate',
     allow_guests     INTEGER NOT NULL DEFAULT 1,
     allow_guest_uploads INTEGER NOT NULL DEFAULT 0,
     agent_token_hash TEXT,
@@ -214,9 +214,36 @@ CREATE TABLE IF NOT EXISTS settings (
     value TEXT NOT NULL
 );
 
+-- Per-learner misconception notes: one-line diagnoses of how a learner got a question wrong,
+-- fed back into question writing. 'dismissed' notes are never re-added (norm_text match).
+CREATE TABLE IF NOT EXISTS misconception_notes (
+    id                 INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_id            TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    room_id            TEXT NOT NULL REFERENCES rooms(id) ON DELETE CASCADE,
+    skill_key          TEXT NOT NULL,
+    text               TEXT NOT NULL,
+    norm_text          TEXT NOT NULL,
+    source_question_id INTEGER REFERENCES questions(id) ON DELETE SET NULL,
+    status             TEXT NOT NULL DEFAULT 'active', -- 'active'|'resolved'|'dismissed'
+    correct_since      INTEGER NOT NULL DEFAULT 0,     -- correct answers on the skill since creation
+    created_at         INTEGER NOT NULL,
+    updated_at         INTEGER NOT NULL,
+    resolved_at        INTEGER
+);
+
+-- One diagnosis attempt per (question, learner): claimed before the LLM call so a late grade
+-- or restart never diagnoses the same wrong answer twice.
+CREATE TABLE IF NOT EXISTS diagnosis_log (
+    question_id   INTEGER NOT NULL REFERENCES questions(id) ON DELETE CASCADE,
+    user_id       TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    created_at    INTEGER NOT NULL,
+    PRIMARY KEY (question_id, user_id)
+);
+
 -- Hot-path query indexes
 CREATE INDEX IF NOT EXISTS idx_sessions_user ON sessions(user_id);
 CREATE INDEX IF NOT EXISTS idx_questions_room_status ON questions(room_id, status, id);
 CREATE INDEX IF NOT EXISTS idx_questions_room_seq ON questions(room_id, seq_num);
 CREATE INDEX IF NOT EXISTS idx_clarify_q_id ON clarify_messages(question_id, id);
 CREATE INDEX IF NOT EXISTS idx_directives_room_active ON directives(room_id, active);
+CREATE INDEX IF NOT EXISTS idx_misconceptions_user ON misconception_notes(room_id, user_id, skill_key, status);

@@ -249,7 +249,7 @@ func TestUsersSessionsAndRoomState(t *testing.T) {
 	if err != nil {
 		t.Fatalf("EnsureDefaultRoom: %v", err)
 	}
-	if room.State != "WAITING_FOR_Q" || room.TargetPolicy != "weakest_active" {
+	if room.State != "WAITING_FOR_Q" || room.TargetPolicy != DefaultTargetPolicy {
 		t.Fatalf("unexpected room defaults: %+v", room)
 	}
 	if err := d.UpdateRoomTokenHash("default", "tokhash2"); err != nil {
@@ -679,7 +679,7 @@ func TestMultiRoomCRUD(t *testing.T) {
 	if err != nil {
 		t.Fatalf("CreateRoom r1: %v", err)
 	}
-	if r1.TargetPolicy != "weakest_active" || r1.BrainMode != "agent" || r1.State != "WAITING_FOR_Q" {
+	if r1.TargetPolicy != DefaultTargetPolicy || r1.BrainMode != "agent" || r1.State != "WAITING_FOR_Q" {
 		t.Fatalf("unexpected CreateRoom defaults: %+v", r1)
 	}
 	if _, err := d.CreateRoom(&Room{ID: "r-first", Title: "Dup"}); !errors.Is(err, ErrConflict) {

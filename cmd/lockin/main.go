@@ -228,7 +228,7 @@ func parseServeConfig(args []string, getenv func(string) string) (*serveConfig, 
 	fsFlags.BoolVar(&cfg.Hosted, "hosted", defHosted, "Enable hosted multi-room account mode (env: LOCKIN_HOSTED)")
 	fsFlags.StringVar(&cfg.InviteCode, "invite-code", envStr(getenv, "LOCKIN_INVITE_CODE", ""), "Optional invite code required for registration in hosted mode (env: LOCKIN_INVITE_CODE)")
 	fsFlags.StringVar(&cfg.BrainMode, "brain-mode", envStr(getenv, "LOCKIN_BRAIN_MODE", "agent"), "Room brain mode: agent, api, or hybrid (env: LOCKIN_BRAIN_MODE)")
-	fsFlags.StringVar(&cfg.TargetPolicy, "target-policy", envStr(getenv, "LOCKIN_TARGET_POLICY", "weakest_active"), "Adaptive target policy: weakest_active, rotating_focus, or group_average (env: LOCKIN_TARGET_POLICY)")
+	fsFlags.StringVar(&cfg.TargetPolicy, "target-policy", envStr(getenv, "LOCKIN_TARGET_POLICY", "shared_then_rotate"), "Adaptive target policy: shared_then_rotate, weakest_active, rotating_focus, or group_average (env: LOCKIN_TARGET_POLICY)")
 	fsFlags.BoolVar(&cfg.AutoApproveUploads, "auto-approve-uploads", defAutoApprove, "Automatically approve uploaded library sources (env: LOCKIN_AUTO_APPROVE_UPLOADS)")
 	fsFlags.BoolVar(&cfg.TrustNames, "trust-names", defTrustNames, "Allow joining by existing display name without pair code (env: LOCKIN_TRUST_NAMES)")
 	fsFlags.StringVar(&cfg.UIDir, "ui-dir", envStr(getenv, "LOCKIN_UI_DIR", ""), "Optional directory to override embedded UI assets live (env: LOCKIN_UI_DIR)")
@@ -334,9 +334,9 @@ func parseServeConfig(args []string, getenv func(string) string) (*serveConfig, 
 		return nil, fmt.Errorf("invalid --brain-mode %q (must be agent, api, or hybrid)", cfg.BrainMode)
 	}
 	switch cfg.TargetPolicy {
-	case "weakest_active", "rotating_focus", "group_average":
+	case "shared_then_rotate", "weakest_active", "rotating_focus", "group_average":
 	default:
-		return nil, fmt.Errorf("invalid --target-policy %q (must be weakest_active, rotating_focus, or group_average)", cfg.TargetPolicy)
+		return nil, fmt.Errorf("invalid --target-policy %q (must be shared_then_rotate, weakest_active, rotating_focus, or group_average)", cfg.TargetPolicy)
 	}
 	if cfg.LLMMaxConcurrency < 1 {
 		return nil, fmt.Errorf("--llm-max-concurrency must be >= 1, got %d", cfg.LLMMaxConcurrency)

@@ -906,10 +906,10 @@ func (s *Server) handleCreateRoom(w http.ResponseWriter, r *http.Request) {
 	}
 	targetPolicy := strings.TrimSpace(req.TargetPolicy)
 	if targetPolicy == "" {
-		targetPolicy = "weakest_active"
+		targetPolicy = db.DefaultTargetPolicy
 	}
 	if !isValidTargetPolicy(targetPolicy) {
-		writeErrorJSON(w, r, http.StatusBadRequest, "target_policy must be weakest_active, rotating_focus, or group_average")
+		writeErrorJSON(w, r, http.StatusBadRequest, "target_policy must be shared_then_rotate, weakest_active, rotating_focus, or group_average")
 		return
 	}
 
@@ -1061,7 +1061,7 @@ func (s *Server) handleUpdateRoomSettings(w http.ResponseWriter, r *http.Request
 	if req.TargetPolicy != nil {
 		p := strings.TrimSpace(*req.TargetPolicy)
 		if !isValidTargetPolicy(p) {
-			writeErrorJSON(w, r, http.StatusBadRequest, "target_policy must be weakest_active, rotating_focus, or group_average")
+			writeErrorJSON(w, r, http.StatusBadRequest, "target_policy must be shared_then_rotate, weakest_active, rotating_focus, or group_average")
 			return
 		}
 		cleanPolicy = &p
@@ -3451,7 +3451,7 @@ func isValidBrainMode(mode string) bool {
 }
 
 func isValidTargetPolicy(policy string) bool {
-	return policy == "weakest_active" || policy == "rotating_focus" || policy == "group_average"
+	return policy == "shared_then_rotate" || policy == "weakest_active" || policy == "rotating_focus" || policy == "group_average"
 }
 
 func generateRoomSlug(title string) (string, error) {
