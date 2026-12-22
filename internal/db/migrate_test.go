@@ -204,6 +204,59 @@ func TestLegacyDBMigratedWithBackup(t *testing.T) {
 	}
 }
 
+// Migration 2 adds rooms.owner_only_downloads to a v1 database without touching existing rows.
+func TestMigration2AddsOwnerOnlyDownloads(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "lockin.db")
+	buildLegacyDB(t, path)
+
+	// Bring the legacy database to exactly version 1 (the shipped baseline), as production is.
+	d, err := openWith(path, Options{}, migrations[:1])
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := userVersion(t, d.SQL()); got != 1 {
+		t.Fatalf("user_version = %d, want 1", got)
+	}
+	if hasColumn(t, d.SQL(), "rooms", "owner_only_downloads") {
+		t.Fatal("v1 database unexpectedly has owner_only_downloads")
+	}
+	d.Close()
+
+	d, err = Open(path)
+	if err != nil {
+		t.Fatalf("Open v1 -> latest: %v", err)
+	}
+	defer d.Close()
+	if got, want := userVersion(t, d.SQL()), latestVersion(migrations); got != want || want < 2 {
+		t.Fatalf("user_version = %d, want %d (>= 2)", got, want)
+	}
+	if !hasColumn(t, d.SQL(), "rooms", "owner_only_downloads") {
+		t.Fatal("migration 2 did not add rooms.owner_only_downloads")
+	}
+	var title string
+	var flag int
+	if err := d.SQL().QueryRow(`SELECT title, owner_only_downloads FROM rooms WHERE id = 'r1'`).Scan(&title, &flag); err != nil {
+		t.Fatal(err)
+	}
+	if title != "Legacy room" || flag != 0 {
+		t.Fatalf("existing room = (%q, %d), want (\"Legacy room\", 0)", title, flag)
+	}
+	var srcs int
+	if err := d.SQL().QueryRow(`SELECT COUNT(*) FROM sources WHERE id = 's1'`).Scan(&srcs); err != nil || srcs != 1 {
+		t.Fatalf("existing source lost (n=%d, err=%v)", srcs, err)
+	}
+	room, err := d.GetRoom("r1")
+	if err != nil || room.OwnerOnlyDownloads {
+		t.Fatalf("GetRoom r1: %+v %v", room, err)
+	}
+
+	// Re-running the migration on a database that already has the column is a no-op.
+	if err := migrateOwnerOnlyDownloads(d.SQL()); err != nil {
+		t.Fatalf("migration 2 not idempotent: %v", err)
+	}
+}
+
 func TestCustomBackupDir(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "lockin.db")

@@ -928,7 +928,7 @@ func TestRefreshRoomLifecycle(t *testing.T) {
 
 	// Switch to api mode + RefreshRoom -> worker starts.
 	apiMode := "api"
-	if _, err := mgr.UpdateRoomSettings("default", nil, &apiMode, nil, nil, nil, nil, nil); err != nil {
+	if _, err := mgr.UpdateRoomSettings("default", nil, &apiMode, nil, nil, nil, nil, nil, nil); err != nil {
 		t.Fatalf("UpdateRoomSettings: %v", err)
 	}
 	eng.RefreshRoom(h)
@@ -938,7 +938,7 @@ func TestRefreshRoomLifecycle(t *testing.T) {
 
 	// Switch back to agent mode + RefreshRoom -> worker stops cleanly.
 	agentMode := "agent"
-	if _, err := mgr.UpdateRoomSettings("default", nil, &agentMode, nil, nil, nil, nil, nil); err != nil {
+	if _, err := mgr.UpdateRoomSettings("default", nil, &agentMode, nil, nil, nil, nil, nil, nil); err != nil {
 		t.Fatalf("UpdateRoomSettings back to agent: %v", err)
 	}
 	eng.RefreshRoom(h)

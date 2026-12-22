@@ -987,7 +987,7 @@ func TestHubPackImportSettingsAccountAndRotatingTarget(t *testing.T) {
 	policy := "rotating_focus"
 	title := "Updated Study Room"
 	allowGuests := false
-	updatedRoom, err := database.UpdateRoomSettings("default", &title, nil, &policy, &allowGuests, nil, nil, nil)
+	updatedRoom, err := database.UpdateRoomSettings("default", &title, nil, &policy, &allowGuests, nil, nil, nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}

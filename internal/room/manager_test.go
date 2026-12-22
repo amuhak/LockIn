@@ -136,7 +136,7 @@ func TestManagerCreateUpdateRegisterAndDeleteRoom(t *testing.T) {
 	newTitle := "Networking 101 (Live)"
 	newPolicy := "group_average"
 	allowGuests := false
-	updated, err := mgr.UpdateRoomSettings("nets-101", &newTitle, nil, &newPolicy, &allowGuests, nil, nil, nil)
+	updated, err := mgr.UpdateRoomSettings("nets-101", &newTitle, nil, &newPolicy, &allowGuests, nil, nil, nil, nil)
 	if err != nil {
 		t.Fatalf("UpdateRoomSettings: %v", err)
 	}

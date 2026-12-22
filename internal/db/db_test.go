@@ -732,22 +732,26 @@ func TestMultiRoomCRUD(t *testing.T) {
 	newPolicy := "rotating_focus"
 	allowGuests := false
 	allowUploads := true
+	ownerOnly := true
 	llmCfg := `{"model":"gpt-4o-mini"}`
-	updated, err := d.UpdateRoomSettings(r1.ID, &newTitle, nil, &newPolicy, &allowGuests, &allowUploads, nil, &llmCfg)
+	updated, err := d.UpdateRoomSettings(r1.ID, &newTitle, nil, &newPolicy, &allowGuests, &allowUploads, &ownerOnly, nil, &llmCfg)
 	if err != nil {
 		t.Fatalf("UpdateRoomSettings: %v", err)
 	}
 	if updated.Title != newTitle || updated.TargetPolicy != newPolicy || updated.BrainMode != "agent" ||
-		updated.AllowGuests || !updated.AllowGuestUploads || updated.LLMConfigJSON == nil || *updated.LLMConfigJSON != llmCfg {
+		updated.AllowGuests || !updated.AllowGuestUploads || !updated.OwnerOnlyDownloads || updated.LLMConfigJSON == nil || *updated.LLMConfigJSON != llmCfg {
 		t.Fatalf("unexpected updated room: %+v", updated)
 	}
 
 	emptyCfg := ""
-	cleared, err := d.UpdateRoomSettings(r1.ID, nil, nil, nil, nil, nil, nil, &emptyCfg)
+	cleared, err := d.UpdateRoomSettings(r1.ID, nil, nil, nil, nil, nil, nil, nil, &emptyCfg)
 	if err != nil || cleared.LLMConfigJSON != nil {
 		t.Fatalf("expected cleared LLMConfigJSON, got (%+v, %v)", cleared, err)
 	}
-	if _, err := d.UpdateRoomSettings("missing-room", &newTitle, nil, nil, nil, nil, nil, nil); !errors.Is(err, sql.ErrNoRows) {
+	if !cleared.OwnerOnlyDownloads {
+		t.Fatal("a nil ownerOnlyDownloads must leave the flag unchanged")
+	}
+	if _, err := d.UpdateRoomSettings("missing-room", &newTitle, nil, nil, nil, nil, nil, nil, nil); !errors.Is(err, sql.ErrNoRows) {
 		t.Fatalf("expected sql.ErrNoRows for missing room, got %v", err)
 	}
 

@@ -26,12 +26,14 @@ type Room struct {
 	TargetPolicy      string
 	AllowGuests       bool
 	AllowGuestUploads bool
-	AgentTokenHash    *string
-	LLMConfigJSON     *string
-	State             string
-	CurrentQID        *int64
-	TimerRemaining    *int
-	CreatedAt         int64
+	// OwnerOnlyDownloads limits source-file downloads to the room owner (agent bearer excepted).
+	OwnerOnlyDownloads bool
+	AgentTokenHash     *string
+	LLMConfigJSON      *string
+	State              string
+	CurrentQID         *int64
+	TimerRemaining     *int
+	CreatedAt          int64
 
 	// Setup is true until the host presses START: nothing is generated or served meanwhile.
 	// The zero value (false) is "already started", so legacy rows and local mode need no flag.
@@ -426,13 +428,13 @@ func (d *DB) EnsureDefaultRoom(id, title, brainMode, agentTokenHash string) (*Ro
 func scanRoom(s rowScanner) (*Room, error) {
 	var r Room
 	var ownerID, agentTokenHash, llmConfig sql.NullString
-	var allowGuests, allowGuestUploads, setupPending int
+	var allowGuests, allowGuestUploads, ownerOnlyDownloads, setupPending int
 	var currentQID, timerRemaining sql.NullInt64
 	var questionTypes string
 
 	err := s.Scan(
 		&r.ID, &ownerID, &r.Title, &r.BrainMode, &r.TargetPolicy, &allowGuests,
-		&allowGuestUploads, &agentTokenHash, &llmConfig, &r.State,
+		&allowGuestUploads, &ownerOnlyDownloads, &agentTokenHash, &llmConfig, &r.State,
 		&currentQID, &timerRemaining, &r.CreatedAt,
 		&setupPending, &questionTypes, &r.Difficulty, &r.TimerSec,
 	)
@@ -443,6 +445,7 @@ func scanRoom(s rowScanner) (*Room, error) {
 	r.OwnerID = strPtr(ownerID)
 	r.AllowGuests = allowGuests != 0
 	r.AllowGuestUploads = allowGuestUploads != 0
+	r.OwnerOnlyDownloads = ownerOnlyDownloads != 0
 	r.AgentTokenHash = strPtr(agentTokenHash)
 	r.LLMConfigJSON = strPtr(llmConfig)
 	r.CurrentQID = int64Ptr(currentQID)
@@ -484,7 +487,7 @@ func scanRooms(rows *sql.Rows, op string) ([]Room, error) {
 func (d *DB) GetRoom(id string) (*Room, error) {
 	row := d.sql.QueryRow(`
 		SELECT id, owner_id, title, brain_mode, target_policy, allow_guests,
-		       allow_guest_uploads, agent_token_hash, llm_config_json, state,
+		       allow_guest_uploads, owner_only_downloads, agent_token_hash, llm_config_json, state,
 		       current_q_id, timer_remaining, created_at,
 		       setup_pending, question_types, difficulty, timer_sec
 		FROM rooms
@@ -534,12 +537,12 @@ func (d *DB) CreateRoom(r *Room) (*Room, error) {
 	_, err := d.sql.Exec(`
 		INSERT INTO rooms (
 			id, owner_id, title, brain_mode, target_policy, allow_guests,
-			allow_guest_uploads, agent_token_hash, llm_config_json, state,
+			allow_guest_uploads, owner_only_downloads, agent_token_hash, llm_config_json, state,
 			current_q_id, timer_remaining, created_at,
 			setup_pending, question_types, difficulty, timer_sec
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		id, nullStrPtr(r.OwnerID), r.Title, brainMode, targetPolicy,
-		boolToInt(r.AllowGuests), boolToInt(r.AllowGuestUploads),
+		boolToInt(r.AllowGuests), boolToInt(r.AllowGuestUploads), boolToInt(r.OwnerOnlyDownloads),
 		nullStrPtr(r.AgentTokenHash), nullStrPtr(r.LLMConfigJSON),
 		state, nullInt64Ptr(r.CurrentQID), nullIntPtr(r.TimerRemaining), createdAt,
 		boolToInt(r.Setup), strings.Join(r.QuestionTypes, ","), difficulty, r.TimerSec,
@@ -557,7 +560,7 @@ func (d *DB) CreateRoom(r *Room) (*Room, error) {
 func (d *DB) ListRooms() ([]Room, error) {
 	rows, err := d.sql.Query(`
 		SELECT id, owner_id, title, brain_mode, target_policy, allow_guests,
-		       allow_guest_uploads, agent_token_hash, llm_config_json, state,
+		       allow_guest_uploads, owner_only_downloads, agent_token_hash, llm_config_json, state,
 		       current_q_id, timer_remaining, created_at,
 		       setup_pending, question_types, difficulty, timer_sec
 		FROM rooms
@@ -574,7 +577,7 @@ func (d *DB) ListRooms() ([]Room, error) {
 func (d *DB) ListRoomsForUser(userID string) ([]Room, error) {
 	rows, err := d.sql.Query(`
 		SELECT r.id, r.owner_id, r.title, r.brain_mode, r.target_policy, r.allow_guests,
-		       r.allow_guest_uploads, r.agent_token_hash, r.llm_config_json, r.state,
+		       r.allow_guest_uploads, r.owner_only_downloads, r.agent_token_hash, r.llm_config_json, r.state,
 		       r.current_q_id, r.timer_remaining, r.created_at,
 		       r.setup_pending, r.question_types, r.difficulty, r.timer_sec
 		FROM rooms r
@@ -600,6 +603,7 @@ func (d *DB) UpdateRoomSettings(
 	targetPolicy *string,
 	allowGuests *bool,
 	allowGuestUploads *bool,
+	ownerOnlyDownloads *bool,
 	agentTokenHash *string,
 	llmConfigJSON *string,
 ) (*Room, error) {
@@ -625,6 +629,10 @@ func (d *DB) UpdateRoomSettings(
 	if allowGuestUploads != nil {
 		sets = append(sets, "allow_guest_uploads = ?")
 		args = append(args, boolToInt(*allowGuestUploads))
+	}
+	if ownerOnlyDownloads != nil {
+		sets = append(sets, "owner_only_downloads = ?")
+		args = append(args, boolToInt(*ownerOnlyDownloads))
 	}
 	if agentTokenHash != nil {
 		sets = append(sets, "agent_token_hash = ?")

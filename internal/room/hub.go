@@ -197,7 +197,9 @@ type PublicRoomState struct {
 	TargetPolicy      string `json:"target_policy"`
 	AllowGuests       bool   `json:"allow_guests"`
 	AllowGuestUploads bool   `json:"allow_guest_uploads"`
-	State             string `json:"state"`
+	// OwnerOnlyDownloads: only the owner may download source files (listing stays visible).
+	OwnerOnlyDownloads bool   `json:"owner_only_downloads"`
+	State              string `json:"state"`
 	// Setup is true until the host presses START; no question is generated or served before.
 	Setup bool `json:"setup"`
 	QuestionSettings
@@ -1284,6 +1286,7 @@ func (h *Hub) ApplyRoomSettings(r *db.Room) {
 	h.room.TargetPolicy = r.TargetPolicy
 	h.room.AllowGuests = r.AllowGuests
 	h.room.AllowGuestUploads = r.AllowGuestUploads
+	h.room.OwnerOnlyDownloads = r.OwnerOnlyDownloads
 	h.room.OwnerID = r.OwnerID
 	h.room.AgentTokenHash = r.AgentTokenHash
 	h.room.LLMConfigJSON = r.LLMConfigJSON
@@ -3702,6 +3705,7 @@ func (h *Hub) buildSharedBaseLocked() sharedStateBase {
 		TargetPolicy:       h.room.TargetPolicy,
 		AllowGuests:        h.room.AllowGuests,
 		AllowGuestUploads:  h.room.AllowGuestUploads,
+		OwnerOnlyDownloads: h.room.OwnerOnlyDownloads,
 		State:              h.room.State,
 		Setup:              h.room.Setup,
 		QuestionSettings:   QuestionSettingsOf(*h.room),
