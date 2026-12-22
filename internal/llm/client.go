@@ -32,6 +32,9 @@ type ModelConfig struct {
 	APIKey  string        `json:"api_key"`
 	Model   string        `json:"model"`
 	Timeout time.Duration `json:"timeout"`
+	// ReasoningEffort is sent as reasoning_effort (low, medium, high...) when set. Models that
+	// default to maximum effort can think for minutes per question without it.
+	ReasoningEffort string `json:"reasoning_effort,omitempty"`
 }
 
 func (c ModelConfig) normalized() ModelConfig {
@@ -41,6 +44,7 @@ func (c ModelConfig) normalized() ModelConfig {
 	c.BaseURL = strings.TrimSpace(c.BaseURL)
 	c.APIKey = strings.TrimSpace(c.APIKey)
 	c.Model = strings.TrimSpace(c.Model)
+	c.ReasoningEffort = strings.TrimSpace(c.ReasoningEffort)
 	return c
 }
 
@@ -66,6 +70,7 @@ type EngineConfig struct {
 	LLM            ModelConfig   `json:"llm"`
 	Verifier       ModelConfig   `json:"verifier"`
 	MaxConcurrency int           `json:"max_concurrency"`
+	ThinkingTokens int           `json:"thinking_tokens"` // see Client.SetThinkingTokens
 	RetryBaseDelay time.Duration `json:"-"`
 }
 
@@ -216,6 +221,7 @@ func (q *FairQueue) releaseSlot() {
 // Client calls OpenAI-compatible Chat Completions endpoints with bounded
 // round-robin per-room concurrency, retries with exponential backoff, and JSON repair.
 type Client struct {
+	thinkingTokens int // extra max_tokens per call; see SetThinkingTokens
 	httpClient     *http.Client
 	queue          *FairQueue
 	retryBaseDelay time.Duration
@@ -225,6 +231,19 @@ type Client struct {
 // SetUsageSink makes the client report every HTTP response (retries included) to sink, tagged
 // from the request context (see usage.With). Call before the client is used.
 func (c *Client) SetUsageSink(sink usage.Sink) { c.usageSink = sink }
+
+// thinkingTokensPerSecond is the slowest generation speed the extra request time allows for.
+const thinkingTokensPerSecond = 40
+
+// SetThinkingTokens reserves n extra output tokens per call for models that think before they
+// answer, and extends the request timeout to match. Without it such a model can spend a whole
+// max_tokens budget on hidden reasoning and return empty content. Call before the client is used.
+func (c *Client) SetThinkingTokens(n int) { c.thinkingTokens = max(n, 0) }
+
+// thinkingTime is the extra time a call gets for its thinking tokens.
+func (c *Client) thinkingTime() time.Duration {
+	return time.Duration(c.thinkingTokens) * time.Second / thinkingTokensPerSecond
+}
 
 // recordUsage reports one attempt. It never fails the call and runs outside every lock.
 func (c *Client) recordUsage(ctx context.Context, model string, u usage.Usage, ok bool) {
@@ -270,6 +289,8 @@ type chatCompletionRequest struct {
 	Messages    []ChatMessage `json:"messages"`
 	Temperature float64       `json:"temperature"`
 	MaxTokens   int           `json:"max_tokens,omitempty"`
+
+	ReasoningEffort string `json:"reasoning_effort,omitempty"`
 }
 
 type chatCompletionResponse struct {
@@ -277,6 +298,7 @@ type chatCompletionResponse struct {
 		Message struct {
 			Content string `json:"content"`
 		} `json:"message"`
+		FinishReason string `json:"finish_reason"`
 	} `json:"choices"`
 	Error *struct {
 		Message string `json:"message"`
@@ -317,11 +339,16 @@ func (c *Client) ChatCompletion(
 		return "", errors.New("llm: ModelConfig.Model is required")
 	}
 
+	if maxTokens > 0 {
+		maxTokens += c.thinkingTokens
+	}
 	reqPayload := chatCompletionRequest{
 		Model:       cfg.Model,
 		Messages:    messages,
 		Temperature: temperature,
 		MaxTokens:   maxTokens,
+
+		ReasoningEffort: cfg.ReasoningEffort,
 	}
 	bodyBytes, err := json.Marshal(reqPayload)
 	if err != nil {
@@ -378,7 +405,7 @@ func (c *Client) doChatRequest(
 	cfg ModelConfig,
 	bodyBytes []byte,
 ) (string, error) {
-	reqCtx, cancel := context.WithTimeout(ctx, cfg.Timeout)
+	reqCtx, cancel := context.WithTimeout(ctx, cfg.Timeout+c.thinkingTime())
 	defer cancel()
 
 	req, err := http.NewRequestWithContext(reqCtx, http.MethodPost, endpoint, bytes.NewReader(bodyBytes))
@@ -427,6 +454,9 @@ func (c *Client) doChatRequest(
 	}
 	content := strings.TrimSpace(parsed.Choices[0].Message.Content)
 	if content == "" {
+		if parsed.Choices[0].FinishReason == "length" {
+			return "", errors.New("llm: the model used its whole token limit before answering; raise LOCKIN_LLM_THINKING_TOKENS or lower LOCKIN_LLM_REASONING_EFFORT")
+		}
 		return "", errors.New("llm: response choice content was empty")
 	}
 	callOK = true

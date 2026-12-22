@@ -86,6 +86,7 @@ func NewEngine(database *db.DB, cfg EngineConfig) *Engine {
 		retryDelay = defaultRetryBaseDelay
 	}
 	client := NewClientWithRetryDelay(cfg.MaxConcurrency, retryDelay)
+	client.SetThinkingTokens(cfg.ThinkingTokens)
 	if database != nil {
 		client.SetUsageSink(database)
 	}
@@ -265,6 +266,7 @@ func (e *Engine) effectiveConfig(meta db.Room) EngineConfig {
 func mergeModelConfig(base, override ModelConfig) ModelConfig {
 	if strings.TrimSpace(override.BaseURL) != "" {
 		base.BaseURL = override.BaseURL
+		base.ReasoningEffort = "" // a different server may reject the parameter
 	}
 	if strings.TrimSpace(override.APIKey) != "" {
 		base.APIKey = override.APIKey
@@ -274,6 +276,9 @@ func mergeModelConfig(base, override ModelConfig) ModelConfig {
 	}
 	if override.Timeout > 0 {
 		base.Timeout = override.Timeout
+	}
+	if strings.TrimSpace(override.ReasoningEffort) != "" {
+		base.ReasoningEffort = override.ReasoningEffort
 	}
 	return base
 }
@@ -1148,7 +1153,8 @@ func (e *Engine) IndexSource(ctx context.Context, roomID, sourceID string) error
 	defer e.indexMu.Unlock()
 	// Sources index one at a time; the time budget starts when this one's turn comes, so a long
 	// bulk-upload queue does not expire before it runs.
-	ctx, cancel := context.WithTimeout(ctx, IndexSourceTimeout)
+	// A long document takes dozens of calls, each of which may think.
+	ctx, cancel := context.WithTimeout(ctx, IndexSourceTimeout+10*e.client.thinkingTime())
 	defer cancel()
 
 	all, err := e.db.GetSourceChunks(sourceID)

@@ -284,7 +284,7 @@ func (e *Engine) runDiagnosis(job diagJob) {
 			}
 		}
 
-		ctx, cancel := context.WithTimeout(e.diag.ctx, diagCallTimeout)
+		ctx, cancel := context.WithTimeout(e.diag.ctx, diagCallTimeout+e.client.thinkingTime())
 		ctx = usage.With(ctx, usage.Tag{RoomID: job.roomID, UserID: sub.UserID, Purpose: usage.PurposeDiagnose})
 		v, err := e.diagnoseOne(ctx, job, in)
 		cancel()

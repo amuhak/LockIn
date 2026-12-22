@@ -139,6 +139,8 @@ type serveConfig struct {
 	VerifierAPIKey     string
 	VerifierModel      string
 	LLMMaxConcurrency  int
+	LLMThinkingTokens  int
+	LLMReasoningEffort string
 	VisionURL          string // vision model; defaults to the primary --llm-* values
 	VisionAPIKey       string
 	VisionModel        string
@@ -178,6 +180,10 @@ func parseServeConfig(args []string, getenv func(string) string) (*serveConfig, 
 		return nil, err
 	}
 	defLLMConcurrency, err := envInt(getenv, "LOCKIN_LLM_MAX_CONCURRENCY", 2)
+	if err != nil {
+		return nil, err
+	}
+	defLLMThinking, err := envInt(getenv, "LOCKIN_LLM_THINKING_TOKENS", 0)
 	if err != nil {
 		return nil, err
 	}
@@ -255,6 +261,8 @@ func parseServeConfig(args []string, getenv func(string) string) (*serveConfig, 
 	fsFlags.StringVar(&cfg.VerifierAPIKey, "verifier-api-key", envStr(getenv, "LOCKIN_VERIFIER_API_KEY", ""), "Secondary verifier LLM API key (env: LOCKIN_VERIFIER_API_KEY)")
 	fsFlags.StringVar(&cfg.VerifierModel, "verifier-model", envStr(getenv, "LOCKIN_VERIFIER_MODEL", ""), "Secondary verifier LLM model name (env: LOCKIN_VERIFIER_MODEL)")
 	fsFlags.IntVar(&cfg.LLMMaxConcurrency, "llm-max-concurrency", defLLMConcurrency, "Max concurrent outbound LLM requests across rooms (env: LOCKIN_LLM_MAX_CONCURRENCY)")
+	fsFlags.StringVar(&cfg.LLMReasoningEffort, "llm-reasoning-effort", envStr(getenv, "LOCKIN_LLM_REASONING_EFFORT", ""), "reasoning_effort sent to the LLM (and to the vision model on the same URL), e.g. low, medium, high; empty sends none (env: LOCKIN_LLM_REASONING_EFFORT)")
+	fsFlags.IntVar(&cfg.LLMThinkingTokens, "llm-thinking-tokens", defLLMThinking, "Extra output tokens (and matching time) per LLM call for models that think before answering; 0 adds none (env: LOCKIN_LLM_THINKING_TOKENS)")
 	fsFlags.StringVar(&cfg.VisionURL, "vision-url", envStr(getenv, "LOCKIN_VISION_URL", ""), "OpenAI-compatible vision model base URL used to convert images and PDFs to Markdown; defaults to --llm-url (env: LOCKIN_VISION_URL)")
 	fsFlags.StringVar(&cfg.VisionAPIKey, "vision-api-key", envStr(getenv, "LOCKIN_VISION_API_KEY", ""), "Vision model API key; defaults to --llm-api-key (env: LOCKIN_VISION_API_KEY)")
 	fsFlags.StringVar(&cfg.VisionModel, "vision-model", envStr(getenv, "LOCKIN_VISION_MODEL", ""), "Vision model name; defaults to --llm-model (env: LOCKIN_VISION_MODEL)")
@@ -365,6 +373,9 @@ func parseServeConfig(args []string, getenv func(string) string) (*serveConfig, 
 	}
 	if cfg.LLMMaxConcurrency < 1 {
 		return nil, fmt.Errorf("--llm-max-concurrency must be >= 1, got %d", cfg.LLMMaxConcurrency)
+	}
+	if cfg.LLMThinkingTokens < 0 || cfg.LLMThinkingTokens > 100000 {
+		return nil, fmt.Errorf("--llm-thinking-tokens must be between 0 and 100000, got %d", cfg.LLMThinkingTokens)
 	}
 
 	if cfg.VisionPagesPerCall < 1 {
@@ -492,6 +503,8 @@ func runServe(args []string) error {
 			BaseURL: cfg.LLMURL,
 			APIKey:  cfg.LLMAPIKey,
 			Model:   cfg.LLMModel,
+
+			ReasoningEffort: cfg.LLMReasoningEffort,
 		},
 		Verifier: llm.ModelConfig{
 			BaseURL: cfg.VerifierURL,
@@ -499,6 +512,7 @@ func runServe(args []string) error {
 			Model:   cfg.VerifierModel,
 		},
 		MaxConcurrency: cfg.LLMMaxConcurrency,
+		ThinkingTokens: cfg.LLMThinkingTokens,
 	})
 	defer llmEng.CloseAll()
 
@@ -540,6 +554,9 @@ func runServe(args []string) error {
 		Model:        cfg.VisionModel,
 		PagesPerCall: cfg.VisionPagesPerCall,
 		Concurrency:  cfg.VisionConcurrency,
+	}
+	if cfg.VisionURL == cfg.LLMURL {
+		visionCfg.Effort = strings.TrimSpace(cfg.LLMReasoningEffort)
 	}
 	srv, err := server.NewMulti(database, authMgr, mgr, server.Options{
 		RoomID:             cfg.RoomID,

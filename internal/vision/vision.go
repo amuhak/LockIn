@@ -47,6 +47,7 @@ type Config struct {
 	Model        string
 	PagesPerCall int                              // pages per request; <=0 means DefaultPagesPerCall
 	Concurrency  int                              // concurrent requests; <=0 means DefaultConcurrency
+	Effort       string                           // sent as reasoning_effort when set
 	Timeout      time.Duration                    // per request; 0 means 5 minutes
 	RetryBase    time.Duration                    // base backoff between HTTP retries; 0 means 500ms
 	Logf         func(format string, args ...any) // optional: notes when a batch falls back to one page per call
@@ -491,6 +492,8 @@ type chatRequest struct {
 	Messages    []chatMessage `json:"messages"`
 	Temperature float64       `json:"temperature"`
 	MaxTokens   int           `json:"max_tokens"`
+
+	ReasoningEffort string `json:"reasoning_effort,omitempty"`
 }
 
 type chatResponse struct {
@@ -535,6 +538,8 @@ func (c *Converter) call(ctx context.Context, batch []int, images []pageImage, m
 		},
 		Temperature: 0,
 		MaxTokens:   maxTok,
+
+		ReasoningEffort: c.cfg.Effort,
 	})
 	if err != nil {
 		return "", false, fmt.Errorf("vision: marshal request: %w", err)
