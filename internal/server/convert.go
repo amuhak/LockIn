@@ -395,6 +395,10 @@ func (s *Server) failConversion(src *db.SourceRow, cause error) {
 	unlock()
 }
 
+// textLayerFlag is shown on a PDF whose vision conversion failed; its original is gone, so only a
+// new upload can fix it.
+const textLayerFlag = "The page reader could not convert this PDF, so only its plain text was kept. Formulas, tables and figures may be garbled or missing. To try again, remove the file and upload it again."
+
 // fallbackToTextLayer gives up on vision for a PDF and settles on its text-layer Markdown,
 // which becomes the source's content: the original PDF and page images are deleted and
 // byte_size becomes the Markdown size. A PDF without a text layer has nothing to fall back
@@ -411,7 +415,7 @@ func (s *Server) fallbackToTextLayer(src *db.SourceRow, cause error) {
 	}
 	log.Printf("lockin: vision conversion of PDF %s (%s) failed, keeping its text layer: %v", src.ID, src.Filename, cause)
 	unlock := s.lockSource(src.ID)
-	err := s.db.SettleSourceOnMarkdown(src.RoomID, src.ID)
+	err := s.db.SettleSourceOnMarkdown(src.RoomID, src.ID, textLayerFlag)
 	_ = s.libStore.RemovePages(src.RoomID, src.ID)
 	unlock()
 	if err != nil {

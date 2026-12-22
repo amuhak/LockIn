@@ -133,11 +133,11 @@ func (d *DB) ListConvertCandidates() ([]ConvertCandidate, error) {
 
 // SettleSourceOnMarkdown finalizes a source on the Markdown it already holds (a PDF's text
 // layer after vision gave up): the original is forgotten, byte_size becomes the Markdown size
-// and the converting state is cleared.
-func (d *DB) SettleSourceOnMarkdown(roomID, sourceID string) error {
+// and the converting state is cleared. flag tells the user why the text may be poor.
+func (d *DB) SettleSourceOnMarkdown(roomID, sourceID, flag string) error {
 	res, err := d.sql.Exec(`UPDATE sources SET storage_path = '', byte_size = length(CAST(markdown AS BLOB)),
-		progress_done = 0, progress_total = 0, pages_bytes = 0, index_status = '', index_error = ''
-		WHERE room_id = ? AND id = ?`, roomID, sourceID)
+		progress_done = 0, progress_total = 0, pages_bytes = 0, index_status = '', index_error = '', convert_flag = ?
+		WHERE room_id = ? AND id = ?`, flag, roomID, sourceID)
 	if err != nil {
 		return fmt.Errorf("db.SettleSourceOnMarkdown: %w", err)
 	}

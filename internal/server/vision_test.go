@@ -219,14 +219,15 @@ func (e *visionEnv) newServer(t *testing.T, fake *fakeVL, pagesPerCall int) *Ser
 func (e *visionEnv) wait() { e.srv.convQ.wait() }
 
 type listedSource struct {
-	ID            string `json:"id"`
-	Filename      string `json:"filename"`
-	ByteSize      int64  `json:"byte_size"`
-	ChunkCount    int    `json:"chunk_count"`
-	IndexStatus   string `json:"index_status"`
-	IndexError    string `json:"index_error"`
-	ProgressDone  int    `json:"progress_done"`
-	ProgressTotal int    `json:"progress_total"`
+	ID             string `json:"id"`
+	Filename       string `json:"filename"`
+	ByteSize       int64  `json:"byte_size"`
+	ChunkCount     int    `json:"chunk_count"`
+	IndexStatus    string `json:"index_status"`
+	IndexError     string `json:"index_error"`
+	ProgressDone   int    `json:"progress_done"`
+	ProgressTotal  int    `json:"progress_total"`
+	ConversionFlag string `json:"conversion_flag"`
 }
 
 func (e *visionEnv) list(t *testing.T) ([]listedSource, int64) {
