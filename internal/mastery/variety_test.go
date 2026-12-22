@@ -31,8 +31,29 @@ func TestWeakSkillIsInterleavedNotRepeated(t *testing.T) {
 		asked = append(asked, got)
 		recent = append([]string{got}, recent...)
 	}
+	if len(attempts) < 10 {
+		t.Errorf("only %d of 12 skills seen in 24 questions: %v", len(attempts), asked)
+	}
 	if attempts[asked[0]] < 2 {
 		t.Errorf("weak skill %s was never drilled again: %v", asked[0], asked)
+	}
+}
+
+// Questions nobody answers leave no attempts behind; they must not keep the same few skills cycling.
+func TestUnansweredSkillsDoNotRecirculate(t *testing.T) {
+	var skills []db.RoomSkillRow
+	for i := 0; i < 12; i++ {
+		skills = append(skills, db.RoomSkillRow{SkillKey: fmt.Sprintf("s%02d", i)})
+	}
+	asked := map[string]int{}
+	var recent []string
+	for turn := 0; turn < 12; turn++ {
+		got := SelectTargetWith(PolicySharedThenRotate, []string{"a"}, skills, nil, turn, Options{RecentSkills: recent, AskedCounts: asked}).SkillKey
+		asked[got]++
+		recent = append([]string{got}, recent...)
+	}
+	if len(asked) != 12 {
+		t.Errorf("12 unanswered questions covered %d of 12 skills: %v", len(asked), recent)
 	}
 }
 
