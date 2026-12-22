@@ -113,8 +113,10 @@ type roomDTO struct {
 	TargetPolicy      string  `json:"target_policy"`
 	AllowGuests       bool    `json:"allow_guests"`
 	AllowGuestUploads bool    `json:"allow_guest_uploads"`
-	State             string  `json:"state"`
-	CreatedAt         int64   `json:"created_at"`
+	// OwnerOnlyDownloads: only the owner may download source files.
+	OwnerOnlyDownloads bool   `json:"owner_only_downloads"`
+	State              string `json:"state"`
+	CreatedAt          int64  `json:"created_at"`
 	// Setup is true until the host presses START; the question settings follow.
 	Setup         bool     `json:"setup"`
 	QuestionTypes []string `json:"question_types"`
@@ -603,20 +605,21 @@ func toRoomDTO(r db.Room, viewerID string) roomDTO {
 	isOwner := viewerID != "" && r.OwnerID != nil && *r.OwnerID == viewerID
 	qs := room.QuestionSettingsOf(r)
 	return roomDTO{
-		Setup:             r.Setup,
-		QuestionTypes:     qs.QuestionTypes,
-		Difficulty:        qs.Difficulty,
-		TimerSec:          qs.TimerSec,
-		ID:                r.ID,
-		Title:             r.Title,
-		OwnerID:           r.OwnerID,
-		IsOwner:           isOwner,
-		BrainMode:         r.BrainMode,
-		TargetPolicy:      r.TargetPolicy,
-		AllowGuests:       r.AllowGuests,
-		AllowGuestUploads: r.AllowGuestUploads,
-		State:             r.State,
-		CreatedAt:         r.CreatedAt,
+		Setup:              r.Setup,
+		QuestionTypes:      qs.QuestionTypes,
+		Difficulty:         qs.Difficulty,
+		TimerSec:           qs.TimerSec,
+		ID:                 r.ID,
+		Title:              r.Title,
+		OwnerID:            r.OwnerID,
+		IsOwner:            isOwner,
+		BrainMode:          r.BrainMode,
+		TargetPolicy:       r.TargetPolicy,
+		AllowGuests:        r.AllowGuests,
+		AllowGuestUploads:  r.AllowGuestUploads,
+		OwnerOnlyDownloads: r.OwnerOnlyDownloads,
+		State:              r.State,
+		CreatedAt:          r.CreatedAt,
 	}
 }
 
@@ -873,14 +876,15 @@ func (s *Server) handleCreateRoom(w http.ResponseWriter, r *http.Request) {
 	}
 
 	var req struct {
-		Title             string   `json:"title"`
-		BrainMode         string   `json:"brain_mode"`
-		TargetPolicy      string   `json:"target_policy"`
-		AllowGuests       *bool    `json:"allow_guests"`
-		AllowGuestUploads *bool    `json:"allow_guest_uploads"`
-		QuestionTypes     []string `json:"question_types"`
-		Difficulty        string   `json:"difficulty"`
-		TimerSec          *int     `json:"timer_sec"`
+		Title              string   `json:"title"`
+		BrainMode          string   `json:"brain_mode"`
+		TargetPolicy       string   `json:"target_policy"`
+		AllowGuests        *bool    `json:"allow_guests"`
+		AllowGuestUploads  *bool    `json:"allow_guest_uploads"`
+		OwnerOnlyDownloads *bool    `json:"owner_only_downloads"`
+		QuestionTypes      []string `json:"question_types"`
+		Difficulty         string   `json:"difficulty"`
+		TimerSec           *int     `json:"timer_sec"`
 	}
 	if err := decodeJSONBody(r, &req, maxAPIBodyBytes); err != nil {
 		writeErrorJSON(w, r, http.StatusBadRequest, err.Error())
@@ -943,6 +947,10 @@ func (s *Server) handleCreateRoom(w http.ResponseWriter, r *http.Request) {
 	if req.AllowGuestUploads != nil {
 		allowGuestUploads = *req.AllowGuestUploads
 	}
+	ownerOnlyDownloads := false
+	if req.OwnerOnlyDownloads != nil {
+		ownerOnlyDownloads = *req.OwnerOnlyDownloads
+	}
 
 	rawTok, tokHash, err := auth.GenerateRoomToken()
 	if err != nil {
@@ -959,14 +967,15 @@ func (s *Server) handleCreateRoom(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		h, createErr := s.mgr.CreateRoom(&db.Room{
-			ID:                slug,
-			OwnerID:           &ownerID,
-			Title:             title,
-			BrainMode:         brainMode,
-			TargetPolicy:      targetPolicy,
-			AllowGuests:       allowGuests,
-			AllowGuestUploads: allowGuestUploads,
-			AgentTokenHash:    &tokHash,
+			ID:                 slug,
+			OwnerID:            &ownerID,
+			Title:              title,
+			BrainMode:          brainMode,
+			TargetPolicy:       targetPolicy,
+			AllowGuests:        allowGuests,
+			AllowGuestUploads:  allowGuestUploads,
+			OwnerOnlyDownloads: ownerOnlyDownloads,
+			AgentTokenHash:     &tokHash,
 			// Hosted rooms open on the host's setup screen; nothing is generated until START.
 			// Local mode has no setup step and starts immediately.
 			Setup:         s.opts.Hosted,
@@ -1024,14 +1033,15 @@ func (s *Server) handleUpdateRoomSettings(w http.ResponseWriter, r *http.Request
 	}
 
 	var req struct {
-		Title             *string   `json:"title"`
-		BrainMode         *string   `json:"brain_mode"`
-		TargetPolicy      *string   `json:"target_policy"`
-		AllowGuests       *bool     `json:"allow_guests"`
-		AllowGuestUploads *bool     `json:"allow_guest_uploads"`
-		QuestionTypes     *[]string `json:"question_types"`
-		Difficulty        *string   `json:"difficulty"`
-		TimerSec          *int      `json:"timer_sec"`
+		Title              *string   `json:"title"`
+		BrainMode          *string   `json:"brain_mode"`
+		TargetPolicy       *string   `json:"target_policy"`
+		AllowGuests        *bool     `json:"allow_guests"`
+		AllowGuestUploads  *bool     `json:"allow_guest_uploads"`
+		OwnerOnlyDownloads *bool     `json:"owner_only_downloads"`
+		QuestionTypes      *[]string `json:"question_types"`
+		Difficulty         *string   `json:"difficulty"`
+		TimerSec           *int      `json:"timer_sec"`
 	}
 	if err := decodeJSONBody(r, &req, maxAPIBodyBytes); err != nil {
 		writeErrorJSON(w, r, http.StatusBadRequest, err.Error())
@@ -1096,6 +1106,7 @@ func (s *Server) handleUpdateRoomSettings(w http.ResponseWriter, r *http.Request
 		cleanPolicy,
 		req.AllowGuests,
 		req.AllowGuestUploads,
+		req.OwnerOnlyDownloads,
 		nil,
 		nil,
 	)
@@ -1276,6 +1287,7 @@ func (s *Server) handleMeta(w http.ResponseWriter, r *http.Request) {
 		"target_policy":         roomMeta.TargetPolicy,
 		"allow_guests":          roomMeta.AllowGuests,
 		"allow_guest_uploads":   roomMeta.AllowGuestUploads,
+		"owner_only_downloads":  roomMeta.OwnerOnlyDownloads,
 		"setup":                 roomMeta.Setup,
 		"question_types":        snap.QuestionTypes,
 		"difficulty":            snap.Difficulty,
@@ -1310,7 +1322,7 @@ func (s *Server) handleRotateAgentToken(w http.ResponseWriter, r *http.Request) 
 		writeErrorJSON(w, r, http.StatusInternalServerError, err.Error())
 		return
 	}
-	if _, err := s.mgr.UpdateRoomSettings(roomID, nil, nil, nil, nil, nil, &tokHash, nil); err != nil {
+	if _, err := s.mgr.UpdateRoomSettings(roomID, nil, nil, nil, nil, nil, nil, &tokHash, nil); err != nil {
 		writeRoomErrJSON(w, r, err)
 		return
 	}
@@ -1876,7 +1888,7 @@ func (s *Server) handleFallbackAPI(w http.ResponseWriter, r *http.Request) {
 	}
 
 	apiMode := "api"
-	updated, err := s.mgr.UpdateRoomSettings(roomID, nil, &apiMode, nil, nil, nil, nil, nil)
+	updated, err := s.mgr.UpdateRoomSettings(roomID, nil, &apiMode, nil, nil, nil, nil, nil, nil)
 	if err != nil {
 		writeRoomErrJSON(w, r, err)
 		return
@@ -2722,7 +2734,6 @@ func (s *Server) handleGetSource(w http.ResponseWriter, r *http.Request) {
 	if !authOK {
 		return
 	}
-
 	sourceID := strings.TrimSpace(r.PathValue("source_id"))
 	src, err := s.db.GetSource(roomID, sourceID)
 	if err != nil {
@@ -2735,6 +2746,12 @@ func (s *Server) handleGetSource(w http.ResponseWriter, r *http.Request) {
 	}
 
 	isUploader := user != nil && src.UploadedBy != nil && *src.UploadedBy == user.ID
+	// owner_only_downloads: the room's agent (bearer) keeps reading sources, and so does the
+	// person who uploaded the file; every other human except the owner is refused.
+	if !isAgent && !isHost && !isUploader && hub.RoomMetaSnapshot().OwnerOnlyDownloads {
+		writeErrorJSON(w, r, http.StatusForbidden, "the room owner has disabled source downloads")
+		return
+	}
 
 	format := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("format")))
 	if format != "raw" {

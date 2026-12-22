@@ -34,6 +34,7 @@ type migration struct {
 
 var migrations = []migration{
 	{1, "baseline", func(tx *sql.Tx) error { return migrateBaseline(tx) }},
+	{2, "rooms.owner_only_downloads", func(tx *sql.Tx) error { return migrateOwnerOnlyDownloads(tx) }},
 }
 
 func latestVersion(ms []migration) int {
@@ -74,6 +75,22 @@ func runMigrations(sqlDB *sql.DB, ms []migration, from int) error {
 		}
 		if err := tx.Commit(); err != nil {
 			return fmt.Errorf("db.Open: commit migration %d (%s): %w", m.version, m.name, err)
+		}
+	}
+	return nil
+}
+
+// migrateOwnerOnlyDownloads is migration 2: rooms.owner_only_downloads (default 0 = members may
+// download sources, as before). Only adds the column, guarded so it is a no-op when schema.sql's
+// CREATE TABLE already has it (brand-new databases).
+func migrateOwnerOnlyDownloads(x execer) error {
+	var n int
+	if err := x.QueryRow(`SELECT COUNT(*) FROM pragma_table_info('rooms') WHERE name = 'owner_only_downloads'`).Scan(&n); err != nil {
+		return fmt.Errorf("db.Open: inspect rooms: %w", err)
+	}
+	if n == 0 {
+		if _, err := x.Exec(`ALTER TABLE rooms ADD COLUMN owner_only_downloads INTEGER NOT NULL DEFAULT 0`); err != nil {
+			return fmt.Errorf("db.Open: add rooms.owner_only_downloads: %w", err)
 		}
 	}
 	return nil

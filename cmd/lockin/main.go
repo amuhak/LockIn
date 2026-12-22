@@ -623,7 +623,7 @@ func syncDefaultRoomSettings(database *db.DB, rm *db.Room, cfg *serveConfig, tok
 		tokPtr = &th
 	}
 	if bmPtr != nil || tpPtr != nil || tokPtr != nil {
-		if _, err := database.UpdateRoomSettings(cfg.RoomID, nil, bmPtr, tpPtr, nil, nil, tokPtr, nil); err != nil {
+		if _, err := database.UpdateRoomSettings(cfg.RoomID, nil, bmPtr, tpPtr, nil, nil, nil, tokPtr, nil); err != nil {
 			return fmt.Errorf("sync room settings: %w", err)
 		}
 	}

@@ -26,6 +26,7 @@ CREATE TABLE IF NOT EXISTS rooms (
     target_policy    TEXT NOT NULL DEFAULT 'shared_then_rotate',
     allow_guests     INTEGER NOT NULL DEFAULT 1,
     allow_guest_uploads INTEGER NOT NULL DEFAULT 0,
+    owner_only_downloads INTEGER NOT NULL DEFAULT 0, -- 1: only the owner may download source files (agent bearer unaffected)
     agent_token_hash TEXT,
     llm_config_json  TEXT,
     state            TEXT NOT NULL,    -- 'WAITING_FOR_Q'|'ACTIVE'|'PAUSED'|'GRADING'|'REVEALED'

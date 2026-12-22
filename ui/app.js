@@ -386,6 +386,7 @@
     setupPolicyHint: $('setup-policy-hint'),
     setupAllowGuests: $('setup-allow-guests'),
     setupAllowGuestUploads: $('setup-allow-guest-uploads'),
+    setupOwnerOnlyDownloads: $('setup-owner-only-downloads'),
     setupTypes: $('setup-types'),
     setupTypesCount: $('setup-types-count'),
     setupDifficulty: $('setup-difficulty'),
@@ -4638,6 +4639,7 @@
     dom.setupAllowGuests.checked = guests;
     dom.setupAllowGuestUploads.checked = guests && Boolean(state.allow_guest_uploads);
     dom.setupAllowGuestUploads.disabled = !guests;
+    dom.setupOwnerOnlyDownloads.checked = Boolean(state.owner_only_downloads);
 
     const types = Array.isArray(state.question_types) && state.question_types.length ? state.question_types : Q_TYPE_KEYS;
     let on = 0;
@@ -4674,7 +4676,7 @@
       app.setupSaveFailed = false;
       // Seed local state from the saved room so the form does not flash back before SSE catches up.
       if (res && app.roomState) {
-        const keys = ['brain_mode', 'target_policy', 'allow_guests', 'allow_guest_uploads', 'question_types', 'difficulty', 'timer_sec'];
+        const keys = ['brain_mode', 'target_policy', 'allow_guests', 'allow_guest_uploads', 'owner_only_downloads', 'question_types', 'difficulty', 'timer_sec'];
         const next = Object.assign({}, app.roomState);
         keys.forEach((k) => { if (res[k] !== undefined) next[k] = res[k]; });
         app.roomState = next;
@@ -4830,6 +4832,9 @@
     });
     dom.setupAllowGuestUploads.addEventListener('change', () => {
       saveRoomSettings({ allow_guest_uploads: dom.setupAllowGuestUploads.checked });
+    });
+    dom.setupOwnerOnlyDownloads.addEventListener('change', () => {
+      saveRoomSettings({ owner_only_downloads: dom.setupOwnerOnlyDownloads.checked });
     });
     dom.setupTypes.addEventListener('change', (e) => {
       const boxes = Array.from(dom.setupTypes.querySelectorAll('[data-q-type]'));

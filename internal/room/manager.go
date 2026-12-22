@@ -141,6 +141,7 @@ func (m *Manager) UpdateRoomSettings(
 	targetPolicy *string,
 	allowGuests *bool,
 	allowGuestUploads *bool,
+	ownerOnlyDownloads *bool,
 	agentTokenHash *string,
 	llmConfigJSON *string,
 ) (*db.Room, error) {
@@ -151,6 +152,7 @@ func (m *Manager) UpdateRoomSettings(
 		targetPolicy,
 		allowGuests,
 		allowGuestUploads,
+		ownerOnlyDownloads,
 		agentTokenHash,
 		llmConfigJSON,
 	)
