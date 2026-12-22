@@ -3,6 +3,7 @@
 package mastery
 
 import (
+	"hash/fnv"
 	"math"
 	"sort"
 	"strings"
@@ -52,6 +53,40 @@ type TargetRecommendation struct {
 type Options struct {
 	// ActiveNotes maps user ID -> skill key -> number of active misconception notes.
 	ActiveNotes map[string]map[string]int
+	// RecentSkills lists the skills of the room's latest questions, newest first. They rest for
+	// a few questions so a weak skill is drilled interleaved with others, not back to back.
+	RecentSkills []string
+}
+
+// maxSkillRest is the most questions a skill sits out after being asked.
+const maxSkillRest = 3
+
+// restRecentSkills drops the most recently asked skills from candidates. Rooms with few skills
+// rest fewer (none below three), so targeting still has a real choice.
+func restRecentSkills(candidates []candidateSkill, recent []string) []candidateSkill {
+	n := min(maxSkillRest, (len(candidates)-1)/2, len(recent))
+	if n <= 0 {
+		return candidates
+	}
+	resting := make(map[string]bool, n)
+	for _, key := range recent[:n] {
+		resting[key] = true
+	}
+	out := make([]candidateSkill, 0, len(candidates))
+	for _, c := range candidates {
+		if !resting[c.key] {
+			out = append(out, c)
+		}
+	}
+	return out
+}
+
+// skillOrder is a stable per-learner shuffle of skills, so untried skills are not introduced
+// alphabetically (which would walk one corner of the subject at a time).
+func skillOrder(userID, skillKey string) uint64 {
+	h := fnv.New64a()
+	_, _ = h.Write([]byte(userID + "\x00" + skillKey))
+	return h.Sum64()
 }
 
 // SkillRollup summarizes a user's cross-room mastery state for a single skill.
@@ -105,6 +140,8 @@ func SelectTargetWith(
 			Reason:     "default",
 		}
 	}
+
+	candidates = restRecentSkills(candidates, opts.RecentSkills)
 
 	userSet, states := indexMasteryStates(mastery)
 	users := normalizeUsers(activeUserIDs, userSet)
@@ -383,7 +420,11 @@ func selectSharedThenRotate(
 	for i, c := range candidates {
 		st := lookupState(states, focus, c.key)
 		t := tier(c, st)
-		if i == 0 || t < chosenTier || (t == chosenTier && st.mastery < chosenState.mastery) {
+		better := i == 0 || t < chosenTier || (t == chosenTier && st.mastery < chosenState.mastery)
+		if !better && t == chosenTier && st.attempts == 0 && chosenState.attempts == 0 && st.mastery == chosenState.mastery {
+			better = skillOrder(focus, c.key) < skillOrder(focus, chosen.key)
+		}
+		if better {
 			chosen, chosenState, chosenTier = c, st, t
 		}
 	}

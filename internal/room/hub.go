@@ -3435,6 +3435,7 @@ func (h *Hub) selectTargetLocked(masteryRows []db.MasteryRow) mastery.TargetReco
 	skills, _ := h.db.ListRoomSkills(h.cfg.RoomID)
 	active := h.activeUserIDsLocked()
 	var opts mastery.Options
+	opts.RecentSkills, _ = h.db.RecentQuestionSkills(h.cfg.RoomID, 3)
 	turn := h.turnCounter
 	if strings.TrimSpace(h.room.TargetPolicy) == mastery.PolicySharedThenRotate {
 		opts.ActiveNotes, _ = h.db.CountActiveMisconceptions(h.cfg.RoomID)

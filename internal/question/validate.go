@@ -498,7 +498,8 @@ func validateChoiceQuestion(q *QuestionPayload, rng *rand.Rand, allowShuffle boo
 	if !allowShuffle {
 		return nil
 	}
-	if hasCrossRef {
+	// An explanation that names options by letter would point at the wrong ones once shuffled.
+	if hasCrossRef || explanationNamesLetters(q.Explanation) {
 		f := false
 		q.Shuffle = &f
 		return nil
@@ -743,6 +744,15 @@ func isValidItemID(id string) bool {
 		}
 	}
 	return true
+}
+
+// letterRefRe matches prose that names an option by its letter: "option B", "(C)", "D: ...", or a
+// sentence opening with a bare letter ("B must grow"). "A" opens ordinary sentences, so a bare
+// "A" only counts before a verb-like word. A false match merely skips the shuffle.
+var letterRefRe = regexp.MustCompile(`(?i:\b(?:options?|choices?|answers?)\s+)\(?[A-H]\b|\([A-H]\)|(?:^|[.;:!?]\s+)(?:[B-H](?:\s+[a-z]|\s*[:,)])|A(?:\s+(?:is|does|has|uses|was|can|cannot|fails|omits|ignores|allocates)\b|\s*[:,)]))`)
+
+func explanationNamesLetters(explanation string) bool {
+	return letterRefRe.MatchString(explanation)
 }
 
 func shuffleOptionsAndRemap(q *QuestionPayload, rng *rand.Rand) {
