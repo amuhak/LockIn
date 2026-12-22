@@ -79,7 +79,7 @@ Every call to the LLM or vision model is logged (`llm_usage`: time, room, trigge
 LockIn supports three per-room brain modes (`--brain-mode` / `LOCKIN_BRAIN_MODE`):
 
 - **`agent`** *(default)* — External coding agent drives the room via HTTP or `lockin mcp`. Zero GPU usage on the server.
-- **`api`** — Built-in Go Mastery Engine calls any OpenAI-compatible Chat Completions endpoint (`--llm-url`, `--llm-api-key`, `--llm-model`), maintaining a 2-question async prefetch buffer, fair per-room round-robin concurrency (`--llm-max-concurrency`), automatic JSON/LaTeX repair, and deterministic `answer.expr` verification.
+- **`api`** — Built-in Go Mastery Engine calls any OpenAI-compatible Chat Completions endpoint (`--llm-url`, `--llm-api-key`, `--llm-model`), maintaining a 2-question async prefetch buffer, fair per-room round-robin concurrency (`--llm-max-concurrency`), optional extra room for models that think before answering (`--llm-reasoning-effort`, `--llm-thinking-tokens`), automatic JSON/LaTeX repair, and deterministic `answer.expr` verification.
 - **`hybrid`** — Primary fast model prefetches questions while a secondary verifier/tutor model (`--verifier-url`, `--verifier-api-key`, `--verifier-model`) handles blind answer-key verification, short-answer rubric grading, and "Ask Why" clarifications.
 
 ```bash
