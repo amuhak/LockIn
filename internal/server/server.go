@@ -717,15 +717,26 @@ func (s *Server) handleAuthRegister(w http.ResponseWriter, r *http.Request) {
 		DisplayName string `json:"display_name"`
 		Password    string `json:"password"`
 		InviteCode  string `json:"invite_code"`
+		// KeepGuestProgress turns this device's guest into the new account instead of starting empty.
+		KeepGuestProgress bool `json:"keep_guest_progress"`
 	}
 	if err := decodeJSONBody(r, &req, maxAPIBodyBytes); err != nil {
 		writeErrorJSON(w, r, http.StatusBadRequest, err.Error())
 		return
 	}
 
-	u, err := s.auth.RegisterAccount(req.Username, req.DisplayName, req.Password, req.InviteCode, s.opts.InviteCode)
+	var u *db.User
+	var err error
+	if req.KeepGuestProgress {
+		guest, _, _ := s.auth.AuthenticateRequest(r) // nil or an account: UpgradeGuest refuses
+		u, err = s.auth.UpgradeGuest(guest, req.Username, req.DisplayName, req.Password, req.InviteCode, s.opts.InviteCode)
+	} else {
+		u, err = s.auth.RegisterAccount(req.Username, req.DisplayName, req.Password, req.InviteCode, s.opts.InviteCode)
+	}
 	if err != nil {
 		switch {
+		case errors.Is(err, auth.ErrNoGuest), errors.Is(err, auth.ErrDisplayNameTaken):
+			writeErrorJSON(w, r, http.StatusConflict, err.Error())
 		case errors.Is(err, auth.ErrInvalidInviteCode):
 			writeErrorJSON(w, r, http.StatusForbidden, err.Error())
 		case errors.Is(err, auth.ErrUsernameTaken):
@@ -738,6 +749,10 @@ func (s *Server) handleAuthRegister(w http.ResponseWriter, r *http.Request) {
 			writeErrorJSON(w, r, http.StatusInternalServerError, err.Error())
 		}
 		return
+	}
+
+	if req.KeepGuestProgress && s.mgr != nil {
+		s.mgr.PromoteGuest(u.ID, u.DisplayName)
 	}
 
 	if err := s.auth.IssueDeviceCookie(w, r, u.ID, deviceSessionTTL); err != nil {

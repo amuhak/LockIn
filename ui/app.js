@@ -1511,9 +1511,16 @@
       dom.stripAccountCell.hidden = false;
       const uname = user.display_name || user.username || user.id || 'USER';
       dom.stripUserLabel.textContent = 'USER: ' + String(uname).toUpperCase();
+    } else if (isGuestHere() && !prejoin) {
+      dom.stripAccountCell.hidden = false;
+      dom.stripUserLabel.textContent = 'GUEST: ' + String(getMe().display_name || '').toUpperCase();
     } else {
       dom.stripAccountCell.hidden = true;
     }
+
+    dom.btnLogout.hidden = !user;
+    $('btn-save-progress').hidden = Boolean(user);
+    $('btn-save-progress').title = 'Turn this guest into an account' + (app.globalMeta && app.globalMeta.invite_required ? ' (needs a referral code)' : '');
 
     const onHostedHome = hosted && !IS_ROOM_ROUTE;
     dom.appGrid.classList.toggle('is-hosted-home', onHostedHome);
@@ -1534,6 +1541,57 @@
     dom.stripTimerCell.hidden = onHostedHome;
   }
 
+  // Hosted guest inside a room: they can turn into an account and keep their progress.
+  function isGuestHere() {
+    const me = getMe();
+    return isHostedMode() && IS_ROOM_ROUTE && !(app.globalMeta && app.globalMeta.user) &&
+      Boolean(me) && String(me.role || '').toLowerCase() === 'guest';
+  }
+
+  function setSaveError(msg) {
+    $('save-error').textContent = msg || '';
+    $('save-error').hidden = !msg;
+  }
+
+  // Never cover a question that is still being answered: the form then opens at the reveal.
+  async function requestSaveProgress() {
+    if (!isGuestHere()) return;
+    const phase = String((app.roomState && app.roomState.state) || '').toUpperCase();
+    if (phase === 'ACTIVE' && !app.lockedIn) {
+      app.savePending = true;
+      showToast('SIGN-UP OPENS WHEN THIS QUESTION ENDS', 'ok');
+      return;
+    }
+    app.savePending = false;
+    await fetchGlobalMeta();
+    if (!isGuestHere()) return;
+    const guest = app.globalMeta && app.globalMeta.guest;
+    if (!guest) { // a paired device's session works in this room only
+      showToast('THIS IS A PAIRED DEVICE. SIGN UP ON THE ONE YOU FIRST JOINED WITH.', 'warn');
+      return;
+    }
+    const invite = Boolean(app.globalMeta.invite_required);
+    $('save-invite-wrap').hidden = !invite;
+    $('save-invite-code').required = invite;
+    $('save-desc').textContent = 'Keep everything ' + guest.display_name + ' has done on this device, in every room.' +
+      (invite ? ' You need a referral code.' : '');
+    if (!$('save-display-name').value) $('save-display-name').value = guest.display_name || '';
+    setSaveError('');
+    openPanel($('panel-save'));
+    $(invite ? 'save-invite-code' : 'save-username').focus();
+  }
+
+  // Sign-up / login page: say what happens to the guest progress on this device.
+  function renderGuestCarryOver() {
+    const guest = app.globalMeta && !app.globalMeta.user && app.globalMeta.guest;
+    $('reg-keep-guest-wrap').hidden = !guest;
+    $('login-guest-note').hidden = !guest;
+    if (!guest) return;
+    $('reg-keep-guest-label').textContent = 'KEEP PROGRESS FROM GUEST "' + String(guest.display_name).toUpperCase() + '"';
+    $('login-guest-note').textContent = 'You have progress on this device as the guest "' + guest.display_name +
+      '". Logging in to an existing account leaves it behind.';
+  }
+
   function setAuthTab(tab) {
     app.authTab = tab === 'register' ? 'register' : 'login';
     const isReg = app.authTab === 'register';
@@ -1541,6 +1599,7 @@
     dom.authTabRegister.classList.toggle('active', isReg);
     dom.loginForm.hidden = isReg;
     dom.registerForm.hidden = !isReg;
+    renderGuestCarryOver();
   }
 
   function renderHostedRooms(rooms) {
@@ -2791,6 +2850,7 @@
     renderTopStrip(state, q);
     renderRail(state);
     applyCapabilities();
+    if (app.savePending && (phase === 'REVEALED' || phase === 'WAITING_FOR_Q')) requestSaveProgress();
     syncWeakSpots(state);
 
     // Show Join Gate if no identity cookie / user yet
@@ -3005,6 +3065,7 @@
   function hidePanels() {
     dom.panelBackdrop.hidden = true;
     dom.panelPair.hidden = true;
+    $('panel-save').hidden = true;
     dom.panelAgent.hidden = true;
     dom.panelSources.hidden = true;
     dom.panelHistory.hidden = true;
@@ -3045,7 +3106,7 @@
   }
 
   function trapTab(e) {
-    const panel = [dom.panelPair, dom.panelAgent, dom.panelSources, dom.panelHistory, dom.panelSettings].find((p) => !p.hidden);
+    const panel = [dom.panelPair, $('panel-save'), dom.panelAgent, dom.panelSources, dom.panelHistory, dom.panelSettings].find((p) => !p.hidden);
     if (!panel) return;
     const focusables = Array.from(panel.querySelectorAll(
       'button, a[href], input, select, textarea, [tabindex]:not([tabindex="-1"])'
@@ -5264,6 +5325,7 @@
       if (disp) body.display_name = disp;
       const inv = dom.regInviteCode.value.trim();
       if (inv) body.invite_code = inv;
+      if (!$('reg-keep-guest-wrap').hidden && $('reg-keep-guest').checked) body.keep_guest_progress = true;
 
       try {
         await apiGlobal('/auth/register', {
@@ -5380,6 +5442,35 @@
     }
 
     dom.closePairBtn.addEventListener('click', closeAllPanels);
+    $('close-save-btn').addEventListener('click', closeAllPanels);
+    $('btn-save-progress').addEventListener('click', requestSaveProgress);
+    $('btn-save-login').addEventListener('click', () => gotoDashboard(true));
+    $('save-form').addEventListener('submit', async (e) => {
+      e.preventDefault();
+      setSaveError('');
+      const btn = $('btn-save-submit');
+      btn.disabled = true;
+      try {
+        const body = {
+          username: $('save-username').value.trim(),
+          password: $('save-password').value,
+          display_name: $('save-display-name').value.trim(),
+          keep_guest_progress: true
+        };
+        const inv = $('save-invite-code').value.trim();
+        if (inv) body.invite_code = inv;
+        await apiGlobal('/auth/register', { method: 'POST', body });
+        $('save-password').value = '';
+        await fetchGlobalMeta();
+        await bootstrapRoomState();
+        closeAllPanels();
+        showToast('ACCOUNT CREATED. YOUR PROGRESS IS SAVED.', 'ok');
+      } catch (err) {
+        setSaveError(friendlyAuthError(err));
+      } finally {
+        btn.disabled = false;
+      }
+    });
     dom.closeAgentBtn.addEventListener('click', closeAllPanels);
     dom.closeSourcesBtn.addEventListener('click', closeAllPanels);
     dom.closeHistoryBtn.addEventListener('click', closeAllPanels);

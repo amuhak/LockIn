@@ -82,6 +82,12 @@ var (
 	// ErrUsernameTaken indicates an attempt to register a username that already exists.
 	ErrUsernameTaken = errors.New("auth: username already exists")
 
+	// ErrDisplayNameTaken indicates a display name someone else in one of the user's rooms has.
+	ErrDisplayNameTaken = errors.New("auth: someone in a room you joined already uses that display name; choose a different one")
+
+	// ErrNoGuest indicates an upgrade without guest progress to keep (or already upgraded).
+	ErrNoGuest = errors.New("auth: there is no guest progress on this device to keep; sign up on the device you first joined with")
+
 	// ErrWeakAuthInput indicates a username, display name, or password failed validation rules.
 	ErrWeakAuthInput = errors.New("auth: username or password validation failed")
 
@@ -354,27 +360,10 @@ func ValidateCredentialsInput(username, displayName, password string) (normUser,
 // RegisterAccount verifies an optional invite code, validates inputs, hashes the password
 // with Argon2id, and creates a durable non-guest user account.
 func (m *Manager) RegisterAccount(username, displayName, password, inviteCode, requiredInviteCode string) (*db.User, error) {
-	if requiredInviteCode != "" {
-		gotSum := sha256.Sum256([]byte(strings.TrimSpace(inviteCode)))
-		wantSum := sha256.Sum256([]byte(requiredInviteCode))
-		if subtle.ConstantTimeCompare(gotSum[:], wantSum[:]) != 1 {
-			return nil, ErrInvalidInviteCode
-		}
-	}
-
-	normUser, cleanDisplay, err := ValidateCredentialsInput(username, displayName, password)
+	normUser, cleanDisplay, hash, err := m.prepareAccount(username, displayName, password, inviteCode, requiredInviteCode)
 	if err != nil {
 		return nil, err
 	}
-
-	var hash string
-	if limErr := m.hashLimit.do(func() { hash, err = HashPassword(password) }); limErr != nil {
-		return nil, limErr
-	}
-	if err != nil {
-		return nil, err
-	}
-
 	user, err := m.db.CreateAccountUser(normUser, cleanDisplay, hash)
 	if err != nil {
 		if errors.Is(err, db.ErrConflict) {
@@ -383,6 +372,57 @@ func (m *Manager) RegisterAccount(username, displayName, password, inviteCode, r
 		return nil, fmt.Errorf("auth.RegisterAccount: %w", err)
 	}
 	return user, nil
+}
+
+// UpgradeGuest is RegisterAccount for a guest who keeps their user ID and so their progress.
+// An empty displayName keeps the guest's name.
+func (m *Manager) UpgradeGuest(guest *db.User, username, displayName, password, inviteCode, requiredInviteCode string) (*db.User, error) {
+	if guest == nil || !guest.IsGuest {
+		return nil, ErrNoGuest
+	}
+	if strings.TrimSpace(displayName) == "" {
+		displayName = guest.DisplayName
+	}
+	normUser, cleanDisplay, hash, err := m.prepareAccount(username, displayName, password, inviteCode, requiredInviteCode)
+	if err != nil {
+		return nil, err
+	}
+	user, err := m.db.UpgradeGuest(guest.ID, normUser, cleanDisplay, hash)
+	switch {
+	case err == nil:
+		return user, nil
+	case errors.Is(err, db.ErrConflict):
+		return nil, ErrUsernameTaken
+	case errors.Is(err, db.ErrDisplayNameTaken):
+		return nil, ErrDisplayNameTaken
+	case errors.Is(err, sql.ErrNoRows):
+		return nil, ErrNoGuest
+	default:
+		return nil, fmt.Errorf("auth.UpgradeGuest: %w", err)
+	}
+}
+
+// prepareAccount checks the invite code and credentials and hashes the password.
+func (m *Manager) prepareAccount(username, displayName, password, inviteCode, requiredInviteCode string) (normUser, cleanDisplay, hash string, err error) {
+	if requiredInviteCode != "" {
+		gotSum := sha256.Sum256([]byte(strings.TrimSpace(inviteCode)))
+		wantSum := sha256.Sum256([]byte(requiredInviteCode))
+		if subtle.ConstantTimeCompare(gotSum[:], wantSum[:]) != 1 {
+			return "", "", "", ErrInvalidInviteCode
+		}
+	}
+
+	normUser, cleanDisplay, err = ValidateCredentialsInput(username, displayName, password)
+	if err != nil {
+		return "", "", "", err
+	}
+	if limErr := m.hashLimit.do(func() { hash, err = HashPassword(password) }); limErr != nil {
+		return "", "", "", limErr
+	}
+	if err != nil {
+		return "", "", "", err
+	}
+	return normUser, cleanDisplay, hash, nil
 }
 
 // AuthenticatePassword verifies a registered user's username and password.

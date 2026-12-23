@@ -1232,6 +1232,25 @@ func (h *Hub) renamePlayer(userID, displayName string) {
 	deliverSSE(msgs)
 }
 
+// promoteGuest gives a member who just became an account the player role in memory.
+func (h *Hub) promoteGuest(userID, displayName string) {
+	h.mu.Lock()
+	pr, ok := h.players[userID]
+	if !ok {
+		h.mu.Unlock()
+		return
+	}
+	pr.displayName = displayName
+	pr.guestUser = false
+	if pr.role == "guest" {
+		pr.role = "player"
+	}
+	h.dbCacheValid = false
+	msgs := h.buildPerClientStateLocked()
+	h.mu.Unlock()
+	deliverSSE(msgs)
+}
+
 // checkCapacityLocked rejects a join that would add a new member beyond MaxPlayers.
 // user is nil for a brand-new account; existing members may always rejoin.
 func (h *Hub) checkCapacityLocked(user *db.User) error {

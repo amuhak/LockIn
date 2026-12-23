@@ -66,6 +66,7 @@
         <div class="rams-cell" id="strip-account-cell" hidden>
           <span class="micro" id="strip-user-label">USER: --</span>
           <button type="button" class="rams-mini-btn" id="btn-logout">LOGOUT</button>
+          <button type="button" class="rams-mini-btn" id="btn-save-progress" hidden>SAVE PROGRESS</button>
         </div>
       </header>
 
@@ -140,6 +141,7 @@
             <div class="rams-form-actions">
               <button type="submit" class="rams-act primary" id="btn-login-submit">LOGIN</button>
             </div>
+            <p class="rams-join-desc rams-field-wide" id="login-guest-note" hidden></p>
           </form>
 
           <form id="register-form" class="rams-form-grid" hidden>
@@ -157,7 +159,11 @@
             </label>
             <label class="rams-field">
               <span class="micro">DISPLAY NAME (OPTIONAL)</span>
-              <input type="text" id="reg-display-name" maxlength="48" autocomplete="name" placeholder="Display name" />
+              <input type="text" id="reg-display-name" maxlength="40" autocomplete="name" placeholder="Display name" />
+            </label>
+            <label class="rams-check rams-field-wide" id="reg-keep-guest-wrap" hidden>
+              <input type="checkbox" id="reg-keep-guest" checked />
+              <span class="micro" id="reg-keep-guest-label">KEEP GUEST PROGRESS</span>
             </label>
             <div class="rams-form-actions">
               <button type="submit" class="rams-act primary" id="btn-register-submit">CREATE ACCOUNT</button>
@@ -712,6 +718,43 @@
             <input type="text" id="pair-claim-input" maxlength="6" placeholder="Enter 6-character code..." autocomplete="off" autocapitalize="characters" spellcheck="false" />
             <button type="submit">CLAIM CODE</button>
           </form>
+        </div>
+      </div>
+    </section>
+
+    <!-- Save Progress Panel (hosted guests): turns the guest into an account in place -->
+    <section class="rams-panel" id="panel-save" role="dialog" aria-modal="true" aria-labelledby="save-panel-title" tabindex="-1" hidden>
+      <div class="rams-panel-head">
+        <span class="micro" id="save-panel-title">SAVE PROGRESS // CREATE AN ACCOUNT</span>
+        <button type="button" class="rams-panel-close" id="close-save-btn">CLOSE</button>
+      </div>
+      <div class="rams-panel-body">
+        <div class="rams-panel-section">
+          <p class="rams-join-desc" id="save-desc"></p>
+          <form id="save-form" class="rams-form-grid">
+            <label class="rams-field rams-field-wide" id="save-invite-wrap">
+              <span class="micro">REFERRAL CODE</span>
+              <input type="text" id="save-invite-code" maxlength="64" autocomplete="off" placeholder="Code from the person who invited you" />
+            </label>
+            <label class="rams-field">
+              <span class="micro">USERNAME</span>
+              <input type="text" id="save-username" maxlength="32" autocomplete="username" autocapitalize="none" spellcheck="false" required />
+            </label>
+            <label class="rams-field">
+              <span class="micro">PASSWORD</span>
+              <input type="password" id="save-password" minlength="8" maxlength="128" autocomplete="new-password" placeholder="minimum 8 characters" required />
+            </label>
+            <label class="rams-field rams-field-wide">
+              <span class="micro">DISPLAY NAME</span>
+              <input type="text" id="save-display-name" maxlength="40" autocomplete="name" required />
+            </label>
+            <p class="rams-join-desc rams-field-wide">There is no password reset, so keep it somewhere safe.</p>
+            <div class="rams-form-actions">
+              <button type="submit" class="rams-act primary" id="btn-save-submit">CREATE ACCOUNT</button>
+              <button type="button" class="rams-act" id="btn-save-login">I HAVE AN ACCOUNT</button>
+            </div>
+          </form>
+          <p class="micro rams-status-err" id="save-error" role="alert" hidden></p>
         </div>
       </div>
     </section>
