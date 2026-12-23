@@ -185,6 +185,9 @@ func TestTwoBigPDFsDoNotStallOnPageQuota(t *testing.T) {
 					if s.IndexStatus != "ready" || s.ChunkCount == 0 {
 						t.Errorf("%s (refused) = %+v, want ready on its text layer", n, s)
 					}
+					if s.ConversionFlag == "" {
+						t.Errorf("%s fell back to its text layer without telling the user", n)
+					}
 					if md := e.markdown(t, p.ids[i]); !strings.Contains(md, "text layer of "+n) {
 						t.Errorf("%s markdown = %q", n, md)
 					}
