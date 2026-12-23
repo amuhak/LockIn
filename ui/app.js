@@ -2811,6 +2811,12 @@
         dom.joinGuestWrap.hidden = false;
         dom.joinAuthRequired.hidden = true;
         dom.joinHostedHint.hidden = !(isHostedMode() && !(app.globalMeta && app.globalMeta.user));
+        // A guest from another room joins as the same person: offer their name once.
+        const guest = app.globalMeta && app.globalMeta.guest;
+        if (guest && !app.joinNamePrefilled) {
+          app.joinNamePrefilled = true;
+          if (!dom.joinNameInput.value) dom.joinNameInput.value = guest.display_name || '';
+        }
       }
 
       dom.waitingStage.hidden = true;

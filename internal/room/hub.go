@@ -1089,14 +1089,9 @@ func (h *Hub) JoinWithRole(displayName, role string, claimHostIfVacant bool) (*U
 	if role != "player" && role != "guest" {
 		return nil, fmt.Errorf("%w: invalid join role %q", ErrBadInput, role)
 	}
-	name := strings.TrimSpace(displayName)
-	if name == "" || len([]rune(name)) > 40 {
-		return nil, fmt.Errorf("%w: display_name must be 1..40 characters", ErrBadInput)
-	}
-	for _, r := range name {
-		if unicode.IsControl(r) || r == '<' || r == '>' {
-			return nil, fmt.Errorf("%w: display_name contains invalid characters", ErrBadInput)
-		}
+	name, err := cleanJoinName(displayName)
+	if err != nil {
+		return nil, err
 	}
 
 	h.mu.Lock()
@@ -1157,6 +1152,84 @@ func (h *Hub) JoinWithRole(displayName, role string, claimHostIfVacant bool) (*U
 	deliverSSE(msgs)
 	h.emitUserActivity()
 	return &UserView{ID: user.ID, DisplayName: user.DisplayName, Role: role}, nil
+}
+
+func cleanJoinName(displayName string) (string, error) {
+	name := strings.TrimSpace(displayName)
+	if name == "" || len([]rune(name)) > 40 {
+		return "", fmt.Errorf("%w: display_name must be 1..40 characters", ErrBadInput)
+	}
+	for _, r := range name {
+		if unicode.IsControl(r) || r == '<' || r == '>' {
+			return "", fmt.Errorf("%w: display_name contains invalid characters", ErrBadInput)
+		}
+	}
+	return name, nil
+}
+
+// JoinGuest adds a guest who already has an identity from another room to this one, keeping
+// their user ID so their progress stays together. A different displayName renames them
+// everywhere; the caller must then pass the new name to Manager.RenamePlayer.
+func (h *Hub) JoinGuest(user *db.User, displayName string) (*UserView, error) {
+	if user == nil || !user.IsGuest {
+		return nil, fmt.Errorf("%w: guest user is required", ErrBadInput)
+	}
+	name, err := cleanJoinName(displayName)
+	if err != nil {
+		return nil, err
+	}
+
+	h.mu.Lock()
+	if pr, ok := h.players[user.ID]; !ok || !strings.EqualFold(strings.TrimSpace(pr.displayName), name) {
+		if h.nameInUseLocked(name) {
+			h.mu.Unlock()
+			return nil, fmt.Errorf("%w; choose a different name", ErrNameTaken)
+		}
+	}
+	if err := h.checkCapacityLocked(user); err != nil {
+		h.mu.Unlock()
+		return nil, err
+	}
+	if name != user.DisplayName {
+		if err := h.db.RenameGuest(user.ID, name); err != nil {
+			h.mu.Unlock()
+			if errors.Is(err, db.ErrConflict) {
+				return nil, fmt.Errorf("%w in another room you joined; choose a different name", ErrNameTaken)
+			}
+			return nil, err
+		}
+	}
+	if err := h.db.UpsertRoomMember(h.cfg.RoomID, user.ID, "guest"); err != nil {
+		h.mu.Unlock()
+		return nil, err
+	}
+	pr := h.ensurePlayerLocked(user.ID, name, "guest")
+	pr.guestUser = true
+	pr.online = true
+	pr.blurred = false
+	h.dbCacheValid = false
+	h.maybeResumeFromPausedLocked()
+	msgs := h.buildPerClientStateLocked()
+	h.mu.Unlock()
+
+	deliverSSE(msgs)
+	h.emitUserActivity()
+	return &UserView{ID: user.ID, DisplayName: name, Role: "guest"}, nil
+}
+
+// renamePlayer updates a member's display name in memory and tells connected clients.
+func (h *Hub) renamePlayer(userID, displayName string) {
+	h.mu.Lock()
+	pr, ok := h.players[userID]
+	if !ok || pr.displayName == displayName {
+		h.mu.Unlock()
+		return
+	}
+	pr.displayName = displayName
+	h.dbCacheValid = false
+	msgs := h.buildPerClientStateLocked()
+	h.mu.Unlock()
+	deliverSSE(msgs)
 }
 
 // checkCapacityLocked rejects a join that would add a new member beyond MaxPlayers.

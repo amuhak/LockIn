@@ -201,6 +201,25 @@ func (m *Manager) StartRoom(roomID string) error {
 	return h.Start()
 }
 
+// loadedHubs returns the hubs currently in memory. Rooms not loaded read fresh rows from SQLite
+// when they open, so callers commit their DB change first and then update these.
+func (m *Manager) loadedHubs() []*Hub {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	hubs := make([]*Hub, 0, len(m.hubs))
+	for _, h := range m.hubs {
+		hubs = append(hubs, h)
+	}
+	return hubs
+}
+
+// RenamePlayer shows userID's new display name in every loaded room they belong to.
+func (m *Manager) RenamePlayer(userID, displayName string) {
+	for _, h := range m.loadedHubs() {
+		h.renamePlayer(userID, displayName)
+	}
+}
+
 // DeleteRoom closes and removes any active Hub for roomID, fires OnHubClose, and deletes the room from SQLite.
 func (m *Manager) DeleteRoom(roomID string) error {
 	m.mu.Lock()
