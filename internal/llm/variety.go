@@ -1,6 +1,8 @@
 package llm
 
 import (
+	"encoding/json"
+	"regexp"
 	"slices"
 	"strings"
 )
@@ -113,4 +115,44 @@ func pickType(allowed, recent []string) string {
 		return ""
 	}
 	return best
+}
+
+var notKeyCharRe = regexp.MustCompile(`[^a-z0-9]+`)
+
+// withSkillKey puts the room's own key in a generated question's "skill". Models sometimes write
+// the display name, which would count as another skill and escape its rest and its mastery.
+func (e *Engine) withSkillKey(roomID string, raw []byte) []byte {
+	var q map[string]json.RawMessage
+	var skill string
+	if json.Unmarshal(raw, &q) != nil || json.Unmarshal(q["skill"], &skill) != nil || strings.TrimSpace(skill) == "" {
+		return raw
+	}
+	key := strings.TrimSpace(skill)
+	slug := strings.Trim(notKeyCharRe.ReplaceAllString(strings.ToLower(key), "_"), "_")
+	known := ""
+	if e.db != nil {
+		skills, _ := e.db.ListRoomSkills(roomID)
+		for _, s := range skills {
+			if s.SkillKey == key {
+				return raw
+			}
+			if s.SkillKey == slug || strings.EqualFold(s.DisplayName, key) {
+				known = s.SkillKey
+			}
+		}
+	}
+	switch {
+	case known != "":
+		key = known
+	case slug != "":
+		key = slug
+	default:
+		return raw // a name without Latin letters or digits
+	}
+	q["skill"], _ = json.Marshal(key)
+	out, err := json.Marshal(q)
+	if err != nil {
+		return raw
+	}
+	return out
 }

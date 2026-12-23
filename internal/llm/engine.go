@@ -472,7 +472,7 @@ func (e *Engine) generateAndPushQuestion(
 			continue
 		}
 
-		norm, verrs := question.ValidateAndNormalize(rawJSON, recentDedup, nil)
+		norm, verrs := question.ValidateAndNormalize(e.withSkillKey(roomID, rawJSON), recentDedup, nil)
 		if len(verrs) > 0 {
 			logRejected(roomID, target.SkillKey, attempt, formatValidationErrors(verrs))
 			messages = appendRetryFeedback(messages, string(rawJSON), formatValidationErrors(verrs))
@@ -823,7 +823,7 @@ func systemPromptFor(allowed []string) string {
 const generationSystemPrompt = `You are LockIn's adaptive question generator. Output ONLY a single valid JSON object (no surrounding prose or markdown).
 
 JSON RULES:
-1. Reasoning-First: place "explanation" BEFORE "correct", "answer", "correct_order", or "sample_answer" in the JSON object so you derive the full solution before committing to the answer. Never stop after "explanation": without the answer field that follows it, the question is thrown away.
+1. Reasoning-First: place "explanation" BEFORE "correct", "answer", "correct_order", or "sample_answer" in the JSON object so you derive the full solution before committing to the answer.
 2. Escape LaTeX backslashes properly in JSON strings (e.g. "\\frac{1}{2}", "\\alpha") and balance $...$ / $$...$$ delimiters. Write a literal dollar sign (prices, money) as \\$, never a bare $.
 3. Supported "type" values:
    - "single": {"title","skill","difficulty","type":"single","timer_sec":75,"prompt","visual"?:...,"options":[{"id":"A","text":...},...],"explanation":...,"correct":["A"],"source_ref"?:...}
@@ -955,7 +955,7 @@ func buildGenerationMessages(in generationPromptInput) []ChatMessage {
 			fmt.Fprintf(&u, "- Time per question: you decide. Set \"timer_sec\" between %d and %d by how long the question realistically takes.\n", lo, hi)
 		}
 	}
-	u.WriteString("Generate one fresh, non-duplicate question targeting the skill and difficulty above.")
+	u.WriteString("Generate one fresh, non-duplicate question targeting the skill and difficulty above. Do not stop after \"explanation\": end the JSON object with the answer field of its type (\"correct\", \"answer\", \"correct_order\" or \"sample_answer\" with \"rubric\"), or the question is thrown away.")
 
 	return []ChatMessage{
 		{Role: "system", Content: systemPromptFor(in.Settings.QuestionTypes)},
