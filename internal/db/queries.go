@@ -2874,6 +2874,19 @@ func (d *DB) UpsertRoomSkillsMergeOnly(roomID string, skills []RoomSkillRow) err
 	return nil
 }
 
+// SkillDisplayName returns the room's name for a skill, or "" when it has none.
+func (d *DB) SkillDisplayName(roomID, skillKey string) (string, error) {
+	var name string
+	err := d.sql.QueryRow(`SELECT display_name FROM room_skills WHERE room_id = ? AND skill_key = ?`, roomID, skillKey).Scan(&name)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", nil
+	}
+	if err != nil {
+		return "", fmt.Errorf("db.SkillDisplayName: %w", err)
+	}
+	return name, nil
+}
+
 // ListRoomSkills returns the room's canonical skill catalog ordered by creation and key.
 func (d *DB) ListRoomSkills(roomID string) ([]RoomSkillRow, error) {
 	rows, err := d.sql.Query(`

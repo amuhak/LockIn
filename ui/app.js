@@ -852,7 +852,7 @@
       } else if (match[5] !== undefined) {
         out += '<code>' + escapeHtml(match[5]) + '</code>';
       } else if (match[6] !== undefined) {
-        out += '<strong>' + escapeHtml(match[6]) + '</strong>';
+        out += '<strong>' + inlineHtml(match[6]) + '</strong>';
       }
       lastIndex = pattern.lastIndex;
     }
@@ -2612,7 +2612,7 @@
       ? (isRoomHost()
         ? 'This room\'s questions come from your coding agent. Use COPY AGENT PROMPT and paste it into the agent to start.'
         : 'Waiting for the host\'s coding agent to send the next question.')
-      : 'The built-in AI is writing the next question. Upload notes under SOURCES to focus it on your material.';
+      : 'The built-in AI is writing the next question.' + (canUpload() ? ' Upload notes under SOURCES to focus it on your material.' : '');
 
     const hasFallback = Boolean((meta && meta.has_fallback_llm) || (state && state.has_fallback_llm));
     const canFallback = hasFallback && isRoomHost();
@@ -3334,7 +3334,7 @@
       return page ? name + ' ' + page : name;
     }).filter(Boolean);
     el.hidden = parts.length === 0;
-    el.textContent = parts.length ? 'Based on: ' + parts.join(' \u00b7 ') : '';
+    renderMathAndText(el, parts.length ? 'Based on: ' + parts.join(' \u00b7 ') : ''); // headings may hold math
   }
 
   // Per-source processing status from the server (index_status).

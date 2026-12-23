@@ -94,6 +94,7 @@ type PublicQuestionDTO struct {
 	SeqNum         int          `json:"seq_num"`
 	Title          string       `json:"title"`
 	Skill          string       `json:"skill"`
+	SkillDisplay   string       `json:"skill_display,omitempty"` // the room's name for Skill; filled by the room hub
 	Difficulty     int          `json:"difficulty"`
 	Type           string       `json:"type"`
 	TimerSec       int          `json:"timer_sec"`

@@ -565,6 +565,8 @@ type Hub struct {
 	cachedRevSubs    []SubmissionView
 	cachedRevSubsMap map[string]SubmissionView
 	cachedRevClarify []db.ClarifyRow
+	skillNameFor     int64 // question ID that skillName belongs to
+	skillName        string
 	cachedRevBasedOn []question.BasedOnRef
 }
 
@@ -3731,6 +3733,7 @@ func (h *Hub) GetHistoryDetail(userID string, qID int64) (*HistoryDetail, error)
 	}
 
 	dto := pay.ToRevealedDTO(row.ID, seq, row.IsSpacedReplay)
+	dto.SkillDisplay, _ = h.db.SkillDisplayName(h.cfg.RoomID, pay.Skill)
 	dto.BasedOn = h.basedOn(qID)
 	return &HistoryDetail{
 		Question:     dto,
@@ -3740,6 +3743,16 @@ func (h *Hub) GetHistoryDetail(userID string, qID int64) (*HistoryDetail, error)
 		Submissions:  views,
 		Revisions:    revs,
 	}, nil
+}
+
+// currentSkillNameLocked is the room's display name for the live question's skill. State is built
+// for every event, so the name is looked up once per question.
+func (h *Hub) currentSkillNameLocked() string {
+	if h.skillNameFor != h.currentRow.ID {
+		h.skillNameFor = h.currentRow.ID
+		h.skillName, _ = h.db.SkillDisplayName(h.cfg.RoomID, h.currentPay.Skill)
+	}
+	return h.skillName
 }
 
 // maxBasedOn caps the "Based on" passages shown with a revealed question.
@@ -3874,6 +3887,7 @@ func (h *Hub) buildSharedBaseLocked() sharedStateBase {
 		}
 		if h.room.State == StateRevealed {
 			revDTO := h.currentPay.ToRevealedDTO(h.currentRow.ID, seq, h.currentRow.IsSpacedReplay)
+			revDTO.SkillDisplay = h.currentSkillNameLocked()
 			revDTO.BasedOn = h.cachedRevBasedOn
 			sb.base.Question = revDTO
 			sb.base.Submissions = h.cachedRevSubs
@@ -3888,7 +3902,9 @@ func (h *Hub) buildSharedBaseLocked() sharedStateBase {
 				}
 			}
 		} else {
-			sb.base.Question = h.currentPay.ToPublicDTO(h.currentRow.ID, seq, h.currentRow.IsSpacedReplay)
+			pubDTO := h.currentPay.ToPublicDTO(h.currentRow.ID, seq, h.currentRow.IsSpacedReplay)
+			pubDTO.SkillDisplay = h.currentSkillNameLocked()
+			sb.base.Question = pubDTO
 		}
 	}
 	return sb
