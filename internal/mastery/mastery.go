@@ -3,6 +3,7 @@
 package mastery
 
 import (
+	"hash/fnv"
 	"math"
 	"sort"
 	"strings"
@@ -52,6 +53,43 @@ type TargetRecommendation struct {
 type Options struct {
 	// ActiveNotes maps user ID -> skill key -> number of active misconception notes.
 	ActiveNotes map[string]map[string]int
+	// RecentSkills lists the skills of the room's latest questions, newest first. They rest for
+	// a few questions so a weak skill is drilled interleaved with others, not back to back.
+	RecentSkills []string
+	// AskedCounts maps skill key -> questions the room has generated on it. Among skills a learner
+	// has not answered, the least asked goes first, so skipped questions don't recirculate.
+	AskedCounts map[string]int
+}
+
+// maxSkillRest is the most questions a skill sits out after being asked.
+const maxSkillRest = 3
+
+// restRecentSkills drops the most recently asked skills from candidates. Rooms with few skills
+// rest fewer (none below three), so targeting still has a real choice.
+func restRecentSkills(candidates []candidateSkill, recent []string) []candidateSkill {
+	n := min(maxSkillRest, (len(candidates)-1)/2, len(recent))
+	if n <= 0 {
+		return candidates
+	}
+	resting := make(map[string]bool, n)
+	for _, key := range recent[:n] {
+		resting[key] = true
+	}
+	out := make([]candidateSkill, 0, len(candidates))
+	for _, c := range candidates {
+		if !resting[c.key] {
+			out = append(out, c)
+		}
+	}
+	return out
+}
+
+// skillOrder is a stable per-learner shuffle of skills, so untried skills are not introduced
+// alphabetically (which would walk one corner of the subject at a time).
+func skillOrder(userID, skillKey string) uint64 {
+	h := fnv.New64a()
+	_, _ = h.Write([]byte(userID + "\x00" + skillKey))
+	return h.Sum64()
 }
 
 // SkillRollup summarizes a user's cross-room mastery state for a single skill.
@@ -105,6 +143,8 @@ func SelectTargetWith(
 			Reason:     "default",
 		}
 	}
+
+	candidates = restRecentSkills(candidates, opts.RecentSkills)
 
 	userSet, states := indexMasteryStates(mastery)
 	users := normalizeUsers(activeUserIDs, userSet)
@@ -302,7 +342,8 @@ func computeSkillAvgMastery(states map[userSkillKey]userSkillState, users []stri
 // selectSharedThenRotate drills a skill every active player is weak at (two or more active
 // players, each with attempts and mastery below sharedWeakThreshold) before anything else.
 // Otherwise it rotates over the active players: turn N aims at player N mod len(users) and
-// picks their weakest skill, preferring a skill with an active misconception note.
+// picks their weakest skill, preferring a skill with an active misconception note, except that
+// every second turn of a player introduces a skill they have not tried.
 func selectSharedThenRotate(
 	candidates []candidateSkill,
 	users []string,
@@ -321,7 +362,25 @@ func selectSharedThenRotate(
 		}
 	}
 
-	if len(users) >= 2 {
+	idx := turnIndex % len(users)
+	if idx < 0 {
+		idx += len(users)
+	}
+	focus := users[idx]
+
+	// Every second turn of a learner goes to a skill they have not tried, if any is left.
+	// Otherwise a learner who keeps missing would circle the same few weak skills forever.
+	explore := false
+	if (turnIndex/len(users))%2 != 0 {
+		for _, c := range candidates {
+			if lookupState(states, focus, c.key).attempts == 0 {
+				explore = true
+				break
+			}
+		}
+	}
+
+	if len(users) >= 2 && !explore {
 		var best TargetRecommendation
 		found := false
 		for _, c := range candidates {
@@ -357,16 +416,13 @@ func selectSharedThenRotate(
 		}
 	}
 
-	idx := turnIndex % len(users)
-	if idx < 0 {
-		idx += len(users)
-	}
-	focus := users[idx]
-
-	// Tiers: 0 active misconception (and not nearly mastered), 1 attempted and weak, 2 never
-	// attempted (default mastery is a prior, not evidence), 3 attempted and not weak.
+	// Tiers: -1 untried on an explore turn, 0 active misconception (and not nearly mastered),
+	// 1 attempted and weak, 2 never attempted (default mastery is a prior, not evidence),
+	// 3 attempted and not weak.
 	tier := func(c candidateSkill, st userSkillState) int {
 		switch {
+		case explore && st.attempts == 0:
+			return -1
 		case opts.ActiveNotes[focus][c.key] > 0 && st.mastery < noteSkillMaxMastery:
 			return 0
 		case st.attempts > 0 && st.mastery < sharedWeakThreshold:
@@ -383,7 +439,15 @@ func selectSharedThenRotate(
 	for i, c := range candidates {
 		st := lookupState(states, focus, c.key)
 		t := tier(c, st)
-		if i == 0 || t < chosenTier || (t == chosenTier && st.mastery < chosenState.mastery) {
+		better := i == 0 || t < chosenTier || (t == chosenTier && st.mastery < chosenState.mastery)
+		if !better && t == chosenTier && st.attempts == 0 && chosenState.attempts == 0 && st.mastery == chosenState.mastery {
+			if a, b := opts.AskedCounts[c.key], opts.AskedCounts[chosen.key]; a != b {
+				better = a < b
+			} else {
+				better = skillOrder(focus, c.key) < skillOrder(focus, chosen.key)
+			}
+		}
+		if better {
 			chosen, chosenState, chosenTier = c, st, t
 		}
 	}

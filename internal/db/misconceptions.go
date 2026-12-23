@@ -689,6 +689,44 @@ func (d *DB) ListUserClarifyMessages(questionID int64, userID string, limit int)
 	return out, nil
 }
 
+// RecentQuestionSkills returns the skill keys of the room's latest n non-replay questions, newest
+// first, including ones still waiting in the buffer.
+func (d *DB) RecentQuestionSkills(roomID string, n int) ([]string, error) {
+	rows, err := d.sql.Query(`SELECT COALESCE(skill_key, '') FROM questions WHERE room_id = ? AND is_spaced_replay = 0 ORDER BY id DESC LIMIT ?`, roomID, n)
+	if err != nil {
+		return nil, fmt.Errorf("db.RecentQuestionSkills: %w", err)
+	}
+	defer rows.Close()
+	var out []string
+	for rows.Next() {
+		var key string
+		if err := rows.Scan(&key); err != nil {
+			return nil, fmt.Errorf("db.RecentQuestionSkills: %w", err)
+		}
+		out = append(out, key)
+	}
+	return out, rows.Err()
+}
+
+// CountQuestionsBySkill counts the room's non-replay questions per skill key, answered or not.
+func (d *DB) CountQuestionsBySkill(roomID string) (map[string]int, error) {
+	rows, err := d.sql.Query(`SELECT COALESCE(skill_key, ''), COUNT(*) FROM questions WHERE room_id = ? AND is_spaced_replay = 0 GROUP BY 1`, roomID)
+	if err != nil {
+		return nil, fmt.Errorf("db.CountQuestionsBySkill: %w", err)
+	}
+	defer rows.Close()
+	out := make(map[string]int)
+	for rows.Next() {
+		var key string
+		var n int
+		if err := rows.Scan(&key, &n); err != nil {
+			return nil, fmt.Errorf("db.CountQuestionsBySkill: %w", err)
+		}
+		out[key] = n
+	}
+	return out, rows.Err()
+}
+
 // CountGeneratedQuestions counts the room's non-replay questions ever pushed (buffered,
 // active or revealed): the stable turn index for per-player rotation, which advances as soon as
 // a question is generated even though it may wait in the buffer.
