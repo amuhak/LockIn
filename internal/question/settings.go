@@ -80,7 +80,7 @@ type Level struct {
 var levels = [5]Level{
 	{"warm-up", "recall one fact, definition or rule, answered within seconds. No calculation beyond mental arithmetic, no trick."},
 	{"basic", "apply one idea or formula directly to the given data, in one or two steps. No trick."},
-	{"exam", "a standard exam problem: the learner has to choose the method or join two ideas over a few steps. No trick is needed once the method is chosen."},
+	{"exam", "a real exam problem: the learner first has to work out which method applies, or join two ideas from different parts of the topic, and then carry it through. One formula applied to given numbers is too easy, and so is tracing a given procedure. No trick is needed once the method is found."},
 	{"interview", "the obvious first approach fails or gives a tempting wrong answer, and one real insight is needed."},
 	{"expert", "two or more insights that depend on each other, so finding the first still leaves the learner stuck. Most strong candidates should not finish it, yet it has one provable answer and can be worked out by hand."},
 }

@@ -823,7 +823,7 @@ func systemPromptFor(allowed []string) string {
 const generationSystemPrompt = `You are LockIn's adaptive question generator. Output ONLY a single valid JSON object (no surrounding prose or markdown).
 
 JSON RULES:
-1. Reasoning-First: place "explanation" BEFORE "correct", "answer", "correct_order", or "sample_answer" in the JSON object so you derive the full solution before committing to the answer.
+1. Reasoning-First: place "explanation" BEFORE "correct", "answer", "correct_order", or "sample_answer" in the JSON object so you derive the full solution before committing to the answer. Never stop after "explanation": without the answer field that follows it, the question is thrown away.
 2. Escape LaTeX backslashes properly in JSON strings (e.g. "\\frac{1}{2}", "\\alpha") and balance $...$ / $$...$$ delimiters. Write a literal dollar sign (prices, money) as \\$, never a bare $.
 3. Supported "type" values:
    - "single": {"title","skill","difficulty","type":"single","timer_sec":75,"prompt","visual"?:...,"options":[{"id":"A","text":...},...],"explanation":...,"correct":["A"],"source_ref"?:...}
@@ -871,6 +871,11 @@ const hardQuestionRules = `- What hard means here: the level of a tough intervie
 - Do NOT name the method or hint at the insight or trap in the title or the prompt. State every assumption needed for one unique answer.
 - If the answer is a number, use type "numeric" when it is allowed, not options with numbers.
 - Before writing, confirm the answer by a second, independent route: a small case, a full enumeration, a limiting case or a direct count. If the two disagree, fix it or choose another candidate.
+`
+
+// expertQuestionRules go on top of hardQuestionRules for level 5, which otherwise came out barely
+// harder than level 4 in blind grading.
+const expertQuestionRules = `- Level 5 goes beyond the examples above. Build it in two stages. First find a level 4 problem and its key insight. Then change the problem so that this insight alone leads to a plausible answer that is wrong or incomplete, and a second, different insight is needed to finish. Name both insights in "design". If someone who has the first insight can finish by routine work, it is only level 4: change it again.
 `
 
 func buildGenerationMessages(in generationPromptInput) []ChatMessage {
@@ -936,6 +941,9 @@ func buildGenerationMessages(in generationPromptInput) []ChatMessage {
 		}
 		if level >= hardLevel {
 			u.WriteString(hardQuestionRules)
+		}
+		if level == 5 {
+			u.WriteString(expertQuestionRules)
 		}
 		if in.Settings.TimerSec > 0 {
 			fmt.Fprintf(&u, "- Time per question is fixed at %d seconds: set \"timer_sec\": %d.\n", in.Settings.TimerSec, in.Settings.TimerSec)
