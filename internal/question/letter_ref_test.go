@@ -17,6 +17,19 @@ func TestThinkingAloud(t *testing.T) {
 	}
 }
 
+func TestPromptTakesItBack(t *testing.T) {
+	for text, want := range map[string]bool{
+		"The current price is 49? No — the current mark is 48.":   true,
+		"There are 5 threads. Correction: there are 4.":           true,
+		"Is the program correct? No locks are used.":              false,
+		"Which TCP segment carries the error correction: A or B?": false,
+	} {
+		if got := promptAloudRe.MatchString(text); got != want {
+			t.Errorf("promptAloudRe(%q) = %v, want %v", text, got, want)
+		}
+	}
+}
+
 func TestExplanationNamesLetters(t *testing.T) {
 	for text, want := range map[string]bool{
 		"A uses spare capacity. B must grow beyond capacity.":       true,

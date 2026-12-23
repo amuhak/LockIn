@@ -397,6 +397,8 @@
     setupDifficultyHint: $('setup-difficulty-hint'),
     setupTimer: $('setup-timer'),
     setupTimerHint: $('setup-timer-hint'),
+    setupInterview: $('setup-interview'),
+    setupInterviewHint: $('setup-interview-hint'),
     setupDirectiveForm: $('setup-directive-form'),
     setupDirectiveInput: $('setup-directive-input'),
     setupDirectiveList: $('setup-directive-list'),
@@ -4789,6 +4791,17 @@
       : 'The question writer picks the time per question: 30 seconds to 2 minutes, or up to 5 minutes at the two hardest levels.';
   }
 
+  function showInterview(on) {
+    dom.setupInterview.querySelectorAll('[data-interview]').forEach((b) => {
+      const active = (b.dataset.interview === '1') === on;
+      b.classList.toggle('active', active);
+      b.setAttribute('aria-pressed', active ? 'true' : 'false');
+    });
+    dom.setupInterviewHint.textContent = on
+      ? 'Short questions you can answer out loud, with no paper: how it works, why, what gets mixed up, what breaks.'
+      : 'Problems you may work out on paper, like on a course exam.';
+  }
+
   function setSetupError(msg) {
     dom.setupError.textContent = msg || '';
     dom.setupError.hidden = !msg;
@@ -4841,6 +4854,7 @@
       b.setAttribute('aria-pressed', active ? 'true' : 'false');
     });
     dom.setupTimerHint.textContent = timerHintText(timer);
+    showInterview(Boolean(state.interview));
     dom.setupStartHint.textContent = START_HINTS[brain] || '';
   }
 
@@ -4866,7 +4880,7 @@
       app.setupSaveFailed = false;
       // Seed local state from the saved room so the form does not flash back before SSE catches up.
       if (res && app.roomState) {
-        const keys = ['brain_mode', 'target_policy', 'allow_guests', 'allow_guest_uploads', 'owner_only_downloads', 'question_types', 'difficulty', 'timer_sec'];
+        const keys = ['brain_mode', 'target_policy', 'allow_guests', 'allow_guest_uploads', 'owner_only_downloads', 'question_types', 'difficulty', 'timer_sec', 'interview'];
         const next = Object.assign({}, app.roomState);
         keys.forEach((k) => { if (res[k] !== undefined) next[k] = res[k]; });
         app.roomState = next;
@@ -5054,6 +5068,13 @@
       dom.setupLevel.value = m.dataset.level;
       dom.setupAdaptive.checked = false;
       saveLevel();
+    });
+    dom.setupInterview.addEventListener('click', (e) => {
+      const b = e.target.closest('[data-interview]');
+      if (!b) return;
+      const on = b.dataset.interview === '1';
+      showInterview(on);
+      saveRoomSettings({ interview: on });
     });
     dom.setupTimer.addEventListener('click', (e) => {
       const b = e.target.closest('[data-timer]');

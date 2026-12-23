@@ -204,6 +204,27 @@ func TestLegacyDBMigratedWithBackup(t *testing.T) {
 	}
 }
 
+// Migration 3 adds rooms.interview to a v2 database; existing rooms stay on exam practice.
+func TestMigration3AddsInterview(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "lockin.db")
+	buildLegacyDB(t, path)
+	d, err := openWith(path, Options{}, migrations[:2])
+	if err != nil {
+		t.Fatal(err)
+	}
+	if hasColumn(t, d.SQL(), "rooms", "interview") {
+		t.Fatal("v2 database unexpectedly has rooms.interview")
+	}
+	d.Close()
+	if d, err = Open(path); err != nil {
+		t.Fatalf("Open v2 -> latest: %v", err)
+	}
+	defer d.Close()
+	if r, err := d.GetRoom("r1"); err != nil || r.Interview || r.Title != "Legacy room" {
+		t.Fatalf("existing room = %+v, %v", r, err)
+	}
+}
+
 // Migration 2 adds rooms.owner_only_downloads to a v1 database without touching existing rows.
 func TestMigration2AddsOwnerOnlyDownloads(t *testing.T) {
 	dir := t.TempDir()

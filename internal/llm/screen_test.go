@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/amuhak/lockin/internal/question"
+	"github.com/amuhak/lockin/internal/room"
 )
 
 func TestScreenQuestion(t *testing.T) {
@@ -18,7 +19,7 @@ func TestScreenQuestion(t *testing.T) {
 		if req.ReasoningBudget == nil || *req.ReasoningBudget != 0 {
 			t.Error("the quick check must ask for no thinking")
 		}
-		if rating := strings.HasPrefix(req.Messages[0].Content, "Rate how hard"); rating == strings.Contains(req.Messages[1].Content, "2. Old two") {
+		if comparing := strings.HasPrefix(req.Messages[0].Content, "Compare"); comparing != strings.Contains(req.Messages[1].Content, "2. Old two") {
 			t.Errorf("only the comparison should list the earlier questions:\n%s", req.Messages[1].Content)
 		}
 		_, _ = w.Write(openaiReply(reply))
@@ -42,14 +43,48 @@ func TestScreenQuestion(t *testing.T) {
 		{"one level off passes", `{"route":"r","level":2,"repeats":0}`, 3, false, ""},
 		{"hard one at level 1", `{"route":"r","level":3,"repeats":0}`, 1, false, "too hard"},
 		{"wrong level on the last try", `{"route":"r","level":1,"repeats":0}`, 4, true, ""},
+		{"busywork, even on the last try", `{"level":4,"repeats":0,"work":"Add ten prices.","verdict":"busywork"}`, 4, true, "Add ten prices."},
+		{"worthwhile", `{"level":4,"repeats":0,"work":"None.","verdict":"worthwhile"}`, 4, false, ""},
 		{"repeat", `{"route":"r","level":4,"repeats":2}`, 4, true, "Old two"},
 		{"repeat number out of range", `{"route":"r","level":4,"repeats":9}`, 4, false, ""},
 		{"no usable reply", `sorry`, 4, false, ""},
 	} {
 		reply = c.reply
-		got := eng.screenQuestion(context.Background(), cfg, "default", q, c.level, []string{"Old one", "Old two"}, c.lastTry)
+		got := eng.screenQuestion(context.Background(), cfg, "default", q, c.level, false, []string{"Old one", "Old two"}, c.lastTry)
 		if (c.want == "") != (got == "") || !strings.Contains(got, c.want) {
 			t.Errorf("%s: %q, want %q", c.name, got, c.want)
+		}
+	}
+}
+
+func TestInterviewRoomsGetTheirOwnRules(t *testing.T) {
+	prompt := func(interview bool) string {
+		return buildGenerationMessages(generationPromptInput{RoomTitle: "Quant Dev", Settings: room.QuestionSettings{
+			QuestionTypes: []string{"single"}, Difficulty: "4", Interview: interview,
+		}})[1].Content
+	}
+	exam, interview := prompt(false), prompt(true)
+	if !strings.Contains(exam, hardQuestionRules) || strings.Contains(exam, interviewQuestionRules) {
+		t.Error("an exam room at level 4 needs the hard rules only")
+	}
+	if strings.Contains(interview, hardQuestionRules) || !strings.Contains(interview, interviewQuestionRules) {
+		t.Error("an interview room needs the interview rules only")
+	}
+	if !strings.Contains(interview, question.LevelRule(4, true)) || !strings.Contains(interview, "Quant Dev") {
+		t.Errorf("missing the interview level or the room's title:\n%s", interview)
+	}
+}
+
+func TestFreshStartDropsTheDraft(t *testing.T) {
+	base := []ChatMessage{{Role: "system", Content: "S"}, {Role: "user", Content: "U"}}
+	q := &question.QuestionPayload{Title: "Sort costs", Prompt: "Add up\n\nthese costs."}
+	got := appendFreshStart(appendRetryFeedback(base, "OLD JSON", "bad key"), q, "busywork")
+	if len(got) != 2 || strings.Contains(got[1].Content, "OLD JSON") {
+		t.Fatalf("the draft is still there: %+v", got)
+	}
+	for _, want := range []string{"U", `"Sort costs"`, "Add up these costs.", "busywork", "different idea"} {
+		if !strings.Contains(got[1].Content, want) {
+			t.Errorf("missing %q in %q", want, got[1].Content)
 		}
 	}
 }

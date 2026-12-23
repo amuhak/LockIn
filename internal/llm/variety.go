@@ -85,9 +85,12 @@ func (e *Engine) preferredType(roomID string, allowed []string) string {
 	return pickType(allowed, recent)
 }
 
-// typeShare weights the types that suit most skills twice as high as the rest.
+// typeShare weights the types that suit most skills higher than the rest.
 func typeShare(t string) int {
-	if t == "single" || t == "numeric" {
+	switch t {
+	case "single":
+		return 3
+	case "multiple", "short_answer":
 		return 2
 	}
 	return 1

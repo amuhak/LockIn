@@ -33,8 +33,8 @@ const (
 	// generationMaxTokens leaves room for a reasoning model's thinking (about 1,100 tokens on
 	// qwen) plus the question JSON; at 1,600 the JSON was often cut off mid-object.
 	generationMaxTokens  = 2800
-	maxSourceChunkChars  = 5600
-	maxExamExcerptChars  = 1000
+	maxSourceChunkChars  = 6600
+	maxExamExcerptChars  = 2000
 	maxClarifyChunkChars = 1200
 
 	// engineOfflineAfterFailures is how many consecutive failed LLM tasks mark the brain offline.
@@ -447,6 +447,7 @@ func (e *Engine) generateAndPushQuestion(
 
 	earlier := e.earlierQuestions(roomID, target.SkillKey)
 	messages := buildGenerationMessages(generationPromptInput{
+		RoomTitle:    h.RoomMetaSnapshot().Title,
 		Target:       target,
 		Profile:      prof,
 		LastMissNote: lastMissNote,
@@ -480,9 +481,9 @@ func (e *Engine) generateAndPushQuestion(
 		}
 
 		lastTry := attempt == maxGenerationAttempts-1
-		if why := e.screenQuestion(ctx, cfg, roomID, norm.Payload, target.Difficulty, earlier, lastTry); why != "" {
+		if why := e.screenQuestion(ctx, cfg, roomID, norm.Payload, target.Difficulty, settings.Interview, earlier, lastTry); why != "" {
 			logRejected(roomID, target.SkillKey, attempt, why)
-			messages = appendRetryFeedback(messages, string(rawJSON), why)
+			messages = appendFreshStart(messages, norm.Payload, why)
 			continue
 		}
 
@@ -632,7 +633,7 @@ func (e *Engine) buildSourceContext(roomID string, target mastery.TargetRecommen
 		return "", nil
 	}
 
-	// ~1,400 tokens of source text per turn (DESIGN.md §8), with
+	// ~1,650 tokens of source text per turn (DESIGN.md §8), with
 	// maxExamExcerptChars reserved for the practice-exam style excerpt.
 	var b strings.Builder
 	var used []int64
@@ -774,7 +775,8 @@ func (e *Engine) rememberChunks(roomID string, ids []int64) {
 }
 
 type generationPromptInput struct {
-	Target mastery.TargetRecommendation
+	RoomTitle string
+	Target    mastery.TargetRecommendation
 	// Profile is the targeted learner(s)' weakness profile (error log, misconceptions).
 	Profile      *profile.LearnerProfile
 	LastMissNote string
@@ -832,6 +834,8 @@ JSON RULES:
    - "short_answer": include "explanation", "rubric": ["criterion 1",...], "sample_answer": "...", "grading_mode": "ai"
    - "ordering": include "items": [{"id":"1","text":...},...], "explanation": "...", "correct_order": ["1","2",...], "scoring": "kendall"
 4. Anti-leak & quality:
+   - Keep the prompt short: one to four sentences, plus at most one code block of about 20 lines. The learner's time should go into thinking, not reading. No invented cost tables, no long lists of made-up numbers, no rules that exist only in this question.
+   - The prompt is final text: never ask yourself something or correct yourself in it.
    - Never use **bold** exclusively on correct options.
    - Avoid "All/None of the above" unless "shuffle": false.
    - Never reveal the answer in "title" or "visual.alt".
@@ -859,9 +863,11 @@ const hardQuestionRules = `- What hard means here: the level of a tough intervie
   * reverse: give the outcome, ask which cause, input or condition produces it
   * broken assumption: the standard method looks applicable, but one stated fact defeats it
   * combination: two ideas that are usually taught apart must be used together
-  * best or worst case: find an optimal strategy, a tight bound or a break-even point, not the value of a given setup
+  * best or worst case: which strategy, input or order is best or worst, and why
   * flaw: a plausible argument, program or design is given; find where and why it fails
   * change: one condition changes; which conclusions survive?
+  * choice: two real options that both work; when does each one win, and what does it cost?
+- Worth asking: a good interviewer or examiner in this field would really ask it, and the learner keeps an idea they will use again. Ask why, what happens, what breaks or which one to choose. Calculate only when the number itself teaches something. If the effort is mostly bookkeeping (adding up costs, sizes or prices, or simulating steps by hand), it is rejected however hard it is.
 - Reject a candidate that is solved by one formula, a lookup, or running a known procedure step by step on given numbers. More steps, bigger numbers and longer code do not make it hard. Keep the arithmetic light enough for pen and paper.
 - The level to reach, by example (never reuse these or their setups):
   * too easy: "What is the expected number of die rolls until the first 6?" Hard: "You roll a die until the first 6. Given that every roll was even, what is the expected number of rolls?"
@@ -878,8 +884,30 @@ const hardQuestionRules = `- What hard means here: the level of a tough intervie
 const expertQuestionRules = `- Level 5 goes beyond the examples above. Build it in two stages. First find a level 4 problem and its key insight. Then change the problem so that this insight alone leads to a plausible answer that is wrong or incomplete, and a second, different insight is needed to finish. Name both insights in "design". If someone who has the first insight can finish by routine work, it is only level 4: change it again.
 `
 
+// interviewQuestionRules replace the hard rules in rooms that practise spoken interviews. The
+// source notes and the exam habits of the models both pull towards sums, so the rules name them.
+const interviewQuestionRules = `- This room is ` + question.InterviewRule + `
+- Write what an interviewer would say aloud: one to three sentences. A code snippet of at most 12 lines is fine when reading it is the point.
+- Rejected: anything that needs paper or a calculator, sums of several terms, hand-tracing a procedure, invented costs or price lists, and exact sizes or counts that must be worked out. At most one or two steps of mental arithmetic with round numbers.
+- Kinds of question to choose from:
+  * explain: what happens inside, or in what order, when this operation runs
+  * mixed up: two structures, tools or ideas people confuse; which one behaves like this, or what separates them
+  * why: why it exists or is built that way, and why the obvious alternative is worse
+  * choose: which option fits this situation, and what it costs
+  * what breaks: a short design or snippet; what goes wrong and when
+  * follow-up: the textbook answer is taken as known; one condition changes, so what is true now
+  * puzzle (probability and statistics): short, and solved in the head once the idea is seen
+- Every wrong option is something a candidate who memorised the topic, or mixed up two ideas, would really say. Options are short: one sentence each, similar in length and detail, so the right one does not stand out.
+- The explanation is how a strong candidate would say it aloud: the answer first, then the reason, then what people confuse it with.
+- The source excerpts give you the topic and the facts. Do not reuse their questions word for word.
+- Start the JSON object with one extra field, "design": "<what a weak candidate would say> | <what a strong candidate knows>". Learners never see this field. Do not hint at it in the title or the prompt.
+`
+
 func buildGenerationMessages(in generationPromptInput) []ChatMessage {
 	var u strings.Builder
+	if in.RoomTitle != "" {
+		fmt.Fprintf(&u, "The room, which tells you what the learners prepare for: %s\nAsk what they would really meet there: a job interview for a job, an exam for a course.\n", agent.WrapUntrusted("room_title", truncateChars(in.RoomTitle, 120)))
+	}
 	fmt.Fprintf(&u, "Target skill_key: %s\n", in.Target.SkillKey)
 	if in.Target.DisplayName != "" && in.Target.DisplayName != in.Target.SkillKey {
 		fmt.Fprintf(&u, "Topic display name: %s\n", in.Target.DisplayName)
@@ -926,7 +954,13 @@ func buildGenerationMessages(in generationPromptInput) []ChatMessage {
 		u.WriteString("HOST SETTINGS (binding, override everything above):\n")
 		fmt.Fprintf(&u, "- Allowed question types: %s. Use ONLY these; any other type is rejected.\n", strings.Join(in.Settings.QuestionTypes, ", "))
 		if in.PreferType != "" {
-			fmt.Fprintf(&u, "- Preferred type this time: %s. Use another allowed type only if this skill cannot be tested well that way.\n", in.PreferType)
+			fmt.Fprintf(&u, "- Preferred type this time: %s. ", in.PreferType)
+			if in.PreferType == "numeric" || in.PreferType == "ordering" {
+				// Pushed into these, the writer invents sums and rankings.
+				u.WriteString("Use it only if this skill has a natural question of that kind; otherwise use another allowed type.\n")
+			} else {
+				u.WriteString("Use another allowed type only if this skill cannot be tested well that way.\n")
+			}
 		}
 		level := question.ClampDifficulty(in.Settings.Difficulty, in.Target.Difficulty)
 		if lo, hi, ok := question.DifficultyBand(in.Settings.Difficulty); !ok {
@@ -937,19 +971,21 @@ func buildGenerationMessages(in generationPromptInput) []ChatMessage {
 			fmt.Fprintf(&u, "- Difficulty: %s, so set \"difficulty\" to %d-%d.\n", in.Settings.Difficulty, lo, hi)
 		}
 		if level > 0 {
-			fmt.Fprintf(&u, "- What level %d means: %s A question clearly below or above it is rejected.\n", level, question.LevelOf(level).Rule)
+			fmt.Fprintf(&u, "- What level %d means: %s A question clearly below or above it is rejected.\n", level, question.LevelRule(level, in.Settings.Interview))
 		}
-		if level >= hardLevel {
+		switch {
+		case in.Settings.Interview:
+			u.WriteString(interviewQuestionRules)
+		case level == 5:
+			u.WriteString(hardQuestionRules + expertQuestionRules)
+		case level >= hardLevel:
 			u.WriteString(hardQuestionRules)
-		}
-		if level == 5 {
-			u.WriteString(expertQuestionRules)
 		}
 		if in.Settings.TimerSec > 0 {
 			fmt.Fprintf(&u, "- Time per question is fixed at %d seconds: set \"timer_sec\": %d.\n", in.Settings.TimerSec, in.Settings.TimerSec)
 		} else {
 			lo, hi := 30, 120
-			if level >= hardLevel {
+			if level >= hardLevel && !in.Settings.Interview {
 				lo, hi = 90, 300
 			}
 			fmt.Fprintf(&u, "- Time per question: you decide. Set \"timer_sec\" between %d and %d by how long the question realistically takes.\n", lo, hi)
@@ -981,6 +1017,14 @@ func appendRetryFeedback(base []ChatMessage, priorOutput, reason string) []ChatM
 		ChatMessage{Role: "user", Content: fmt.Sprintf("Previous JSON was rejected: %s\nFix the issue and return a valid JSON object.", truncateChars(reason, 400))},
 	)
 	return msgs
+}
+
+// appendFreshStart asks for another question instead of a repair. Shown its draft again, the writer
+// keeps the weak idea and adds steps to it.
+func appendFreshStart(base []ChatMessage, q *question.QuestionPayload, reason string) []ChatMessage {
+	return []ChatMessage{base[0], {Role: base[1].Role, Content: base[1].Content + fmt.Sprintf(
+		"\n\nYour last draft was thrown away: %q, which asked: %s\nWhy: %s\nDo not repair it. Write a question on this skill built on a different idea.",
+		truncateChars(q.Title, 100), truncateChars(strings.Join(strings.Fields(q.Prompt), " "), 300), truncateChars(reason, 400))}}
 }
 
 func formatValidationErrors(errs []question.ValidationError) string {

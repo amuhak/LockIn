@@ -60,6 +60,7 @@ type RoomSettings struct {
 	QuestionTypes []string // allowed types (empty = all)
 	Difficulty    string   // "1" to "5" | easy | medium | hard | adaptive
 	TimerSec      int      // 0 = the agent decides per question
+	Interview     bool     // practice for a spoken interview
 }
 
 // renderSettingsSection documents the room's host settings; agents must follow them.
@@ -89,9 +90,12 @@ func renderSettingsSection(s *RoomSettings) string {
 		fmt.Fprintf(&b, "| Difficulty | %shard%s: use difficulty 4-5 |\n", bt, bt)
 	case "1", "2", "3", "4", "5":
 		l := question.LevelOf(question.FixedLevel(diff))
-		fmt.Fprintf(&b, "| Difficulty | %slevel %s%s (%s): use difficulty %s. This means: %s |\n", bt, diff, bt, l.Name, diff, l.Rule)
+		fmt.Fprintf(&b, "| Difficulty | %slevel %s%s (%s): use difficulty %s. This means: %s |\n", bt, diff, bt, l.Name, diff, question.LevelRule(question.FixedLevel(diff), s.Interview))
 	default:
 		fmt.Fprintf(&b, "| Difficulty | %sadaptive%s: follow %ssuggested_difficulty%s / per-player mastery |\n", bt, bt, bt, bt)
+	}
+	if s.Interview {
+		fmt.Fprintf(&b, "| Interview practice | %s |\n", question.InterviewRule)
 	}
 	if s.TimerSec > 0 {
 		fmt.Fprintf(&b, "| Time per question | %d s: the server overwrites %stimer_sec%s with this value |\n", s.TimerSec, bt, bt)

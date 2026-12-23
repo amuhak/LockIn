@@ -70,6 +70,7 @@ type QuestionSettings struct {
 	QuestionTypes []string `json:"question_types"` // allow-list; never empty on the wire
 	Difficulty    string   `json:"difficulty"`     // easy | medium | hard | adaptive
 	TimerSec      int      `json:"timer_sec"`      // 0 = the brain decides per question
+	Interview     bool     `json:"interview"`      // practice for a spoken interview: nothing that needs paper
 }
 
 // QuestionSettingsOf extracts the effective question settings from a room row.
@@ -82,6 +83,7 @@ func QuestionSettingsOf(r db.Room) QuestionSettings {
 		QuestionTypes: slices.Clone(question.EffectiveTypes(r.QuestionTypes)),
 		Difficulty:    d,
 		TimerSec:      r.TimerSec,
+		Interview:     r.Interview,
 	}
 }
 
@@ -1431,11 +1433,12 @@ func (h *Hub) ApplyRoomSettings(r *db.Room) {
 	h.room.AgentTokenHash = r.AgentTokenHash
 	h.room.LLMConfigJSON = r.LLMConfigJSON
 	h.room.QuestionTypes = slices.Clone(r.QuestionTypes)
-	if h.room.Difficulty != r.Difficulty && !h.room.Setup {
-		h.scheduleDirectiveFlushLocked() // questions waiting in the buffer are at the old level
+	if (h.room.Difficulty != r.Difficulty || h.room.Interview != r.Interview) && !h.room.Setup {
+		h.scheduleDirectiveFlushLocked() // questions waiting in the buffer follow the old settings
 	}
 	h.room.Difficulty = r.Difficulty
 	h.room.TimerSec = r.TimerSec
+	h.room.Interview = r.Interview
 	// Setup is deliberately not copied: only Start() clears it.
 	h.dbCacheValid = false
 	h.notifyWaitersLocked()

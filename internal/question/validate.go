@@ -143,6 +143,8 @@ func validateAndNormalizeInternal(raw []byte, recent []DedupRecord, rng *rand.Ra
 	}
 	if q.Prompt == "" {
 		errs = append(errs, ValidationError{Field: "prompt", Code: "required", Message: "prompt is required"})
+	} else if promptAloudRe.MatchString(q.Prompt) || thinkingAloudRe.MatchString(q.Prompt) {
+		errs = append(errs, ValidationError{Field: "prompt", Code: "thinking_aloud", Message: "prompt corrects itself midway; write only the final question"})
 	}
 	if q.Explanation == "" {
 		errs = append(errs, ValidationError{Field: "explanation", Code: "required", Message: "explanation is required"})
@@ -751,6 +753,9 @@ func isValidItemID(id string) bool {
 
 // thinkingAloudRe matches a model second-guessing itself inside text meant for the learner.
 var thinkingAloudRe = regexp.MustCompile(`(?:^|[.!?:;]\s+)(?:Wait|Hmm|Actually, wait)\b\s*[,.:!-]|(?i:\blet me (?:re-?(?:compute|calculate|check|do|think|consider)|double.check)\b|\b(?:re-?)?checking (?:this |it )?directly:)`)
+
+// promptAloudRe matches a prompt that takes back what it just said: "The price is 49? No — it is 48."
+var promptAloudRe = regexp.MustCompile(`\?\s+No\s*[—–:-]\s|(?i:\bscratch that\b|(?:^|[.?!]\s+)correction:)`)
 
 // letterRefRe matches prose that names an option by its letter: "option B", "(C)", "D: ...", or a
 // sentence opening with a bare letter ("B must grow"). "A" opens ordinary sentences, so a bare

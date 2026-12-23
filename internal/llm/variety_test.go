@@ -33,7 +33,7 @@ func agreeingSolver(gen http.HandlerFunc) http.Handler {
 			_, _ = w.Write(openaiReply(`{"why":"checks out","key":"right"}`))
 			return
 		}
-		if strings.Contains(string(body), "Rate how hard a quiz question is") || strings.Contains(string(body), "Compare a new quiz question") {
+		if strings.Contains(string(body), "Rate how hard a quiz question is") || strings.Contains(string(body), "Compare a new quiz question") || strings.Contains(string(body), `verdict\": \"worthwhile`) {
 			_, _ = w.Write(openaiReply(`{"route":"r","trap":"none","level":2,"repeats":0}`))
 			return
 		}
@@ -123,8 +123,8 @@ func TestPickType(t *testing.T) {
 			t.Errorf("type %s used %d times in 60", ty, count[ty])
 		}
 	}
-	if count["single"] <= count["ordering"] || count["numeric"] <= count["multiple"] {
-		t.Errorf("single and numeric should lead: %v", count)
+	if count["single"] <= count["multiple"] || count["multiple"] <= count["numeric"] {
+		t.Errorf("the choice types should lead: %v", count)
 	}
 }
 

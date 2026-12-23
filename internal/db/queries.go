@@ -47,6 +47,8 @@ type Room struct {
 	Difficulty string
 	// TimerSec overrides every question's timer when non-zero; 0 lets the brain decide.
 	TimerSec int
+	// Interview marks practice for a spoken interview: no question may need paper.
+	Interview bool
 }
 
 // User represents a participant or registered account row.
@@ -439,7 +441,7 @@ func scanRoom(s rowScanner) (*Room, error) {
 		&r.ID, &ownerID, &r.Title, &r.BrainMode, &r.TargetPolicy, &allowGuests,
 		&allowGuestUploads, &ownerOnlyDownloads, &agentTokenHash, &llmConfig, &r.State,
 		&currentQID, &timerRemaining, &r.CreatedAt,
-		&setupPending, &questionTypes, &r.Difficulty, &r.TimerSec,
+		&setupPending, &questionTypes, &r.Difficulty, &r.TimerSec, &r.Interview,
 	)
 	if err != nil {
 		return nil, err
@@ -492,7 +494,7 @@ func (d *DB) GetRoom(id string) (*Room, error) {
 		SELECT id, owner_id, title, brain_mode, target_policy, allow_guests,
 		       allow_guest_uploads, owner_only_downloads, agent_token_hash, llm_config_json, state,
 		       current_q_id, timer_remaining, created_at,
-		       setup_pending, question_types, difficulty, timer_sec
+		       setup_pending, question_types, difficulty, timer_sec, interview
 		FROM rooms
 		WHERE id = ?`, id,
 	)
@@ -542,13 +544,13 @@ func (d *DB) CreateRoom(r *Room) (*Room, error) {
 			id, owner_id, title, brain_mode, target_policy, allow_guests,
 			allow_guest_uploads, owner_only_downloads, agent_token_hash, llm_config_json, state,
 			current_q_id, timer_remaining, created_at,
-			setup_pending, question_types, difficulty, timer_sec
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			setup_pending, question_types, difficulty, timer_sec, interview
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		id, nullStrPtr(r.OwnerID), r.Title, brainMode, targetPolicy,
 		boolToInt(r.AllowGuests), boolToInt(r.AllowGuestUploads), boolToInt(r.OwnerOnlyDownloads),
 		nullStrPtr(r.AgentTokenHash), nullStrPtr(r.LLMConfigJSON),
 		state, nullInt64Ptr(r.CurrentQID), nullIntPtr(r.TimerRemaining), createdAt,
-		boolToInt(r.Setup), strings.Join(r.QuestionTypes, ","), difficulty, r.TimerSec,
+		boolToInt(r.Setup), strings.Join(r.QuestionTypes, ","), difficulty, r.TimerSec, boolToInt(r.Interview),
 	)
 	if err != nil {
 		if isUniqueConstraintErr(err) {
@@ -565,7 +567,7 @@ func (d *DB) ListRooms() ([]Room, error) {
 		SELECT id, owner_id, title, brain_mode, target_policy, allow_guests,
 		       allow_guest_uploads, owner_only_downloads, agent_token_hash, llm_config_json, state,
 		       current_q_id, timer_remaining, created_at,
-		       setup_pending, question_types, difficulty, timer_sec
+		       setup_pending, question_types, difficulty, timer_sec, interview
 		FROM rooms
 		ORDER BY created_at DESC, rowid DESC`,
 	)
@@ -582,7 +584,7 @@ func (d *DB) ListRoomsForUser(userID string) ([]Room, error) {
 		SELECT r.id, r.owner_id, r.title, r.brain_mode, r.target_policy, r.allow_guests,
 		       r.allow_guest_uploads, r.owner_only_downloads, r.agent_token_hash, r.llm_config_json, r.state,
 		       r.current_q_id, r.timer_remaining, r.created_at,
-		       r.setup_pending, r.question_types, r.difficulty, r.timer_sec
+		       r.setup_pending, r.question_types, r.difficulty, r.timer_sec, r.interview
 		FROM rooms r
 		WHERE r.owner_id = ?
 		   OR EXISTS (
@@ -662,8 +664,8 @@ func (d *DB) UpdateRoomSettings(
 }
 
 // UpdateRoomQuestionSettings applies partial question-setting updates (allowed types,
-// difficulty, per-question timer) to roomID and returns the updated Room. Callers validate.
-func (d *DB) UpdateRoomQuestionSettings(roomID string, types *[]string, difficulty *string, timerSec *int) (*Room, error) {
+// difficulty, per-question timer, interview practice) to roomID and returns the updated Room. Callers validate.
+func (d *DB) UpdateRoomQuestionSettings(roomID string, types *[]string, difficulty *string, timerSec *int, interview *bool) (*Room, error) {
 	var sets []string
 	var args []any
 	if types != nil {
@@ -677,6 +679,10 @@ func (d *DB) UpdateRoomQuestionSettings(roomID string, types *[]string, difficul
 	if timerSec != nil {
 		sets = append(sets, "timer_sec = ?")
 		args = append(args, *timerSec)
+	}
+	if interview != nil {
+		sets = append(sets, "interview = ?")
+		args = append(args, boolToInt(*interview))
 	}
 	if len(sets) > 0 {
 		args = append(args, roomID)

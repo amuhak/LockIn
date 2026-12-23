@@ -26,11 +26,12 @@ func TestRoomSetupAndQuestionSettingsRoundTrip(t *testing.T) {
 	types := []string{"ordering"}
 	diff := "easy"
 	secs := 0
-	upd, err := d.UpdateRoomQuestionSettings("setup-rt", &types, &diff, &secs)
+	yes := true
+	upd, err := d.UpdateRoomQuestionSettings("setup-rt", &types, &diff, &secs, &yes)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if upd.Difficulty != "easy" || upd.TimerSec != 0 || !reflect.DeepEqual(upd.QuestionTypes, types) || !upd.Setup {
+	if upd.Difficulty != "easy" || upd.TimerSec != 0 || got.Interview || !upd.Interview || !reflect.DeepEqual(upd.QuestionTypes, types) || !upd.Setup {
 		t.Fatalf("update mismatch: %+v", upd)
 	}
 

@@ -85,6 +85,25 @@ var levels = [5]Level{
 	{"expert", "two or more insights that depend on each other, so finding the first still leaves the learner stuck. Most strong candidates should not finish it, yet it has one provable answer and can be worked out by hand."},
 }
 
+// InterviewRule tells a brain what a question for spoken interview practice may ask.
+const InterviewRule = "practice for a spoken job interview: the learner answers in their head, with no paper, in one to two minutes. Ask how something works, why, what it is confused with, what breaks or which option to choose. Nothing that needs written working."
+
+var interviewLevels = [5]string{
+	"a phone-screen fact: what something is or what it is for.",
+	"explain the standard idea: what happens, in what order, and why.",
+	"compare or choose: say which of two real options fits a situation, or which property separates two things people mix up.",
+	"the follow-up: the memorised textbook answer is not enough or is wrong here, and only someone who knows the mechanism gets it.",
+	"a senior follow-up: two mechanisms or trade-offs interact, and knowing only one of them leads to a convincing wrong answer. Still answerable by thinking, without written working.",
+}
+
+// LevelRule says what a question of level n asks for, in an interview room or any other.
+func LevelRule(n int, interview bool) string {
+	if interview {
+		return interviewLevels[min(max(n, 1), len(interviewLevels))-1]
+	}
+	return LevelOf(n).Rule
+}
+
 // LevelOf returns the description of a 1-5 level; other values are pinned into the range.
 func LevelOf(n int) Level { return levels[min(max(n, 1), len(levels))-1] }
 
