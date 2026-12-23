@@ -944,7 +944,7 @@ func (s *Server) handleCreateRoom(w http.ResponseWriter, r *http.Request) {
 		difficulty = question.DifficultyAdaptive
 	}
 	if !question.ValidDifficultySetting(difficulty) {
-		writeErrorJSON(w, r, http.StatusBadRequest, "difficulty must be easy, medium, hard, or adaptive")
+		writeErrorJSON(w, r, http.StatusBadRequest, "difficulty must be a level from 1 to 5, or adaptive")
 		return
 	}
 	timerSec := 0
@@ -1100,7 +1100,7 @@ func (s *Server) handleUpdateRoomSettings(w http.ResponseWriter, r *http.Request
 	if req.Difficulty != nil {
 		d := strings.TrimSpace(*req.Difficulty)
 		if !question.ValidDifficultySetting(d) {
-			writeErrorJSON(w, r, http.StatusBadRequest, "difficulty must be easy, medium, hard, or adaptive")
+			writeErrorJSON(w, r, http.StatusBadRequest, "difficulty must be a level from 1 to 5, or adaptive")
 			return
 		}
 		cleanDifficulty = &d

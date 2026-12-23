@@ -35,6 +35,8 @@ type ModelConfig struct {
 	// ReasoningEffort is sent as reasoning_effort (low, medium, high...) when set. Models that
 	// default to maximum effort can think for minutes per question without it.
 	ReasoningEffort string `json:"reasoning_effort,omitempty"`
+	// NoThinking asks for an answer without a thinking phase, for quick judgements.
+	NoThinking bool `json:"-"`
 }
 
 func (c ModelConfig) normalized() ModelConfig {
@@ -296,7 +298,7 @@ type chatCompletionRequest struct {
 
 	ReasoningEffort string `json:"reasoning_effort,omitempty"`
 	// ReasoningBudget is llama.cpp's limit on thinking tokens alone.
-	ReasoningBudget int `json:"reasoning_budget_tokens,omitempty"`
+	ReasoningBudget *int `json:"reasoning_budget_tokens,omitempty"`
 }
 
 type chatCompletionResponse struct {
@@ -357,7 +359,11 @@ func (c *Client) ChatCompletion(
 		ReasoningEffort: cfg.ReasoningEffort,
 	}
 	if _, rejected := c.noThinkingBudget.Load(endpoint); !rejected && maxTokens > 0 {
-		reqPayload.ReasoningBudget = c.thinkingTokens
+		if budget := c.thinkingTokens; cfg.NoThinking {
+			reqPayload.ReasoningBudget = new(int) // llama.cpp ignores reasoning_effort "none"; 0 works
+		} else if budget > 0 {
+			reqPayload.ReasoningBudget = &budget
+		}
 	}
 	bodyBytes, err := json.Marshal(reqPayload)
 	if err != nil {
@@ -388,10 +394,10 @@ func (c *Client) ChatCompletion(
 
 		var statusErr *httpStatusError
 		if errors.As(err, &statusErr) && statusErr.statusCode >= 400 && statusErr.statusCode < 500 &&
-			reqPayload.ReasoningBudget > 0 && strings.Contains(statusErr.body, "reasoning_budget_tokens") {
+			reqPayload.ReasoningBudget != nil && strings.Contains(statusErr.body, "reasoning_budget_tokens") {
 			// Strict servers such as OpenAI's refuse fields they do not know: go on without it.
 			c.noThinkingBudget.Store(endpoint, true)
-			reqPayload.ReasoningBudget = 0
+			reqPayload.ReasoningBudget = nil
 			if bodyBytes, err = json.Marshal(reqPayload); err != nil {
 				return "", fmt.Errorf("llm: marshal request: %w", err)
 			}

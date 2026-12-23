@@ -80,7 +80,10 @@ func TestThinkingBudgetIsSentAndDroppedWhenRefused(t *testing.T) {
 	for _, strict := range []bool{false, true} {
 		var budgets []int
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			b := decodeChatRequest(t, r).ReasoningBudget
+			b := 0
+			if p := decodeChatRequest(t, r).ReasoningBudget; p != nil {
+				b = *p
+			}
 			budgets = append(budgets, b)
 			if strict && b > 0 {
 				http.Error(w, `{"error":{"message":"Unrecognized request argument supplied: reasoning_budget_tokens"}}`, http.StatusBadRequest)

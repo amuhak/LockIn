@@ -7,6 +7,8 @@ import (
 	"net/url"
 	"regexp"
 	"strings"
+
+	"github.com/amuhak/lockin/internal/question"
 )
 
 // untrustedTagNameRe matches the frame's tag name wherever it appears, in any case, so no
@@ -56,7 +58,7 @@ func BuildAgentPrompt(baseURL, roomID, roomToken string) string {
 type RoomSettings struct {
 	Setup         bool
 	QuestionTypes []string // allowed types (empty = all)
-	Difficulty    string   // easy | medium | hard | adaptive
+	Difficulty    string   // "1" to "5" | easy | medium | hard | adaptive
 	TimerSec      int      // 0 = the agent decides per question
 }
 
@@ -85,6 +87,9 @@ func renderSettingsSection(s *RoomSettings) string {
 		fmt.Fprintf(&b, "| Difficulty | %smedium%s: use difficulty 3 |\n", bt, bt)
 	case "hard":
 		fmt.Fprintf(&b, "| Difficulty | %shard%s: use difficulty 4-5 |\n", bt, bt)
+	case "1", "2", "3", "4", "5":
+		l := question.LevelOf(question.FixedLevel(diff))
+		fmt.Fprintf(&b, "| Difficulty | %slevel %s%s (%s): use difficulty %s. This means: %s |\n", bt, diff, bt, l.Name, diff, l.Rule)
 	default:
 		fmt.Fprintf(&b, "| Difficulty | %sadaptive%s: follow %ssuggested_difficulty%s / per-player mastery |\n", bt, bt, bt, bt)
 	}

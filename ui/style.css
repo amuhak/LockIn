@@ -2779,6 +2779,82 @@ html {
   color: var(--fg-dim);
 }
 
+/* Difficulty slider: five stops, each label centred under its stop */
+.rams-level {
+  --thumb: 18px;
+  max-width: 560px;
+  margin-bottom: 12px;
+}
+
+.rams-level input[type="range"] {
+  appearance: none;
+  -webkit-appearance: none;
+  display: block;
+  width: calc(80% + var(--thumb)); /* middle of the first label to middle of the last */
+  height: 32px;
+  margin: 0 auto;
+  background: transparent;
+  cursor: pointer;
+}
+
+.rams-level input[type="range"]::-webkit-slider-runnable-track {
+  height: 2px;
+  background: var(--rule-heavy);
+}
+
+.rams-level input[type="range"]::-moz-range-track {
+  height: 2px;
+  background: var(--rule-heavy);
+}
+
+.rams-level input[type="range"]::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  width: var(--thumb);
+  height: 26px;
+  margin-top: -12px;
+  border: 0;
+  border-radius: 0;
+  background: var(--accent);
+}
+
+.rams-level input[type="range"]::-moz-range-thumb {
+  width: var(--thumb);
+  height: 26px;
+  border: 0;
+  border-radius: 0;
+  background: var(--accent);
+}
+
+.rams-level input[type="range"]:focus-visible {
+  outline: 1px solid var(--accent);
+  outline-offset: 2px;
+}
+
+.rams-level-marks {
+  display: grid;
+  grid-template-columns: repeat(5, 1fr);
+}
+
+.rams-level-marks span {
+  padding: 6px 0;
+  font-family: var(--font-mono);
+  font-size: 10px;
+  letter-spacing: 0.04em;
+  text-align: center;
+  color: var(--fg-dim);
+  cursor: pointer;
+}
+
+.rams-level-marks span.active {
+  color: var(--fg);
+  font-weight: 600;
+}
+
+.rams-level.is-off input[type="range"] {
+  opacity: 0.35;
+  cursor: not-allowed;
+}
+
 .rams-setup-seg {
   display: inline-flex;
   flex-wrap: wrap;

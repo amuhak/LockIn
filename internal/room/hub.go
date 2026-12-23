@@ -1431,6 +1431,9 @@ func (h *Hub) ApplyRoomSettings(r *db.Room) {
 	h.room.AgentTokenHash = r.AgentTokenHash
 	h.room.LLMConfigJSON = r.LLMConfigJSON
 	h.room.QuestionTypes = slices.Clone(r.QuestionTypes)
+	if h.room.Difficulty != r.Difficulty && !h.room.Setup {
+		h.scheduleDirectiveFlushLocked() // questions waiting in the buffer are at the old level
+	}
 	h.room.Difficulty = r.Difficulty
 	h.room.TimerSec = r.TimerSec
 	// Setup is deliberately not copied: only Start() clears it.

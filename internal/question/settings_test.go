@@ -33,6 +33,14 @@ func TestSettingHelpers(t *testing.T) {
 	if ClampDifficulty("easy", 5) != 2 || ClampDifficulty("hard", 1) != 4 || ClampDifficulty("medium", 5) != 3 || ClampDifficulty("adaptive", 5) != 5 {
 		t.Error("ClampDifficulty")
 	}
+	for level, want := range map[string]int{"1": 1, "4": 4, "5": 5} {
+		if !ValidDifficultySetting(level) || ClampDifficulty(level, 3) != want {
+			t.Errorf("level %s: valid %v, clamped to %d", level, ValidDifficultySetting(level), ClampDifficulty(level, 3))
+		}
+	}
+	if ValidDifficultySetting("0") || ValidDifficultySetting("6") || ValidDifficultySetting("33") {
+		t.Error("levels outside 1-5 must be invalid")
+	}
 	if ValidDifficultySetting("brutal") || !ValidDifficultySetting("adaptive") {
 		t.Error("ValidDifficultySetting")
 	}
