@@ -73,6 +73,10 @@ type Engine struct {
 	recentMu     sync.Mutex
 	recentChunks map[string][][]int64
 
+	// Skills each room's brain just failed to write a usable question on. See restSkill.
+	restMu  sync.Mutex
+	resting map[string][]restingSkill // longest-resting first
+
 	diag *diagState
 }
 
@@ -98,6 +102,7 @@ func NewEngine(database *db.DB, cfg EngineConfig) *Engine {
 
 		rng:          rand.New(rand.NewPCG(uint64(time.Now().UnixNano()), 0x9e3779b97f4a7c15)),
 		recentChunks: make(map[string][][]int64),
+		resting:      make(map[string][]restingSkill),
 		diag:         newDiagState(),
 	}
 }
@@ -411,7 +416,7 @@ func (e *Engine) generateAndPushQuestion(
 	if res.BufferCount > 0 {
 		e.waitDiagnoses(ctx, roomID, diagWaitMax)
 	}
-	target, prof := h.NextTarget()
+	target, prof := h.NextTarget(e.restingSkills(roomID)...)
 	if target.SkillKey == "" {
 		target.SkillKey = res.SuggestedSkill
 	}
@@ -448,6 +453,8 @@ func (e *Engine) generateAndPushQuestion(
 		RecentTitles: recentTitles,
 		SourceChunks: chunksPrompt,
 		Settings:     settings,
+		SkillStems:   e.recentSkillStems(roomID, target.SkillKey),
+		PreferType:   e.preferredType(roomID, settings.QuestionTypes),
 	})
 
 	// genErr records a transport/API failure (after the client's own retries); like exhausted
@@ -471,8 +478,8 @@ func (e *Engine) generateAndPushQuestion(
 			continue
 		}
 
-		if norm.QType == "single" || norm.QType == "multiple" {
-			verified, hint, vErr := verifyChoiceQuestion(ctx, e.client, roomID, pickVerifierOrLLM(cfg), norm.Payload)
+		if verify := verifierFor(norm.QType); verify != nil {
+			verified, hint, vErr := verify(ctx, e.client, roomID, pickVerifierOrLLM(cfg), norm.Payload)
 			if vErr != nil {
 				genErr = vErr
 				continue
@@ -487,6 +494,7 @@ func (e *Engine) generateAndPushQuestion(
 		_, pushErr := h.PushQuestionFromChunks(norm.CanonicalJSON, usedChunks)
 		if pushErr == nil {
 			e.rememberChunks(roomID, usedChunks)
+			e.tickRestingSkills(roomID)
 			return nil
 		}
 		var rej *room.ValidationRejectedError
@@ -502,6 +510,11 @@ func (e *Engine) generateAndPushQuestion(
 
 	if ctx.Err() != nil {
 		return ctx.Err()
+	}
+	if genErr == nil {
+		// Every attempt was rejected. Without a rest the same skill is picked again at once, since
+		// only accepted questions move the targeting on.
+		e.restSkill(roomID, target.SkillKey)
 	}
 	// Generation failed (retries exhausted or LLM unreachable): fall back once to a zero-cost
 	// spaced-rep replay if one is due. This only enqueues (deduplicated); it never pulls a
@@ -752,6 +765,10 @@ type generationPromptInput struct {
 	Directives   []room.UntrustedText
 	RecentTitles []string
 	SourceChunks string
+	// SkillStems are the openings of earlier questions on the same skill, newest first.
+	SkillStems []string
+	// PreferType is the allowed question type the room has seen too little of lately, or "".
+	PreferType string
 	// Settings are the host's binding question policy (types, difficulty, timer). The zero
 	// value (no types) means unconstrained, matching legacy callers.
 	Settings room.QuestionSettings
@@ -804,6 +821,8 @@ JSON RULES:
    - Never reveal the answer in "title" or "visual.alt".
    - Options and items are shuffled after you write them: in "explanation" name each one by its content ("the push_back at full capacity"), never by letter, number or position.
    - Every wrong option must be the result of a specific, plausible mistake.
+   - Put multi-line code in a triple-backtick fence with its language, in the prompt and in options.
+   - Exactly the keyed options may be right: a version with a harmless extra step, or that only differs in style, is also right.
    - Option text is the final text shown to the learner: no escape tricks, code calls or notes to yourself.
    - A numeric answer may only depend on values given in the prompt. State every constant it uses, including hardware costs, defaults and approximations.
    - Check the given data is possible: probabilities of disjoint cases must not sum to more than 1 (exactly 1 if they cover everything), and code must compile unless that is the point.
@@ -850,6 +869,11 @@ func buildGenerationMessages(in generationPromptInput) []ChatMessage {
 			fmt.Fprintf(&u, "- %s\n", truncateChars(t, 100))
 		}
 	}
+	if len(in.SkillStems) > 0 {
+		u.WriteString("Already asked on this skill. Test a DIFFERENT idea, setup or method, not the same problem with new numbers or a new story:\n")
+		u.WriteString(agent.WrapUntrusted("earlier_questions", "- "+strings.Join(in.SkillStems, "\n- ")))
+		u.WriteByte('\n')
+	}
 	if in.SourceChunks != "" {
 		u.WriteString("Reference source excerpts:\n")
 		u.WriteString(in.SourceChunks)
@@ -858,6 +882,9 @@ func buildGenerationMessages(in generationPromptInput) []ChatMessage {
 	if len(in.Settings.QuestionTypes) > 0 {
 		u.WriteString("HOST SETTINGS (binding, override everything above):\n")
 		fmt.Fprintf(&u, "- Allowed question types: %s. Use ONLY these; any other type is rejected.\n", strings.Join(in.Settings.QuestionTypes, ", "))
+		if in.PreferType != "" {
+			fmt.Fprintf(&u, "- Preferred type this time: %s. Use another allowed type only if this skill cannot be tested well that way.\n", in.PreferType)
+		}
 		switch in.Settings.Difficulty {
 		case question.DifficultyEasy, question.DifficultyMedium, question.DifficultyHard:
 			lo, hi, _ := question.DifficultyBand(in.Settings.Difficulty)
@@ -952,7 +979,7 @@ func verifyChoiceQuestion(
 		return false, "", err
 	}
 
-	sysPrompt := `You are an independent blind answer-key verifier. Solve the multiple-choice question strictly from the prompt and options provided. Output ONLY valid JSON: {"correct": ["A"]} (or multiple IDs like ["A","C"] when exact_count > 1).`
+	sysPrompt := `You are an independent blind answer-key verifier. Solve the multiple-choice question strictly from the prompt and options provided. Output ONLY valid JSON: {"correct": ["A"]} (or multiple IDs like ["A","C"] when exact_count > 1). Judge every option on its own and list ALL that are right, even when the question asks for one. If no option is exactly right, output {"correct": []}; never pick the closest one.`
 	userPrompt := "Question to solve:\n" + string(blindBytes)
 
 	ctx = usage.With(ctx, usage.Tag{RoomID: roomID, Purpose: usage.PurposeVerify})
@@ -972,12 +999,75 @@ func verifyChoiceQuestion(
 	ver := normalizeIDList(resp.Correct)
 	gen := normalizeIDList(q.Correct)
 	if len(ver) == 0 {
-		return false, "verifier returned empty correct list", nil
+		return false, "blind verifier found no correct option; redo the derivation and make sure the right answer is among the options", nil
 	}
 	if !slices.Equal(gen, ver) {
 		return false, fmt.Sprintf("blind verifier disagreed: verifier chose %v while candidate had %v; ensure options are unambiguous and answer key is accurate", ver, gen), nil
 	}
 	return true, "", nil
+}
+
+type questionVerifier func(context.Context, *Client, string, ModelConfig, *question.QuestionPayload) (bool, string, error)
+
+// verifierFor returns the blind check for a question type, or nil when there is none.
+func verifierFor(qType string) questionVerifier {
+	switch qType {
+	case "single", "multiple":
+		return verifyChoiceQuestion
+	case "numeric":
+		return verifyNumericQuestion
+	}
+	return nil
+}
+
+// verifyNumericQuestion solves a numeric question without seeing its key and accepts the key only
+// if the solver's value would be graded correct. answer.expr cannot catch a wrong key: it repeats
+// the generator's own reasoning, so a slip in the derivation passes it.
+func verifyNumericQuestion(
+	ctx context.Context,
+	client *Client,
+	roomID string,
+	cfg ModelConfig,
+	q *question.QuestionPayload,
+) (bool, string, error) {
+	if q == nil || q.Answer == nil {
+		return false, "numeric question has no answer", nil
+	}
+	blind := struct {
+		Title  string           `json:"title"`
+		Prompt string           `json:"prompt"`
+		Visual *question.Visual `json:"visual,omitempty"`
+		Unit   string           `json:"unit,omitempty"`
+	}{q.Title, q.Prompt, q.Visual, q.Answer.Unit}
+	blindBytes, err := json.Marshal(blind)
+	if err != nil {
+		return false, "", err
+	}
+
+	ctx = usage.With(ctx, usage.Tag{RoomID: roomID, Purpose: usage.PurposeVerify})
+	raw, _, err := client.ChatCompletionJSON(ctx, roomID, cfg, []ChatMessage{
+		{Role: "system", Content: `You are an independent blind answer-key verifier. Solve the numeric question strictly from the prompt provided. Output ONLY valid JSON: {"value": 0.6761}, a plain number in the given unit with at least 6 significant digits unless it is exact. If the prompt leaves out something needed for one unique answer, output {"value": null}.`},
+		{Role: "user", Content: "Question to solve:\n" + string(blindBytes)},
+	}, 0.2, 400)
+	if err != nil {
+		return false, "", err
+	}
+	var resp struct {
+		Value *float64 `json:"value"`
+	}
+	if err := json.Unmarshal(raw, &resp); err != nil {
+		return false, fmt.Sprintf("verifier returned invalid JSON: %v", err), nil
+	}
+	if resp.Value == nil {
+		return false, "blind verifier found no unique answer; state every value and assumption the answer depends on", nil
+	}
+	tol := math.Max(q.Answer.Tolerance, 1e-6*math.Abs(q.Answer.Value))
+	for _, key := range append([]float64{q.Answer.Value}, q.Answer.AcceptedValues...) {
+		if math.Abs(*resp.Value-key) <= tol+1e-9 {
+			return true, "", nil
+		}
+	}
+	return false, fmt.Sprintf("blind verifier disagreed: it solved the question as %g while the key is %g; redo the derivation step by step and make sure the prompt has one unique answer", *resp.Value, q.Answer.Value), nil
 }
 
 func normalizeIDList(ids []string) []string {

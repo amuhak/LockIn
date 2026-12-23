@@ -23,7 +23,7 @@ func TestGeneratedQuestionPersistsSourceLinks(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	srv := httptest.NewServer(agreeingSolver(func(w http.ResponseWriter, r *http.Request) {
 		q, _ := json.Marshal(map[string]any{
 			"title": "Product of six and seven", "skill": "math", "difficulty": 2, "type": "numeric", "timer_sec": 60,
 			"prompt":      "Compute 6*7.",

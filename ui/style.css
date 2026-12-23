@@ -548,6 +548,23 @@ code, pre {
   white-space: pre;
 }
 
+.rams-code {
+  margin: 8px 0;
+  padding: 10px 12px;
+  background: var(--bg-recess);
+  border: 1px solid var(--rule);
+  font-family: var(--font-mono);
+  font-size: 12.5px;
+  line-height: 1.5;
+  color: var(--fg);
+  overflow-x: auto;
+  white-space: pre;
+}
+
+.rams-opt-text .rams-code {
+  margin: 0;
+}
+
 .rams-fig-caption {
   margin-top: 10px;
   padding-top: 8px;
@@ -2564,6 +2581,11 @@ a:focus-visible,
 
 .rams-opt-who.rams-rank-flag {
   font-weight: 600;
+}
+
+/* Page and panel scrollbars follow the theme instead of the browser's bright default. */
+html {
+  scrollbar-color: var(--fg-mute) var(--bg-recess);
 }
 
 /* Horizontal scrollbar under wide KaTeX output: themed, not the browser's bright default (#64) */

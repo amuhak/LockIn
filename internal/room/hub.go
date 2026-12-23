@@ -1013,11 +1013,11 @@ func (h *Hub) TargetRecommendation() mastery.TargetRecommendation {
 
 // NextTarget returns the next target together with its learner profile (error log and active
 // misconceptions of the targeted learner(s)), both computed from one consistent snapshot.
-func (h *Hub) NextTarget() (mastery.TargetRecommendation, *profile.LearnerProfile) {
+func (h *Hub) NextTarget(avoid ...string) (mastery.TargetRecommendation, *profile.LearnerProfile) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	mRows, _ := h.db.ListRoomMastery(h.cfg.RoomID)
-	rec := h.selectTargetLocked(mRows)
+	rec := h.selectTargetLocked(mRows, avoid...)
 	return rec, h.learnerProfileLocked(rec, mRows)
 }
 
@@ -3568,10 +3568,10 @@ func (h *Hub) activeUserIDsLocked() []string {
 // selectTargetLocked applies the room's targeting policy. shared_then_rotate also sees each
 // learner's active misconception counts and rotates on the number of questions generated so far
 // (not on revealed turns) so back-to-back generations for the buffer aim at different players.
-func (h *Hub) selectTargetLocked(masteryRows []db.MasteryRow) mastery.TargetRecommendation {
+func (h *Hub) selectTargetLocked(masteryRows []db.MasteryRow, avoid ...string) mastery.TargetRecommendation {
 	skills, _ := h.db.ListRoomSkills(h.cfg.RoomID)
 	active := h.activeUserIDsLocked()
-	var opts mastery.Options
+	opts := mastery.Options{Avoid: avoid}
 	opts.RecentSkills, _ = h.db.RecentQuestionSkills(h.cfg.RoomID, 3)
 	opts.AskedCounts, _ = h.db.CountQuestionsBySkill(h.cfg.RoomID)
 	turn := h.turnCounter

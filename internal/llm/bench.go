@@ -136,8 +136,8 @@ func RunBenchWithClient(ctx context.Context, client *Client, cfg ModelConfig, tu
 			report.VisualCounts[norm.Payload.Visual.Type]++
 		}
 
-		if norm.QType == "single" || norm.QType == "multiple" {
-			verified, hint, vErr := verifyChoiceQuestion(ctx, client, "bench", cfg, norm.Payload)
+		if verify := verifierFor(norm.QType); verify != nil {
+			verified, hint, vErr := verify(ctx, client, "bench", cfg, norm.Payload)
 			totalTurnDuration += time.Since(turnStart)
 			if vErr != nil {
 				report.LLMErrors++

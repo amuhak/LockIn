@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -337,7 +338,7 @@ func TestUsageRecordingFailureNeverFailsTheCall(t *testing.T) {
 }
 
 func TestUsageEngineWritesRowsToDB(t *testing.T) {
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	srv := httptest.NewServer(agreeingSolver(func(w http.ResponseWriter, r *http.Request) {
 		decodeChatRequest(t, r)
 		_, _ = w.Write(replyUsage(numericQuestionJSON(), 100, 10))
 	}))
@@ -349,7 +350,7 @@ func TestUsageEngineWritesRowsToDB(t *testing.T) {
 	joinOnlinePlayer(t, h, "Alice")
 	waitUntil(t, 4*time.Second, "usage rows in the DB", func() bool {
 		st, err := database.GetAdminStats()
-		return err == nil && len(st.Totals) == 1 && st.Totals[0].Purpose == "generate" && st.Totals[0].PromptTokens >= 100
+		return err == nil && len(st.Totals) > 0 && slices.ContainsFunc(st.Totals, func(u db.PurposeTokens) bool { return u.Purpose == "generate" && u.PromptTokens >= 100 })
 	})
 	st, _ := database.GetAdminStats()
 	if len(st.Rooms) != 1 || st.Rooms[0].RoomID != "default" || st.Rooms[0].PromptTokens < 100 {

@@ -1453,6 +1453,31 @@ func (d *DB) ListRecentDedupInfo(roomID string, limit int) ([]DedupInfo, error) 
 	return out, nil
 }
 
+// ListRecentSkillPrompts returns the prompts of the room's latest questions on skill, newest first,
+// leaving out replays.
+func (d *DB) ListRecentSkillPrompts(roomID, skill string, limit int) ([]string, error) {
+	rows, err := d.sql.Query(`
+		SELECT COALESCE(json_extract(payload_json, '$.prompt'), title)
+		FROM questions
+		WHERE room_id = ? AND skill_key = ? AND is_spaced_replay = 0
+		ORDER BY id DESC
+		LIMIT ?`, roomID, skill, limit,
+	)
+	if err != nil {
+		return nil, fmt.Errorf("db.ListRecentSkillPrompts: %w", err)
+	}
+	defer rows.Close()
+	var out []string
+	for rows.Next() {
+		var p string
+		if err := rows.Scan(&p); err != nil {
+			return nil, fmt.Errorf("db.ListRecentSkillPrompts: scan: %w", err)
+		}
+		out = append(out, p)
+	}
+	return out, rows.Err()
+}
+
 // RevealedQuestionScores holds a revealed question alongside each participant's score.
 type RevealedQuestionScores struct {
 	Question QuestionRow

@@ -5,6 +5,7 @@ package mastery
 import (
 	"hash/fnv"
 	"math"
+	"slices"
 	"sort"
 	"strings"
 
@@ -59,6 +60,34 @@ type Options struct {
 	// AskedCounts maps skill key -> questions the room has generated on it. Among skills a learner
 	// has not answered, the least asked goes first, so skipped questions don't recirculate.
 	AskedCounts map[string]int
+	// Avoid lists skills to pass over, longest-avoided first: the brain just failed to write a
+	// usable new question on them, and would likely fail the same way again.
+	Avoid []string
+}
+
+// dropAvoided removes the avoided skills. When that would leave nothing it keeps the one avoided
+// longest, so a small room cycles through its skills instead of sticking to one.
+func dropAvoided(candidates []candidateSkill, avoid []string) []candidateSkill {
+	if len(avoid) == 0 {
+		return candidates
+	}
+	out := make([]candidateSkill, 0, len(candidates))
+	for _, c := range candidates {
+		if !slices.Contains(avoid, c.key) {
+			out = append(out, c)
+		}
+	}
+	if len(out) > 0 {
+		return out
+	}
+	for _, key := range avoid {
+		for _, c := range candidates {
+			if c.key == key {
+				return []candidateSkill{c}
+			}
+		}
+	}
+	return candidates
 }
 
 // maxSkillRest is the most questions a skill sits out after being asked.
@@ -144,7 +173,7 @@ func SelectTargetWith(
 		}
 	}
 
-	candidates = restRecentSkills(candidates, opts.RecentSkills)
+	candidates = restRecentSkills(dropAvoided(candidates, opts.Avoid), opts.RecentSkills)
 
 	userSet, states := indexMasteryStates(mastery)
 	users := normalizeUsers(activeUserIDs, userSet)

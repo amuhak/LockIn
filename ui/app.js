@@ -699,8 +699,22 @@
   }
 
   function formatPlainText(segment) {
-    return escapeHtml(segment).replace(/\r?\n/g, '<br>');
+    // Keep each line's indentation, which HTML would collapse.
+    return escapeHtml(segment)
+      .replace(/(^|\n)([ \t]+)(?=\S)/g, (_, nl, ws) => nl + '\u00a0'.repeat(ws.replace(/\t/g, '    ').length))
+      .replace(/\r?\n/g, '<br>');
   }
+
+  // BEGIN CODE BLOCKS
+  // Models often write whole code snippets as answer options without a ``` fence. One indented
+  // line in any option marks the set as code, so all its multi-line options are shown alike.
+  function fenceCodeTexts(texts) {
+    const list = texts.map((t) => String(t || ''));
+    const isBare = (t) => /\n/.test(t) && !/```|\$/.test(t);
+    if (!list.some((t) => isBare(t) && /\n[ \t]{2,}\S/.test(t))) return list;
+    return list.map((t) => (isBare(t) ? '```\n' + t + '\n```' : t));
+  }
+  // END CODE BLOCKS
 
   // Display math cannot wrap: shrink it to fit a narrow scope (floor 75% so it stays
   // readable; below that it scrolls sideways and a visible hint says so).
@@ -722,6 +736,16 @@
   window.addEventListener('resize', () => {
     document.querySelectorAll('.rams-latex-scope').forEach(fitLatexScope);
   });
+
+  // BEGIN LATEX FIGURE
+  // KaTeX takes bare TeX, but models often wrap a figure's content in $$, \[ \] or $.
+  function bareLatex(content) {
+    const s = String(content || '').trim();
+    const m = /^\$\$([\s\S]+)\$\$$/.exec(s) || /^\\\[([\s\S]+)\\\]$/.exec(s) || /^\\\(([\s\S]+)\\\)$/.exec(s) || /^\$([\s\S]+)\$$/.exec(s);
+    // An inner $ means several formulas or mixed text: leave that alone.
+    return m && !/(^|[^\\])\$/.test(m[1]) ? m[1].trim() : s;
+  }
+  // END LATEX FIGURE
 
   function renderMathSnippet(expr, displayMode) {
     if (window.katex && typeof window.katex.renderToString === 'function') {
@@ -752,7 +776,8 @@
     // Inline $...$ follows Pandoc's rule so prices stay text ("$6 each ... for $1"): the opening $
     // is followed by a non-space, the closing $ is preceded by a non-space and not followed by a
     // digit. \$ is a literal dollar sign.
-    const pattern = /\\(\$)|\$\$([\s\S]+?)\$\$|\$(?=\S)([^\n$]*?\S)\$(?!\d)|`([^`\n]+?)`|\*\*([^\n*]+?)\*\*/g;
+    // A ``` fence comes first so nothing inside it is read as math or bold.
+    const pattern = /(?:\r?\n)?```[\w+#.-]*[ \t]*\r?\n([\s\S]*?)\r?\n?[ \t]*```(?:[ \t]*\r?\n)?|\\(\$)|\$\$([\s\S]+?)\$\$|\$(?=\S)([^\n$]*?\S)\$(?!\d)|`([^`\n]+?)`|\*\*([^\n*]+?)\*\*/g;
     let out = '';
     let lastIndex = 0;
     let match;
@@ -762,15 +787,17 @@
         out += formatPlainText(raw.slice(lastIndex, match.index));
       }
       if (match[1] !== undefined) {
-        out += '$';
+        out += '<pre class="rams-code">' + escapeHtml(match[1]) + '</pre>';
       } else if (match[2] !== undefined) {
-        out += renderMathSnippet(match[2], true);
+        out += '$';
       } else if (match[3] !== undefined) {
-        out += renderMathSnippet(match[3], false);
+        out += renderMathSnippet(match[3], true);
       } else if (match[4] !== undefined) {
-        out += '<code>' + escapeHtml(match[4]) + '</code>';
+        out += renderMathSnippet(match[4], false);
       } else if (match[5] !== undefined) {
-        out += '<strong>' + escapeHtml(match[5]) + '</strong>';
+        out += '<code>' + escapeHtml(match[5]) + '</code>';
+      } else if (match[6] !== undefined) {
+        out += '<strong>' + escapeHtml(match[6]) + '</strong>';
       }
       lastIndex = pattern.lastIndex;
     }
@@ -1121,7 +1148,7 @@
       div.className = 'rams-latex-scope';
       if (window.katex && typeof window.katex.render === 'function') {
         try {
-          window.katex.render(content, div, {
+          window.katex.render(bareLatex(content), div, {
             displayMode: true,
             throwOnError: false,
             trust: false
@@ -1263,6 +1290,7 @@
     });
     if (!agentUi && dom.panelAgent && !dom.panelAgent.hidden) closeAllPanels();
     dom.sourcesUploadWrap.hidden = !upload;
+    document.getElementById('btn-rail-open-sources').textContent = upload ? 'OPEN SOURCES / UPLOAD' : 'OPEN SOURCES';
     dom.sourcesGuestNote.hidden = upload;
     const me = getMe();
     dom.sourcesGuestNote.textContent = me && String(me.role || '').toLowerCase() === 'guest'
@@ -2138,6 +2166,7 @@
     }
 
     container.textContent = '';
+    const optTexts = fenceCodeTexts(options.map((o) => o.text));
     options.forEach((opt, idx) => {
       const key = String(opt.id || opt.key || String.fromCharCode(65 + idx));
       const btn = document.createElement('button');
@@ -2166,7 +2195,7 @@
       textCol.className = 'rams-opt-text';
 
       const bodySpan = document.createElement('span');
-      renderMathAndText(bodySpan, opt.text || '');
+      renderMathAndText(bodySpan, optTexts[idx]);
       textCol.appendChild(bodySpan);
 
       if (isRevealed) {
