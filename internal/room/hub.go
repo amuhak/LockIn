@@ -164,6 +164,7 @@ type HistoryItem struct {
 	Skill          string   `json:"skill"`
 	Type           string   `json:"type"`
 	IsSpacedReplay bool     `json:"is_spaced_replay"`
+	Cancelled      bool     `json:"cancelled,omitempty"` // key was wrong, counts for nothing
 	MyScore        *float64 `json:"my_score,omitempty"`
 }
 
@@ -3796,6 +3797,7 @@ func (h *Hub) ensureDBCacheLocked() {
 			Skill:          entry.Question.SkillKey,
 			Type:           entry.Question.QType,
 			IsSpacedReplay: entry.Question.IsSpacedReplay,
+			Cancelled:      payloadCancelled(entry.Question.PayloadJSON),
 		})
 	}
 
@@ -4147,6 +4149,7 @@ func (h *Hub) buildHistoryLocked(userID string, limit int) []HistoryItem {
 				Skill:          entry.Question.SkillKey,
 				Type:           entry.Question.QType,
 				IsSpacedReplay: entry.Question.IsSpacedReplay,
+				Cancelled:      payloadCancelled(entry.Question.PayloadJSON),
 				MyScore:        myScore,
 			})
 		}
