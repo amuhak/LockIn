@@ -5294,7 +5294,7 @@
     const login = async (mergeGuest) => {
       if (mergeGuest === null && app.globalMeta && app.globalMeta.guest) {
         $('login-guest-ask').hidden = false;
-        $('btn-merge-yes').focus();
+        $('login-guest-ask').focus(); // not YES: a second Enter must not merge
         return;
       }
       $('login-guest-ask').hidden = true;
