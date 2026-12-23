@@ -918,6 +918,53 @@ func (d *DB) FindUserByNameInRoom(roomID, displayName string) (*User, error) {
 	return u, nil
 }
 
+// nameTakenElsewhere reports whether another member of any room userID belongs to already uses
+// displayName (case-insensitive). A user has one name everywhere, so a rename must fit them all.
+func nameTakenElsewhere(tx *sql.Tx, userID, displayName string) (bool, error) {
+	var n int
+	err := tx.QueryRow(`
+		SELECT COUNT(*)
+		FROM room_members mine
+		JOIN room_members other ON other.room_id = mine.room_id AND other.user_id <> mine.user_id
+		JOIN users u ON u.id = other.user_id
+		WHERE mine.user_id = ? AND TRIM(u.display_name) = ? COLLATE NOCASE`,
+		userID, displayName,
+	).Scan(&n)
+	return n > 0, err
+}
+
+// RenameGuest changes a guest's display name in every room they joined. Returns ErrConflict if
+// someone else in one of those rooms has that name, sql.ErrNoRows if userID is not a guest.
+func (d *DB) RenameGuest(userID, displayName string) error {
+	displayName = strings.TrimSpace(displayName)
+	if displayName == "" {
+		return errors.New("db.RenameGuest: display name must not be empty")
+	}
+	err := d.withTx(func(tx *sql.Tx) error {
+		taken, err := nameTakenElsewhere(tx, userID, displayName)
+		if err != nil {
+			return err
+		}
+		if taken {
+			return ErrConflict
+		}
+		res, err := tx.Exec(`UPDATE users SET display_name = ? WHERE id = ? AND is_guest = 1`, displayName, userID)
+		if err != nil {
+			return err
+		}
+		if n, err := res.RowsAffected(); err != nil {
+			return err
+		} else if n == 0 {
+			return sql.ErrNoRows
+		}
+		return nil
+	})
+	if err != nil {
+		return fmt.Errorf("db.RenameGuest: %w", err)
+	}
+	return nil
+}
+
 // CreateSession stores a hashed device or auth session token (full, unscoped).
 func (d *DB) CreateSession(tokenHash, userID string, expiresAt int64) error {
 	return d.CreateScopedSession(tokenHash, userID, "", expiresAt)

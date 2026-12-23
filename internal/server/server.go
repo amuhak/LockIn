@@ -669,17 +669,20 @@ func (s *Server) handleAgentMD(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleGlobalMeta(w http.ResponseWriter, r *http.Request) {
-	var uDTO *userDTO
+	var uDTO, guestDTO *userDTO
 	if user, _, err := s.auth.AuthenticateRequest(r); err == nil && user != nil {
 		// In hosted mode, guest device cookies do not represent signed-in dashboard accounts.
 		if !s.opts.Hosted || !user.IsGuest {
 			uDTO = toUserDTO(user)
+		} else {
+			guestDTO = toUserDTO(user)
 		}
 	}
 	writeJSON(w, r, http.StatusOK, map[string]any{
 		"hosted":           s.opts.Hosted,
 		"invite_required":  s.opts.InviteCode != "",
 		"user":             uDTO,
+		"guest":            guestDTO,
 		"has_fallback_llm": s.hasFallbackLLM(),
 		"is_admin":         s.adminEnabled() && s.requestIsAdmin(r),
 	})
@@ -1437,7 +1440,16 @@ func (s *Server) handleJoin(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	userView, err := hub.JoinWithRole(req.DisplayName, joinRole, s.isTrustedLocalOperator(r))
+	// A guest from another room keeps one identity (and cookie) everywhere: a fresh one here
+	// would orphan the progress behind the cookie it replaces.
+	sameGuest := s.opts.Hosted && cookieUser != nil && cookieUser.IsGuest
+	var userView *room.UserView
+	var err error
+	if sameGuest {
+		userView, err = hub.JoinGuest(cookieUser, req.DisplayName)
+	} else {
+		userView, err = hub.JoinWithRole(req.DisplayName, joinRole, s.isTrustedLocalOperator(r))
+	}
 	if err != nil {
 		status := http.StatusInternalServerError
 		switch {
@@ -1450,7 +1462,11 @@ func (s *Server) handleJoin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if err := s.auth.IssueDeviceCookie(w, r, userView.ID, deviceSessionTTL); err != nil {
+	if sameGuest {
+		if s.mgr != nil && userView.DisplayName != cookieUser.DisplayName {
+			s.mgr.RenamePlayer(userView.ID, userView.DisplayName)
+		}
+	} else if err := s.auth.IssueDeviceCookie(w, r, userView.ID, deviceSessionTTL); err != nil {
 		writeErrorJSON(w, r, http.StatusInternalServerError, err.Error())
 		return
 	}
