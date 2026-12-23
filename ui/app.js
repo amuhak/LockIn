@@ -1285,6 +1285,10 @@
     }).join(' ');
   }
 
+  function cancelText(q) {
+    return 'CANCELLED // ' + (q.contested ? 'THE KEY IS DISPUTED' : 'THE KEY WAS WRONG');
+  }
+
   function plainText(str, max) {
     const t = String(str || '').replace(/[`*_$\\]/g, '').replace(/\s+/g, ' ').trim();
     const lim = max || 60;
@@ -2469,7 +2473,7 @@
     if (q.cancelled) {
       verdictClass = 'warn';
       ledClass = 'led warn';
-      verdictText = 'CANCELLED // THE KEY WAS WRONG, SO THIS DOES NOT COUNT';
+      verdictText = cancelText(q) + ', SO THIS DOES NOT COUNT';
     } else if (Array.isArray(subs) && subs.length > 0) {
       const summary = subs
         .map((s) => {
@@ -2515,7 +2519,7 @@
       answerLine = 'SAMPLE ANSWER: ' + q.sample_answer;
     }
 
-    if (q.cancelled) answerLine = answerLine.replace(/^CANONICAL/, 'WRONG');
+    if (q.cancelled) answerLine = answerLine.replace(/^CANONICAL/, q.contested ? 'DISPUTED' : 'WRONG');
     dom.btnDisputeKey.hidden = Boolean(q.cancelled);
 
     const convNote = q.answer && q.answer.convention_note ? String(q.answer.convention_note) : '';
@@ -4340,7 +4344,7 @@
       dom.historyPanelTitle.textContent = 'SESSION HISTORY // ' + label;
       dom.histDetailKicker.textContent = label + (q.skill ? (' · ' + humanizeSkill(q).toUpperCase()) : '');
       const sc = data.my_score !== undefined ? data.my_score : q.my_score;
-      dom.histDetailScore.textContent = q.cancelled ? 'CANCELLED // THE KEY WAS WRONG' : sc !== undefined && sc !== null ? ('YOUR SCORE: ' + formatScore(sc)) : '';
+      dom.histDetailScore.textContent = q.cancelled ? cancelText(q) : sc !== undefined && sc !== null ? ('YOUR SCORE: ' + formatScore(sc)) : '';
       dom.histDetailTitle.textContent = q.title || 'Archived Question';
       renderMathAndText(dom.histDetailPrompt, q.prompt || '');
 

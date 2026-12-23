@@ -8,11 +8,11 @@ import (
 )
 
 // CancelQuestion marks a revealed question and every revealed replay of it as cancelled because
-// its answer key is wrong: scores are cleared, mastery is rebuilt without them, notes diagnosed
+// its answer key is wrong or, when contested, because reviewers disagree about it: scores are cleared, mastery is rebuilt without them, notes diagnosed
 // from it are withdrawn, and it is never reviewed again. The original payloads stay in
 // question_revisions. It returns the users whose results changed, or nothing when the question was
 // already cancelled.
-func (d *DB) CancelQuestion(roomID string, questionID int64, reason, approvedBy string) ([]string, error) {
+func (d *DB) CancelQuestion(roomID string, questionID int64, contested bool, reason, approvedBy string) ([]string, error) {
 	now := time.Now().Unix()
 	var users []string
 	err := d.withTx(func(tx *sql.Tx) error {
@@ -60,7 +60,8 @@ func (d *DB) CancelQuestion(roomID string, questionID int64, reason, approvedBy 
 				continue
 			}
 			var patched string
-			if err := tx.QueryRow(`SELECT json_set(?, '$.cancelled', json('true'))`, c.payload).Scan(&patched); err != nil {
+			if err := tx.QueryRow(`SELECT CASE WHEN ?2 THEN json_set(?1, '$.cancelled', json('true'), '$.contested', json('true'))
+				ELSE json_set(?1, '$.cancelled', json('true')) END`, c.payload, contested).Scan(&patched); err != nil {
 				return err
 			}
 			if _, err := tx.Exec(`INSERT INTO question_revisions (question_id, original_payload_json, patched_payload_json, reason, approved_by, created_at)

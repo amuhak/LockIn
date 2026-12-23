@@ -155,8 +155,10 @@ func (e *Engine) codeReviewKey(ctx context.Context, cfg EngineConfig, roomID str
 	return keys[len(keys)-1][1] == "wrong", truncateChars(strings.TrimSpace(why), 500)
 }
 
-// settleDispute cancels a question for everyone when the referee confirms the tutor's finding that
-// its key is wrong, and says so in the thread either way.
+// settleDispute has the key of a question checked after the tutor found it wrong. The question is
+// cancelled for everyone either way: as wrong when a reviewer agrees with the tutor, as contested
+// when none does. A learner who only insists gets nowhere, since the tutor must find the key wrong
+// first. When the check cannot run the question still counts.
 func (e *Engine) settleDispute(ctx context.Context, h *room.Hub, cfg EngineConfig, roomID string, qID int64, q *question.QuestionPayload) {
 	wrong, why, err := refereeKey(ctx, e.client, roomID, pickVerifierOrLLM(cfg), q)
 	if !wrong {
@@ -174,6 +176,8 @@ func (e *Engine) settleDispute(ctx context.Context, h *room.Hub, cfg EngineConfi
 			log.Printf("lockin: room %s: cancelling question %d failed: %v", roomID, qID, err)
 		}
 	default:
-		h.PostSystemNote(qID, "The independent key check disagrees with the tutor, so the question still counts. "+why)
+		if err := h.ContestQuestion(qID, "The check says: "+why, "verifier"); err != nil {
+			log.Printf("lockin: room %s: voiding contested question %d failed: %v", roomID, qID, err)
+		}
 	}
 }

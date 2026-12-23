@@ -90,13 +90,14 @@ func dropAvoided(candidates []candidateSkill, avoid []string) []candidateSkill {
 	return candidates
 }
 
-// maxSkillRest is the most questions a skill sits out after being asked.
-const maxSkillRest = 3
+// MaxSkillRest is the most questions a skill sits out after being asked. At 3, a play-test room
+// with 84 skills covered 22 in 41 questions, with near copies of the same few after every miss.
+const MaxSkillRest = 10
 
 // restRecentSkills drops the most recently asked skills from candidates. Rooms with few skills
 // rest fewer (none below three), so targeting still has a real choice.
 func restRecentSkills(candidates []candidateSkill, recent []string) []candidateSkill {
-	n := min(maxSkillRest, (len(candidates)-1)/2, len(recent))
+	n := min(MaxSkillRest, (len(candidates)-1)/2, len(recent))
 	if n <= 0 {
 		return candidates
 	}
