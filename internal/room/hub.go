@@ -3575,7 +3575,7 @@ func (h *Hub) selectTargetLocked(masteryRows []db.MasteryRow, avoid ...string) m
 	skills, _ := h.db.ListRoomSkills(h.cfg.RoomID)
 	active := h.activeUserIDsLocked()
 	opts := mastery.Options{Avoid: avoid}
-	opts.RecentSkills, _ = h.db.RecentQuestionSkills(h.cfg.RoomID, 3)
+	opts.RecentSkills, _ = h.db.RecentQuestionSkills(h.cfg.RoomID, mastery.MaxSkillRest)
 	opts.AskedCounts, _ = h.db.CountQuestionsBySkill(h.cfg.RoomID)
 	turn := h.turnCounter
 	if strings.TrimSpace(h.room.TargetPolicy) == mastery.PolicySharedThenRotate {

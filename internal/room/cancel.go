@@ -12,6 +12,16 @@ import (
 // CancelQuestion voids a revealed question for everyone because its answer key is wrong: no score,
 // no weak spot, no replay. why is shown in the question's thread. Cancelling twice does nothing.
 func (h *Hub) CancelQuestion(qID int64, why, approvedBy string) error {
+	return h.cancelQuestion(qID, false, "The answer key was wrong", why, approvedBy)
+}
+
+// ContestQuestion voids a revealed question like CancelQuestion, for a key the reviewers disagree
+// about: nobody should win or lose points on it.
+func (h *Hub) ContestQuestion(qID int64, why, approvedBy string) error {
+	return h.cancelQuestion(qID, true, "The tutor and the independent check disagree about the answer key", why, approvedBy)
+}
+
+func (h *Hub) cancelQuestion(qID int64, contested bool, cause, why, approvedBy string) error {
 	h.mu.Lock()
 	row, err := h.db.GetQuestion(qID)
 	if err != nil || row.RoomID != h.cfg.RoomID {
@@ -26,7 +36,7 @@ func (h *Hub) CancelQuestion(qID int64, why, approvedBy string) error {
 		h.mu.Unlock()
 		return nil
 	}
-	users, err := h.db.CancelQuestion(h.cfg.RoomID, qID, "Cancelled: "+why, approvedBy)
+	users, err := h.db.CancelQuestion(h.cfg.RoomID, qID, contested, "Cancelled: "+why, approvedBy)
 	if err != nil {
 		h.mu.Unlock()
 		return err
@@ -42,7 +52,7 @@ func (h *Hub) CancelQuestion(qID int64, why, approvedBy string) error {
 	if len(users) > 0 {
 		h.bumpNotesRevLocked(users...)
 	}
-	msgs := h.systemNoteLocked(qID, "**Question cancelled for everyone.** The answer key was wrong, so it no longer counts towards scores, weak spots or reviews. "+why)
+	msgs := h.systemNoteLocked(qID, "**Question cancelled for everyone.** "+cause+", so it no longer counts towards scores, weak spots or reviews. "+why)
 	h.notifyWaitersLocked() // the buffer may have lost a queued replay
 	h.mu.Unlock()
 	deliverSSE(msgs)

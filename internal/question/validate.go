@@ -135,7 +135,7 @@ func validateAndNormalizeInternal(raw []byte, recent []DedupRecord, rng *rand.Ra
 	}
 
 	normalizeStrings(&q)
-	q.Cancelled = false
+	q.Cancelled, q.Contested = false, false
 
 	var errs []ValidationError
 	if q.Title == "" {

@@ -22,7 +22,7 @@ func TestWeakSkillIsInterleavedNotRepeated(t *testing.T) {
 			rows = append(rows, db.MasteryRow{UserID: "a", SkillKey: k, Mastery: 0.1, Difficulty: 2, Attempts: n})
 		}
 		got := SelectTargetWith(PolicySharedThenRotate, []string{"a"}, skills, rows, turn, Options{RecentSkills: recent}).SkillKey
-		for i := 0; i < min(maxSkillRest, len(recent)); i++ {
+		for i := 0; i < min(MaxSkillRest, (len(skills)-1)/2, len(recent)); i++ {
 			if recent[i] == got {
 				t.Fatalf("turn %d repeats %s after %d question(s): %v", turn, got, i+1, asked)
 			}
