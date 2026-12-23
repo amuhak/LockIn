@@ -306,7 +306,32 @@ type userSkillKey struct {
 	skillKey string
 }
 
+// startLevelRows is how many of a learner's latest topics decide where a new topic starts.
+const startLevelRows = 4
+
+// startLevel is the difficulty a topic new to a learner starts at: the average level their latest
+// topics ended at, one higher where the last answer was right. In a room with 100 topics a fixed
+// start would ask nearly every question at that level, whoever is playing.
+func startLevel(rows []db.MasteryRow) int {
+	if len(rows) == 0 {
+		return defaultDifficulty
+	}
+	sort.SliceStable(rows, func(i, j int) bool { return rows[i].UpdatedAt > rows[j].UpdatedAt })
+	rows = rows[:min(len(rows), startLevelRows)]
+	sum := 0
+	for _, r := range rows {
+		sum += clampDifficulty(r.Difficulty)
+		if r.ConsecHigh > 0 {
+			sum++
+		}
+	}
+	return clampDifficulty(int(math.Round(float64(sum) / float64(len(rows)))))
+}
+
+// indexMasteryStates indexes the rows by learner and skill. The entry with an empty skill key holds
+// the learner's state for skills they have not tried.
 func indexMasteryStates(mastery []db.MasteryRow) (map[string]struct{}, map[userSkillKey]userSkillState) {
+	tried := make(map[string][]db.MasteryRow)
 	userSet := make(map[string]struct{})
 	states := make(map[userSkillKey]userSkillState, len(mastery))
 	for _, m := range mastery {
@@ -321,6 +346,12 @@ func indexMasteryStates(mastery []db.MasteryRow) (map[string]struct{}, map[userS
 			difficulty: clampDifficulty(m.Difficulty),
 			attempts:   m.Attempts,
 		}
+		if m.Attempts > 0 {
+			tried[uid] = append(tried[uid], m)
+		}
+	}
+	for uid, rows := range tried {
+		states[userSkillKey{userID: uid}] = userSkillState{mastery: defaultMastery, difficulty: startLevel(rows)}
 	}
 	return userSet, states
 }
@@ -350,6 +381,9 @@ func normalizeUsers(activeUserIDs []string, fallbackSet map[string]struct{}) []s
 
 func lookupState(states map[userSkillKey]userSkillState, userID, skillKey string) userSkillState {
 	if st, ok := states[userSkillKey{userID: userID, skillKey: skillKey}]; ok {
+		return st
+	}
+	if st, ok := states[userSkillKey{userID: userID}]; ok {
 		return st
 	}
 	return userSkillState{

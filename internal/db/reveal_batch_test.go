@@ -109,3 +109,36 @@ func TestApplyRevealGradesIsAtomic(t *testing.T) {
 		t.Fatalf("partial mastery leaked: %+v", rows)
 	}
 }
+
+// The first answer on a skill counts from the level of its question, also when it is replayed.
+func TestFirstAnswerCountsFromTheQuestionsLevel(t *testing.T) {
+	d := openTestDB(t)
+	_, users := seedRevealQuestion(t, d)
+	q, err := d.InsertQuestion(&QuestionInput{
+		RoomID: "r1", SkillKey: "tries", Difficulty: 4, QType: "numeric", Title: "Hard", PayloadJSON: `{"answer":1}`, DedupSignature: "Hard",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := d.ApplyRevealGrades("r1", "tries", q, []RevealGrade{
+		{UserID: users[0], AnswerJSON: `{}`, Score: 1}, {UserID: users[1], AnswerJSON: `{}`, Score: 0},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	check := func(when string) {
+		t.Helper()
+		for i, want := range []int{4, 3} {
+			var got int
+			if err := d.SQL().QueryRow(`SELECT difficulty FROM user_skill_mastery WHERE user_id = ? AND skill_key = 'tries'`, users[i]).Scan(&got); err != nil || got != want {
+				t.Fatalf("%s: player %d is at level %d (%v), want %d", when, i, got, err, want)
+			}
+		}
+	}
+	check("after the reveal")
+	for _, u := range users {
+		if err := d.RebuildUserSkillMastery(u, "r1", "tries"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	check("after a replay")
+}
