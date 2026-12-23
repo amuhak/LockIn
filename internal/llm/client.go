@@ -226,6 +226,8 @@ type Client struct {
 	queue          *FairQueue
 	retryBaseDelay time.Duration
 	usageSink      usage.Sink // nil: usage is not recorded
+
+	noThinkingBudget sync.Map // server URLs that rejected reasoning_budget_tokens
 }
 
 // SetUsageSink makes the client report every HTTP response (retries included) to sink, tagged
@@ -235,9 +237,10 @@ func (c *Client) SetUsageSink(sink usage.Sink) { c.usageSink = sink }
 // thinkingTokensPerSecond is the slowest generation speed the extra request time allows for.
 const thinkingTokensPerSecond = 40
 
-// SetThinkingTokens reserves n extra output tokens per call for models that think before they
-// answer, and extends the request timeout to match. Without it such a model can spend a whole
-// max_tokens budget on hidden reasoning and return empty content. Call before the client is used.
+// SetThinkingTokens lets models that think before they answer spend n tokens per call on it, on
+// top of the call's own limit, and extends the request timeout to match. Servers that support a
+// thinking limit (llama.cpp's reasoning_budget_tokens) end the thinking there and the model still
+// answers; elsewhere one that thinks longer returns nothing. Call before the client is used.
 func (c *Client) SetThinkingTokens(n int) { c.thinkingTokens = max(n, 0) }
 
 // thinkingTime is the extra time a call gets for its thinking tokens.
@@ -291,6 +294,8 @@ type chatCompletionRequest struct {
 	MaxTokens   int           `json:"max_tokens,omitempty"`
 
 	ReasoningEffort string `json:"reasoning_effort,omitempty"`
+	// ReasoningBudget is llama.cpp's limit on thinking tokens alone.
+	ReasoningBudget int `json:"reasoning_budget_tokens,omitempty"`
 }
 
 type chatCompletionResponse struct {
@@ -350,6 +355,9 @@ func (c *Client) ChatCompletion(
 
 		ReasoningEffort: cfg.ReasoningEffort,
 	}
+	if _, rejected := c.noThinkingBudget.Load(endpoint); !rejected && maxTokens > 0 {
+		reqPayload.ReasoningBudget = c.thinkingTokens
+	}
 	bodyBytes, err := json.Marshal(reqPayload)
 	if err != nil {
 		return "", fmt.Errorf("llm: marshal request: %w", err)
@@ -378,6 +386,16 @@ func (c *Client) ChatCompletion(
 		}
 
 		var statusErr *httpStatusError
+		if errors.As(err, &statusErr) && statusErr.statusCode >= 400 && statusErr.statusCode < 500 &&
+			reqPayload.ReasoningBudget > 0 && strings.Contains(statusErr.body, "reasoning_budget_tokens") {
+			// Strict servers such as OpenAI's refuse fields they do not know: go on without it.
+			c.noThinkingBudget.Store(endpoint, true)
+			reqPayload.ReasoningBudget = 0
+			if bodyBytes, err = json.Marshal(reqPayload); err != nil {
+				return "", fmt.Errorf("llm: marshal request: %w", err)
+			}
+			continue
+		}
 		if errors.As(err, &statusErr) && !statusErr.retryable() {
 			return "", err
 		}

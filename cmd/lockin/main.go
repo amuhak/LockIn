@@ -262,7 +262,7 @@ func parseServeConfig(args []string, getenv func(string) string) (*serveConfig, 
 	fsFlags.StringVar(&cfg.VerifierModel, "verifier-model", envStr(getenv, "LOCKIN_VERIFIER_MODEL", ""), "Secondary verifier LLM model name (env: LOCKIN_VERIFIER_MODEL)")
 	fsFlags.IntVar(&cfg.LLMMaxConcurrency, "llm-max-concurrency", defLLMConcurrency, "Max concurrent outbound LLM requests across rooms (env: LOCKIN_LLM_MAX_CONCURRENCY)")
 	fsFlags.StringVar(&cfg.LLMReasoningEffort, "llm-reasoning-effort", envStr(getenv, "LOCKIN_LLM_REASONING_EFFORT", ""), "reasoning_effort sent to the LLM (and to the vision model on the same URL), e.g. low, medium, high; empty sends none (env: LOCKIN_LLM_REASONING_EFFORT)")
-	fsFlags.IntVar(&cfg.LLMThinkingTokens, "llm-thinking-tokens", defLLMThinking, "Extra output tokens (and matching time) per LLM call for models that think before answering; 0 adds none (env: LOCKIN_LLM_THINKING_TOKENS)")
+	fsFlags.IntVar(&cfg.LLMThinkingTokens, "llm-thinking-tokens", defLLMThinking, "Tokens (and matching time) a model may spend on thinking per LLM call, on top of the answer; 0 adds none (env: LOCKIN_LLM_THINKING_TOKENS)")
 	fsFlags.StringVar(&cfg.VisionURL, "vision-url", envStr(getenv, "LOCKIN_VISION_URL", ""), "OpenAI-compatible vision model base URL used to convert images and PDFs to Markdown; defaults to --llm-url (env: LOCKIN_VISION_URL)")
 	fsFlags.StringVar(&cfg.VisionAPIKey, "vision-api-key", envStr(getenv, "LOCKIN_VISION_API_KEY", ""), "Vision model API key; defaults to --llm-api-key (env: LOCKIN_VISION_API_KEY)")
 	fsFlags.StringVar(&cfg.VisionModel, "vision-model", envStr(getenv, "LOCKIN_VISION_MODEL", ""), "Vision model name; defaults to --llm-model (env: LOCKIN_VISION_MODEL)")
