@@ -2411,7 +2411,11 @@
     }
 
     const subs = (q && q.submissions) || (state && state.submissions) || [];
-    if (Array.isArray(subs) && subs.length > 0) {
+    if (q.cancelled) {
+      verdictClass = 'warn';
+      ledClass = 'led warn';
+      verdictText = 'CANCELLED // THE KEY WAS WRONG, SO THIS DOES NOT COUNT';
+    } else if (Array.isArray(subs) && subs.length > 0) {
       const summary = subs
         .map((s) => {
           const name = String(s.display_name || s.name || 'PLAYER').toUpperCase();
@@ -2455,6 +2459,9 @@
     } else if (q.sample_answer) {
       answerLine = 'SAMPLE ANSWER: ' + q.sample_answer;
     }
+
+    if (q.cancelled) answerLine = answerLine.replace(/^CANONICAL/, 'WRONG');
+    dom.btnDisputeKey.hidden = Boolean(q.cancelled);
 
     const convNote = q.answer && q.answer.convention_note ? String(q.answer.convention_note) : '';
     const rubric = Array.isArray(q.rubric) ? q.rubric : [];
@@ -2668,7 +2675,7 @@
           else if (scNum > 0) scoreEl.classList.add('rams-status-warn');
           else scoreEl.classList.add('rams-status-err');
         } else {
-          scoreEl.textContent = '--';
+          scoreEl.textContent = item.cancelled ? 'VOID' : '--';
         }
 
         btn.appendChild(label);
@@ -4208,7 +4215,7 @@
       // An ungraded short answer can still be self-graded from the detail view.
       right.textContent = sc !== null && sc !== undefined
         ? ('SCORE ' + formatScore(sc))
-        : (String(item.type || '') === 'short_answer' ? 'UNGRADED' : 'OPEN');
+        : item.cancelled ? 'CANCELLED' : (String(item.type || '') === 'short_answer' ? 'UNGRADED' : 'OPEN');
 
       btn.appendChild(left);
       btn.appendChild(right);
@@ -4278,7 +4285,7 @@
       dom.historyPanelTitle.textContent = 'SESSION HISTORY // ' + label;
       dom.histDetailKicker.textContent = label + (q.skill ? (' · ' + humanizeSkill(q).toUpperCase()) : '');
       const sc = data.my_score !== undefined ? data.my_score : q.my_score;
-      dom.histDetailScore.textContent = sc !== undefined && sc !== null ? ('YOUR SCORE: ' + formatScore(sc)) : '';
+      dom.histDetailScore.textContent = q.cancelled ? 'CANCELLED // THE KEY WAS WRONG' : sc !== undefined && sc !== null ? ('YOUR SCORE: ' + formatScore(sc)) : '';
       dom.histDetailTitle.textContent = q.title || 'Archived Question';
       renderMathAndText(dom.histDetailPrompt, q.prompt || '');
 

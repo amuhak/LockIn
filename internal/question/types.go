@@ -76,6 +76,9 @@ type QuestionPayload struct {
 	CorrectOrder []string       `json:"correct_order,omitempty"`
 	Explanation  string         `json:"explanation"`
 	SourceRef    string         `json:"source_ref,omitempty"`
+	// Cancelled marks a revealed question whose key turned out to be wrong: it counts for nothing.
+	// Only a cancellation sets it; validation clears it.
+	Cancelled bool `json:"cancelled,omitempty"`
 }
 
 // NumericHint exposes non-secret input formatting hints for numeric questions.
@@ -123,6 +126,7 @@ type RevealedQuestionDTO struct {
 	SampleAnswer string                 `json:"sample_answer,omitempty"`
 	CorrectOrder []string               `json:"correct_order,omitempty"`
 	Explanation  string                 `json:"explanation"`
+	Cancelled    bool                   `json:"cancelled,omitempty"`
 	// BasedOn lists the uploaded passages the question was generated from. Reveal-only; filled by
 	// the room hub (the question package knows nothing of the database).
 	BasedOn []BasedOnRef `json:"based_on,omitempty"`
@@ -178,6 +182,7 @@ func (q *QuestionPayload) ToRevealedDTO(id int64, seqNum int, isSpacedReplay boo
 		PublicQuestionDTO: q.ToPublicDTO(id, seqNum, isSpacedReplay),
 		SampleAnswer:      q.SampleAnswer,
 		Explanation:       q.Explanation,
+		Cancelled:         q.Cancelled,
 	}
 	if len(q.Correct) > 0 {
 		dto.Correct = make([]string, len(q.Correct))
