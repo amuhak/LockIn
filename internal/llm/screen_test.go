@@ -18,8 +18,8 @@ func TestScreenQuestion(t *testing.T) {
 		if req.ReasoningBudget == nil || *req.ReasoningBudget != 0 {
 			t.Error("the quick check must ask for no thinking")
 		}
-		if !strings.Contains(req.Messages[1].Content, "2. Old two") {
-			t.Errorf("earlier questions missing:\n%s", req.Messages[1].Content)
+		if rating := strings.HasPrefix(req.Messages[0].Content, "Rate how hard"); rating == strings.Contains(req.Messages[1].Content, "2. Old two") {
+			t.Errorf("only the comparison should list the earlier questions:\n%s", req.Messages[1].Content)
 		}
 		_, _ = w.Write(openaiReply(reply))
 	}))

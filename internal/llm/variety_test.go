@@ -33,7 +33,7 @@ func agreeingSolver(gen http.HandlerFunc) http.Handler {
 			_, _ = w.Write(openaiReply(`{"why":"checks out","key":"right"}`))
 			return
 		}
-		if strings.Contains(string(body), "Rate how hard a quiz question is") {
+		if strings.Contains(string(body), "Rate how hard a quiz question is") || strings.Contains(string(body), "Compare a new quiz question") {
 			_, _ = w.Write(openaiReply(`{"route":"r","trap":"none","level":2,"repeats":0}`))
 			return
 		}

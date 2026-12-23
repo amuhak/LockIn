@@ -457,7 +457,7 @@ func TestHybridModeVerifierGateAndRetry(t *testing.T) {
 
 	verSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		req := decodeChatRequest(t, r)
-		if strings.HasPrefix(req.Messages[0].Content, "Rate how hard") {
+		if strings.HasPrefix(req.Messages[0].Content, "Rate how hard") || strings.HasPrefix(req.Messages[0].Content, "Compare a new") {
 			_, _ = w.Write(openaiReply(`{"route":"r","trap":"none","level":2,"repeats":0}`))
 			return
 		}
