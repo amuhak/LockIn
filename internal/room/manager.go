@@ -228,6 +228,13 @@ func (m *Manager) PromoteGuest(userID, displayName string) {
 	}
 }
 
+// MergeGuest updates every loaded room after db.MergeGuest, so the guest doesn't linger in it.
+func (m *Manager) MergeGuest(guestID string, account *db.User) {
+	for _, h := range m.loadedHubs() {
+		h.mergeGuest(guestID, account)
+	}
+}
+
 // DeleteRoom closes and removes any active Hub for roomID, fires OnHubClose, and deletes the room from SQLite.
 func (m *Manager) DeleteRoom(roomID string) error {
 	m.mu.Lock()

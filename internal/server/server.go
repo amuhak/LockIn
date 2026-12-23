@@ -773,6 +773,8 @@ func (s *Server) handleAuthLogin(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		Username string `json:"username"`
 		Password string `json:"password"`
+		// MergeGuest moves this device's guest progress into the account being logged in to.
+		MergeGuest bool `json:"merge_guest"`
 	}
 	if err := decodeJSONBody(r, &req, maxAPIBodyBytes); err != nil {
 		writeErrorJSON(w, r, http.StatusBadRequest, err.Error())
@@ -800,13 +802,32 @@ func (s *Server) handleAuthLogin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// Merge before replacing the cookie: if it fails, the guest can still try again.
+	merged := false
+	if req.MergeGuest {
+		if guest, _, gErr := s.auth.AuthenticateRequest(r); gErr == nil && guest != nil && guest.IsGuest {
+			switch mErr := s.db.MergeGuest(guest.ID, u.ID); {
+			case mErr == nil:
+				merged = true
+				if s.mgr != nil {
+					s.mgr.MergeGuest(guest.ID, u)
+				}
+			case errors.Is(mErr, sql.ErrNoRows): // merged by an earlier submit
+			default:
+				writeErrorJSON(w, r, http.StatusInternalServerError, "could not add the guest progress; nothing was changed")
+				return
+			}
+		}
+	}
+
 	if err := s.auth.IssueDeviceCookie(w, r, u.ID, deviceSessionTTL); err != nil {
 		writeErrorJSON(w, r, http.StatusInternalServerError, err.Error())
 		return
 	}
 
 	writeJSON(w, r, http.StatusOK, map[string]any{
-		"user": toUserDTO(u),
+		"user":         toUserDTO(u),
+		"guest_merged": merged,
 	})
 }
 

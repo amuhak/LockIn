@@ -2059,9 +2059,18 @@ func (d *DB) ApplyRevealGrades(roomID, skillKey string, questionID int64, grades
 // in chronological order from initial EMA/hysteresis defaults and upserts the exact
 // recomputed user_skill_mastery row, or deletes any stale row if zero scored submissions exist.
 func (d *DB) RebuildUserSkillMastery(userID, roomID, skillKey string) error {
-	now := time.Now().Unix()
 	err := d.withTx(func(tx *sql.Tx) error {
-		rows, err := tx.Query(`
+		return rebuildUserSkillMasteryTx(tx, userID, roomID, skillKey)
+	})
+	if err != nil {
+		return fmt.Errorf("db.RebuildUserSkillMastery: %w", err)
+	}
+	return nil
+}
+
+func rebuildUserSkillMasteryTx(tx *sql.Tx, userID, roomID, skillKey string) error {
+	now := time.Now().Unix()
+	rows, err := tx.Query(`
 			SELECT s.score, COALESCE(q.title, ''), COALESCE(s.feedback, '')
 			FROM submissions s
 			JOIN questions q ON q.id = s.question_id
@@ -2070,59 +2079,54 @@ func (d *DB) RebuildUserSkillMastery(userID, roomID, skillKey string) error {
 			  AND q.skill_key = ?
 			  AND s.score IS NOT NULL
 			ORDER BY COALESCE(q.seq_num, q.id) ASC, s.submitted_at ASC, q.id ASC`,
-			userID, roomID, skillKey,
-		)
-		if err != nil {
+		userID, roomID, skillKey,
+	)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+
+	type scoredSub struct {
+		score    float64
+		title    string
+		feedback string
+	}
+	var subs []scoredSub
+	for rows.Next() {
+		var sub scoredSub
+		if err := rows.Scan(&sub.score, &sub.title, &sub.feedback); err != nil {
 			return err
 		}
-		defer rows.Close()
+		subs = append(subs, sub)
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
 
-		type scoredSub struct {
-			score    float64
-			title    string
-			feedback string
-		}
-		var subs []scoredSub
-		for rows.Next() {
-			var sub scoredSub
-			if err := rows.Scan(&sub.score, &sub.title, &sub.feedback); err != nil {
-				return err
-			}
-			subs = append(subs, sub)
-		}
-		if err := rows.Err(); err != nil {
-			return err
-		}
-
-		if len(subs) == 0 {
-			_, err := tx.Exec(`
+	if len(subs) == 0 {
+		_, err := tx.Exec(`
 				DELETE FROM user_skill_mastery
 				WHERE user_id = ? AND room_id = ? AND skill_key = ?`,
-				userID, roomID, skillKey,
-			)
-			return err
-		}
+			userID, roomID, skillKey,
+		)
+		return err
+	}
 
-		st := initialMasteryState()
-		var lastMissNote sql.NullString
-		for _, sub := range subs {
-			sc := clampScore(sub.score)
-			st = stepMasteryState(st, sc)
-			if sc < 1.0 {
-				if t := strings.TrimSpace(sub.title); t != "" {
-					lastMissNote = sql.NullString{String: fmt.Sprintf("missed '%s'", t), Valid: true}
-				} else if fb := strings.TrimSpace(sub.feedback); fb != "" {
-					lastMissNote = sql.NullString{String: fb, Valid: true}
-				}
+	st := initialMasteryState()
+	var lastMissNote sql.NullString
+	for _, sub := range subs {
+		sc := clampScore(sub.score)
+		st = stepMasteryState(st, sc)
+		if sc < 1.0 {
+			if t := strings.TrimSpace(sub.title); t != "" {
+				lastMissNote = sql.NullString{String: fmt.Sprintf("missed '%s'", t), Valid: true}
+			} else if fb := strings.TrimSpace(sub.feedback); fb != "" {
+				lastMissNote = sql.NullString{String: fb, Valid: true}
 			}
 		}
-
-		return upsertUserSkillMasteryTx(tx, userID, roomID, skillKey, st, lastMissNote, now)
-	})
-	if err != nil {
-		return fmt.Errorf("db.RebuildUserSkillMastery: %w", err)
 	}
-	return nil
+
+	return upsertUserSkillMasteryTx(tx, userID, roomID, skillKey, st, lastMissNote, now)
 }
 
 func scanMasteryRows(rows *sql.Rows, op string) ([]MasteryRow, error) {
