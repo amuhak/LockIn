@@ -7,6 +7,7 @@ import (
 	"log"
 	"regexp"
 	"strings"
+	"time"
 
 	"github.com/amuhak/lockin/internal/question"
 	"github.com/amuhak/lockin/internal/room"
@@ -114,10 +115,56 @@ func withReferee(blind questionVerifier) questionVerifier {
 	}
 }
 
+// codeReviewRule goes after refereePrompt for a model that has a code sandbox.
+const codeReviewRule = ` You can run Python, and g++ through subprocess. Whenever the question can be computed, traced, enumerated, simulated or compiled, write and run the code that settles it before you decide, and trust its output over the explanation. Undefined behaviour and memory ordering are decided by the standard, not by one run. Do not search the web. End with the JSON object on its own line.`
+
+// codeReviewTimeout is generous: most reviews take seconds, but a brute force can take minutes.
+const codeReviewTimeout = 4 * time.Minute
+
+// The reply mixes prose with the verdict, so the last verdict is looked up instead of parsing it all.
+var (
+	reviewKeyRe = regexp.MustCompile(`"key"\s*:\s*"(right|wrong)"`)
+	reviewWhyRe = regexp.MustCompile(`"why"\s*:\s*("(?:[^"\\]|\\.)*")`)
+)
+
+// codeReviewKey asks the code reviewer, when one is configured, whether q's key is wrong. It catches
+// slips in traces and counts that every check by reasoning alone repeats. It is an extra check on
+// another service, so when it is down or gives no verdict the question passes.
+func (e *Engine) codeReviewKey(ctx context.Context, cfg EngineConfig, roomID string, q *question.QuestionPayload) (wrong bool, why string) {
+	if strings.TrimSpace(cfg.CodeReviewer.BaseURL) == "" {
+		return false, ""
+	}
+	ctx, cancel := context.WithTimeout(usage.With(ctx, usage.Tag{RoomID: roomID, Purpose: usage.PurposeVerify}), codeReviewTimeout)
+	defer cancel()
+	reply, err := e.client.ChatCompletion(ctx, roomID, cfg.CodeReviewer, []ChatMessage{
+		{Role: "system", Content: refereePrompt + codeReviewRule},
+		{Role: "user", Content: "Disputed question:\n" + disputedQuestionJSON(q)},
+	}, 0.2, 600)
+	if err != nil {
+		log.Printf("lockin: room %s: code review skipped: %v", roomID, err)
+		return false, ""
+	}
+	keys := reviewKeyRe.FindAllStringSubmatch(reply, -1)
+	if len(keys) == 0 {
+		log.Printf("lockin: room %s: code review gave no verdict", roomID)
+		return false, ""
+	}
+	if whys := reviewWhyRe.FindAllStringSubmatch(reply, -1); len(whys) > 0 {
+		_ = json.Unmarshal([]byte(repairJSONStringEscapes(whys[len(whys)-1][1])), &why)
+	}
+	return keys[len(keys)-1][1] == "wrong", truncateChars(strings.TrimSpace(why), 500)
+}
+
 // settleDispute cancels a question for everyone when the referee confirms the tutor's finding that
 // its key is wrong, and says so in the thread either way.
 func (e *Engine) settleDispute(ctx context.Context, h *room.Hub, cfg EngineConfig, roomID string, qID int64, q *question.QuestionPayload) {
 	wrong, why, err := refereeKey(ctx, e.client, roomID, pickVerifierOrLLM(cfg), q)
+	if !wrong {
+		// The two reviewers miss different mistakes, so either may confirm the tutor.
+		if w, codeWhy := e.codeReviewKey(ctx, cfg, roomID, q); w {
+			wrong, why, err = true, codeWhy, nil
+		}
+	}
 	switch {
 	case err != nil:
 		log.Printf("lockin: room %s: checking the disputed key of question %d failed: %v", roomID, qID, err)
