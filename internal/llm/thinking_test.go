@@ -5,6 +5,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -72,5 +73,35 @@ func TestReasoningEffortIsSentOnlyWhenSet(t *testing.T) {
 	}
 	if got := mergeModelConfig(base, ModelConfig{Model: "m2"}).ReasoningEffort; got != "medium" {
 		t.Errorf("effort = %q, want medium", got)
+	}
+}
+
+func TestThinkingBudgetIsSentAndDroppedWhenRefused(t *testing.T) {
+	for _, strict := range []bool{false, true} {
+		var budgets []int
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			b := decodeChatRequest(t, r).ReasoningBudget
+			budgets = append(budgets, b)
+			if strict && b > 0 {
+				http.Error(w, `{"error":{"message":"Unrecognized request argument supplied: reasoning_budget_tokens"}}`, http.StatusBadRequest)
+				return
+			}
+			_, _ = w.Write([]byte(`{"choices":[{"message":{"content":"ok"}}]}`))
+		}))
+		c := NewClientWithRetryDelay(1, time.Millisecond)
+		c.SetThinkingTokens(10000)
+		for range 2 {
+			if _, err := c.ChatCompletion(context.Background(), "r", ModelConfig{BaseURL: srv.URL, Model: "m"}, []ChatMessage{{Role: "user", Content: "q"}}, 0, 400); err != nil {
+				t.Errorf("strict=%v: %v", strict, err)
+			}
+		}
+		srv.Close()
+		want := []int{10000, 10000}
+		if strict {
+			want = []int{10000, 0, 0} // refused once, then remembered
+		}
+		if !slices.Equal(budgets, want) {
+			t.Errorf("strict=%v: budgets sent %v, want %v", strict, budgets, want)
+		}
 	}
 }
