@@ -8,7 +8,8 @@ import (
 // AllTypes lists every supported question type in canonical order.
 var AllTypes = []string{"single", "multiple", "numeric", "short_answer", "ordering"}
 
-// Difficulty settings a host can pick for a room. "adaptive" follows per-player mastery.
+// Difficulty settings a host can pick for a room: a fixed level "1" to "5", or "adaptive", which
+// follows per-player mastery. Easy, medium and hard are older names that cover one or two levels.
 const (
 	DifficultyAdaptive = "adaptive"
 	DifficultyEasy     = "easy"
@@ -70,13 +71,38 @@ func TypeAllowed(allowed []string, t string) bool {
 	return false
 }
 
-// ValidDifficultySetting reports whether d is easy, medium, hard, or adaptive.
+// Level describes one step of the 1-5 difficulty scale.
+type Level struct {
+	Name string
+	Rule string // what a question at this level asks of a learner who knows the topic
+}
+
+var levels = [5]Level{
+	{"warm-up", "recall one fact, definition or rule, answered within seconds. No calculation beyond mental arithmetic, no trick."},
+	{"basic", "apply one idea or formula directly to the given data, in one or two steps. No trick."},
+	{"exam", "a real exam problem: the learner first has to work out which method applies, or join two ideas from different parts of the topic, and then carry it through. One formula applied to given numbers is too easy, and so is tracing a given procedure. No trick is needed once the method is found."},
+	{"interview", "the obvious first approach fails or gives a tempting wrong answer, and one real insight is needed."},
+	{"expert", "two or more insights that depend on each other, so finding the first still leaves the learner stuck. Most strong candidates should not finish it, yet it has one provable answer and can be worked out by hand."},
+}
+
+// LevelOf returns the description of a 1-5 level; other values are pinned into the range.
+func LevelOf(n int) Level { return levels[min(max(n, 1), len(levels))-1] }
+
+// FixedLevel returns the level of a "1" to "5" setting, or 0 for any other setting.
+func FixedLevel(setting string) int {
+	if len(setting) == 1 && setting[0] >= '1' && setting[0] <= '5' {
+		return int(setting[0] - '0')
+	}
+	return 0
+}
+
+// ValidDifficultySetting reports whether d is a level from 1 to 5, adaptive, easy, medium or hard.
 func ValidDifficultySetting(d string) bool {
 	switch d {
 	case DifficultyAdaptive, DifficultyEasy, DifficultyMedium, DifficultyHard:
 		return true
 	}
-	return false
+	return FixedLevel(d) > 0
 }
 
 // ValidTimerSetting reports whether n is one of TimerChoices.
@@ -100,7 +126,8 @@ func DifficultyBand(setting string) (lo, hi int, ok bool) {
 	case DifficultyHard:
 		return 4, 5, true
 	}
-	return 0, 0, false
+	n := FixedLevel(setting)
+	return n, n, n > 0
 }
 
 // ClampDifficulty pins d into the setting's band; adaptive returns d unchanged.
@@ -117,8 +144,10 @@ func DescribeSettings(types []string, difficulty string, timerSec int) string {
 	diff := difficulty
 	if diff == "" {
 		diff = DifficultyAdaptive
+	} else if n := FixedLevel(diff); n > 0 {
+		diff = fmt.Sprintf("level %d of 5 (%s)", n, LevelOf(n).Name)
 	}
-	timer := "AI decides (30-120s by complexity)"
+	timer := "AI decides (by complexity)"
 	if timerSec > 0 {
 		timer = fmt.Sprintf("%ds for every question", timerSec)
 	}

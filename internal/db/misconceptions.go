@@ -708,6 +708,34 @@ func (d *DB) RecentQuestionSkills(roomID string, n int) ([]string, error) {
 	return out, rows.Err()
 }
 
+// EarlierQuestion is the gist of a question already asked in a room.
+type EarlierQuestion struct{ Title, Prompt, Explanation string }
+
+// ListEarlierQuestions returns the room's latest n questions and its latest perSkill questions on
+// skill, newest first, without replays and questions that were never shown.
+func (d *DB) ListEarlierQuestions(roomID, skill string, n, perSkill int) ([]EarlierQuestion, error) {
+	rows, err := d.sql.Query(`
+		WITH q AS (SELECT id, title, skill_key, payload_json FROM questions
+			WHERE room_id = ?1 AND is_spaced_replay = 0 AND status != 'flushed')
+		SELECT title, COALESCE(json_extract(payload_json, '$.prompt'), ''), COALESCE(json_extract(payload_json, '$.explanation'), '')
+		FROM q WHERE id IN (SELECT id FROM q ORDER BY id DESC LIMIT ?3)
+			OR id IN (SELECT id FROM q WHERE skill_key = ?2 ORDER BY id DESC LIMIT ?4)
+		ORDER BY id DESC`, roomID, skill, n, perSkill)
+	if err != nil {
+		return nil, fmt.Errorf("db.ListEarlierQuestions: %w", err)
+	}
+	defer rows.Close()
+	var out []EarlierQuestion
+	for rows.Next() {
+		var q EarlierQuestion
+		if err := rows.Scan(&q.Title, &q.Prompt, &q.Explanation); err != nil {
+			return nil, fmt.Errorf("db.ListEarlierQuestions: %w", err)
+		}
+		out = append(out, q)
+	}
+	return out, rows.Err()
+}
+
 // CountQuestionsBySkill counts the room's non-replay questions per skill key, answered or not.
 func (d *DB) CountQuestionsBySkill(roomID string) (map[string]int, error) {
 	rows, err := d.sql.Query(`SELECT COALESCE(skill_key, ''), COUNT(*) FROM questions WHERE room_id = ? AND is_spaced_replay = 0 GROUP BY 1`, roomID)

@@ -390,6 +390,9 @@
     setupTypes: $('setup-types'),
     setupTypesCount: $('setup-types-count'),
     setupDifficulty: $('setup-difficulty'),
+    setupLevel: $('setup-level'),
+    setupLevelMarks: $('setup-level-marks'),
+    setupAdaptive: $('setup-adaptive'),
     setupDifficultyHint: $('setup-difficulty-hint'),
     setupTimer: $('setup-timer'),
     setupTimerHint: $('setup-timer-hint'),
@@ -4753,12 +4756,15 @@
   // Every control saves as it changes (PATCH /api/rooms/{id}/settings).
   // --------------------------------------------------------------------------
   const Q_TYPE_KEYS = ['single', 'multiple', 'numeric', 'short_answer', 'ordering'];
-  const DIFFICULTY_HINTS = {
-    easy: 'Recall and direct use of one idea.',
-    medium: 'Multi-step problems with a few edge cases.',
-    hard: 'Tricky edge cases and several ideas combined.',
-    adaptive: 'Follows each player: harder when they keep getting it right, easier when they struggle.'
-  };
+  const LEVELS = [
+    { name: 'Warm-up', hint: 'recall one fact or definition.' },
+    { name: 'Basic', hint: 'use one idea directly.' },
+    { name: 'Exam', hint: 'pick the method and work through a few steps.' },
+    { name: 'Interview', hint: 'the obvious approach fails; you need one real insight.' },
+    { name: 'Expert', hint: 'several insights that build on each other. Expect to miss many.' }
+  ];
+  const ADAPTIVE_HINT = 'Follows each player: harder when they keep getting it right, easier when they struggle.';
+  const OLD_LEVELS = { easy: 2, medium: 3, hard: 4 }; // rooms saved before the slider
   const START_HINTS = {
     api: 'The built-in AI writes question 1 as soon as you press START.',
     agent: 'Question 1 appears once your coding agent sends it. After START, use COPY AGENT PROMPT to connect one.',
@@ -4768,7 +4774,7 @@
   function timerHintText(sec) {
     return Number(sec) > 0
       ? 'Every question gets ' + sec + ' seconds, whatever the question writer asks for. +30S still extends a running clock.'
-      : 'The question writer picks 30 to 120 seconds per question, based on how long it takes.';
+      : 'The question writer picks the time per question: 30 seconds to 2 minutes, or up to 5 minutes at the two hardest levels.';
   }
 
   function setSetupError(msg) {
@@ -4811,13 +4817,10 @@
     });
     dom.setupTypesCount.textContent = '// ' + on + ' OF ' + Q_TYPE_KEYS.length + ' ON';
 
-    const diff = String(state.difficulty || 'adaptive');
-    dom.setupDifficulty.querySelectorAll('[data-difficulty]').forEach((b) => {
-      const active = b.dataset.difficulty === diff;
-      b.classList.toggle('active', active);
-      b.setAttribute('aria-pressed', active ? 'true' : 'false');
-    });
-    dom.setupDifficultyHint.textContent = DIFFICULTY_HINTS[diff] || '';
+    if (!app.levelDragging) {
+      const fixed = OLD_LEVELS[state.difficulty] || Number(state.difficulty) || 0;
+      showLevel(fixed || Number(dom.setupLevel.value), !fixed);
+    }
 
     const timer = Number(state.timer_sec || 0);
     dom.setupTimer.querySelectorAll('[data-timer]').forEach((b) => {
@@ -4827,6 +4830,19 @@
     });
     dom.setupTimerHint.textContent = timerHintText(timer);
     dom.setupStartHint.textContent = START_HINTS[brain] || '';
+  }
+
+  function showLevel(level, adaptive) {
+    const l = LEVELS[level - 1];
+    dom.setupLevel.value = String(level);
+    dom.setupLevel.setAttribute('aria-valuetext', level + ' of 5, ' + l.name);
+    dom.setupLevel.disabled = adaptive;
+    dom.setupAdaptive.checked = adaptive;
+    dom.setupDifficulty.classList.toggle('is-off', adaptive);
+    dom.setupLevelMarks.querySelectorAll('[data-level]').forEach((m) => {
+      m.classList.toggle('active', !adaptive && Number(m.dataset.level) === level);
+    });
+    dom.setupDifficultyHint.textContent = adaptive ? ADAPTIVE_HINT : 'Level ' + level + ', ' + l.name + ': ' + l.hint;
   }
 
   function saveRoomSettings(body) {
@@ -5009,15 +5025,23 @@
       dom.setupTypesCount.textContent = '// ' + on.length + ' OF ' + Q_TYPE_KEYS.length + ' ON';
       saveRoomSettings({ question_types: on });
     });
-    dom.setupDifficulty.addEventListener('click', (e) => {
-      const b = e.target.closest('[data-difficulty]');
-      if (!b) return;
-      dom.setupDifficulty.querySelectorAll('[data-difficulty]').forEach((x) => {
-        x.classList.toggle('active', x === b);
-        x.setAttribute('aria-pressed', x === b ? 'true' : 'false');
-      });
-      dom.setupDifficultyHint.textContent = DIFFICULTY_HINTS[b.dataset.difficulty] || '';
-      saveRoomSettings({ difficulty: b.dataset.difficulty });
+    const saveLevel = () => {
+      app.levelDragging = false;
+      showLevel(Number(dom.setupLevel.value), dom.setupAdaptive.checked);
+      saveRoomSettings({ difficulty: dom.setupAdaptive.checked ? 'adaptive' : dom.setupLevel.value });
+    };
+    dom.setupLevel.addEventListener('input', () => {
+      app.levelDragging = true; // a state update must not move the thumb under the host's finger
+      showLevel(Number(dom.setupLevel.value), false);
+    });
+    dom.setupLevel.addEventListener('change', saveLevel);
+    dom.setupAdaptive.addEventListener('change', saveLevel);
+    dom.setupLevelMarks.addEventListener('click', (e) => {
+      const m = e.target.closest('[data-level]');
+      if (!m) return;
+      dom.setupLevel.value = m.dataset.level;
+      dom.setupAdaptive.checked = false;
+      saveLevel();
     });
     dom.setupTimer.addEventListener('click', (e) => {
       const b = e.target.closest('[data-timer]');

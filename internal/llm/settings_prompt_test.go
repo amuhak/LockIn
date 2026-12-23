@@ -60,6 +60,9 @@ func TestHardRoomsGetTheirOwnRulesAndMoreTime(t *testing.T) {
 	}{
 		"hard":     {true, "between 90 and 300"},
 		"medium":   {false, "between 30 and 120"},
+		"3":        {false, "between 30 and 120"},
+		"4":        {true, "between 90 and 300"},
+		"5":        {true, "Level 5 goes beyond the examples above"},
 		"adaptive": {false, "between 30 and 120"},
 	} {
 		user := buildGenerationMessages(generationPromptInput{Settings: room.QuestionSettings{QuestionTypes: []string{"numeric"}, Difficulty: difficulty}})[1].Content

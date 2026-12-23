@@ -435,13 +435,21 @@
 
             <section class="rams-setup-sec" aria-labelledby="setup-h-diff">
               <h2 class="rams-setup-h micro" id="setup-h-diff">DIFFICULTY</h2>
-              <div class="rams-seg-group rams-setup-seg" id="setup-difficulty" role="group" aria-labelledby="setup-h-diff">
-                <button type="button" class="rams-seg-btn" data-difficulty="easy">EASY</button>
-                <button type="button" class="rams-seg-btn" data-difficulty="medium">MEDIUM</button>
-                <button type="button" class="rams-seg-btn" data-difficulty="hard">HARD</button>
-                <button type="button" class="rams-seg-btn" data-difficulty="adaptive">ADAPTIVE</button>
+              <div class="rams-level" id="setup-difficulty">
+                <input type="range" id="setup-level" min="1" max="5" step="1" value="3" aria-labelledby="setup-h-diff" aria-describedby="setup-difficulty-hint" />
+                <div class="rams-level-marks" id="setup-level-marks" aria-hidden="true">
+                  <span data-level="1">WARM-UP</span>
+                  <span data-level="2">BASIC</span>
+                  <span data-level="3">EXAM</span>
+                  <span data-level="4">INTERVIEW</span>
+                  <span data-level="5">EXPERT</span>
+                </div>
               </div>
-              <p class="rams-field-hint" id="setup-difficulty-hint"></p>
+              <label class="rams-check">
+                <input type="checkbox" id="setup-adaptive" />
+                <span class="micro">ADAPT TO EACH PLAYER INSTEAD</span>
+              </label>
+              <p class="rams-field-hint" id="setup-difficulty-hint" aria-live="polite"></p>
             </section>
 
             <section class="rams-setup-sec" aria-labelledby="setup-h-time">
