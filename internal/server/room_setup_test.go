@@ -99,7 +99,7 @@ func TestHostedRoomSetupFlow(t *testing.T) {
 
 	// Round-trip.
 	r, raw = doReq(t, owner, "PATCH", ts.URL+"/api/rooms/"+rm.ID+"/settings", map[string]any{
-		"question_types": []string{"ordering", "numeric", "numeric"}, "difficulty": "hard", "timer_sec": 60,
+		"question_types": []string{"ordering", "numeric", "numeric"}, "difficulty": "hard", "timer_sec": 60, "interview": true,
 		"brain_mode": "hybrid", "allow_guest_uploads": true,
 	}, nil)
 	if r.StatusCode != http.StatusOK {
@@ -111,11 +111,11 @@ func TestHostedRoomSetupFlow(t *testing.T) {
 		t.Fatalf("patch response: %s", raw)
 	}
 	_, rawMeta = doReq(t, owner, "GET", base+"/meta", nil, nil)
-	if !strings.Contains(string(rawMeta), `"question_types":["numeric","ordering"]`) || !strings.Contains(string(rawMeta), `"difficulty":"hard"`) || !strings.Contains(string(rawMeta), `"timer_sec":60`) {
+	if !strings.Contains(string(rawMeta), `"question_types":["numeric","ordering"]`) || !strings.Contains(string(rawMeta), `"difficulty":"hard"`) || !strings.Contains(string(rawMeta), `"timer_sec":60`) || !strings.Contains(string(rawMeta), `"interview":true`) {
 		t.Fatalf("meta after patch: %s", rawMeta)
 	}
 	_, rawMD = doReq(t, &http.Client{}, "GET", ts.URL+"/agent.md?room="+rm.ID, nil, nil)
-	for _, want := range []string{"numeric, ordering", "difficulty 4-5", "60 s"} {
+	for _, want := range []string{"numeric, ordering", "difficulty 4-5", "60 s", "Interview practice"} {
 		if !strings.Contains(string(rawMD), want) {
 			t.Fatalf("agent.md missing %q", want)
 		}

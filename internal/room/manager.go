@@ -174,9 +174,9 @@ func (m *Manager) UpdateRoomSettings(
 }
 
 // UpdateQuestionSettings persists partial question-setting updates (allowed types, difficulty,
-// per-question timer) and applies them live to the Hub. Callers validate the values.
-func (m *Manager) UpdateQuestionSettings(roomID string, types *[]string, difficulty *string, timerSec *int) (*db.Room, error) {
-	updated, err := m.db.UpdateRoomQuestionSettings(roomID, types, difficulty, timerSec)
+// per-question timer, interview practice) and applies them live to the Hub. Callers validate the values.
+func (m *Manager) UpdateQuestionSettings(roomID string, types *[]string, difficulty *string, timerSec *int, interview *bool) (*db.Room, error) {
+	updated, err := m.db.UpdateRoomQuestionSettings(roomID, types, difficulty, timerSec, interview)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil, ErrNotFound

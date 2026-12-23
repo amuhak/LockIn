@@ -29,10 +29,37 @@ const levelPrompt = `Rate how hard a quiz question is for someone who has studie
 5 = expert: several insights that depend on each other; most strong candidates would not finish it.
 First name the shortest route to the answer, then what a prepared learner would get wrong. If the prompt or the options give the idea away, rate it lower. Be strict: most questions are 2 or 3. Output ONLY valid JSON: {"route": "one sentence", "trap": "one sentence, or none", "level": 1-5}`
 
+// interviewLevelPrompt is levelPrompt for spoken interview practice, where nothing is worked out on
+// paper and the difficulty is in the follow-up.
+const interviewLevelPrompt = `Rate how hard a question is in a spoken technical interview for a junior role. The candidate knows the usual tutorials. Levels:
+1 = a definition, or what something is for.
+2 = the standard explanation found in any tutorial.
+3 = must compare two things, choose between them or give the reason behind a rule.
+4 = a follow-up: the memorised answer is wrong or not enough here, and only someone who knows the mechanism gets it. Many candidates who sound prepared get it wrong.
+5 = a senior follow-up: two mechanisms or trade-offs interact, and knowing only one leads to a convincing wrong answer.
+First say the answer in one sentence, then what a weak candidate would say. If the prompt or the options give the answer away, rate it lower. Output ONLY valid JSON: {"route": "one sentence", "trap": "one sentence, or none", "level": 1-5}`
+
 // repeatPrompt looks for clones, which slip past the title check. It is a separate call because
 // asking both at once made the level rating more lenient. It is cautious: in a test it caught 5 of
 // 16 look-alikes and flagged none of 16 unrelated questions.
 const repeatPrompt = `Compare a new quiz question with the numbered earlier questions. It repeats one of them if it is the same problem in new clothes: the same steps lead to the answer, and only the story, numbers, names or wording differ. It does not repeat one that tests the same idea from another angle, such as asking for another quantity, going backwards from the result, or a case where the idea fails. Sharing a topic or a formula is not enough. First name the shortest route to the new question's answer. Output ONLY valid JSON: {"route": "one sentence", "repeats": number of the earlier question, or 0}`
+
+// busyworkPrompt finds questions that cost effort but teach nothing. The level rating misses them:
+// bookkeeping takes long, which looks like difficulty.
+const busyworkPrompt = `Judge whether a quiz question is worth asking. The learner prepares for technical interviews or exams. A good question is short, and the effort goes into why something is so, what happens, what breaks, where the bug is or which option to choose.
+Reject it as busywork if any of these holds:
+- Most of the effort is adding up or comparing totals made from numbers invented for this question (costs, prices, sizes, counts, fills), even when a real concept is involved.
+- The learner must simulate a procedure by hand for many steps, or decode a cost model or rule set that exists only in this question.
+- The interesting idea could be asked in two sentences without the numbers, and the numbers only add work.
+Accept it if the numbers are few and the reasoning that connects them is the point, as in a probability puzzle, an estimate from a formula that must first be found, or reading a short piece of code.
+How hard it is does not matter: a question can be hard and still be busywork.
+First name the idea a learner keeps, then the work left once that idea is seen. Output ONLY valid JSON: {"idea": "one sentence, or none", "work": "one sentence", "verdict": "worthwhile" or "busywork"}`
+
+// interviewWorthPrompt is busyworkPrompt for spoken interview practice.
+const interviewWorthPrompt = `A question is about to be asked in a spoken technical interview. The candidate has no paper, no calculator and one to two minutes, and answers aloud. Decide whether it works there.
+It is busywork if the candidate would want paper: summing or comparing several numbers, more than two steps of arithmetic, tracing an algorithm or a list of operations, keeping many values in mind, reading more than about 15 lines of code, or learning a cost model or rules made up for this question.
+It is worthwhile if a candidate who understands the topic can answer by thinking and explaining, even if it is hard. A short puzzle whose answer follows in the head once the idea is seen is worthwhile.
+First say what the candidate must do in their head after understanding the question. Output ONLY valid JSON: {"work": "one sentence", "verdict": "worthwhile" or "busywork"}`
 
 // earlierQuestions lists the gist of questions already asked, for screenQuestion: the latest in the
 // room, since clones also turn up under another skill's name, and the latest on skill.
@@ -54,14 +81,19 @@ func (e *Engine) earlierQuestions(roomID, skill string) []string {
 }
 
 // screenQuestion returns why a new question should not be served, or "": it is far from the wanted
-// level, or it is an earlier question in new clothes. On the last try a question at the wrong level
-// passes, since that beats no question. A check that fails passes too.
-func (e *Engine) screenQuestion(ctx context.Context, cfg EngineConfig, roomID string, q *question.QuestionPayload, level int, earlier []string, lastTry bool) string {
-	var rated, compared screenReply
+// level, it is busywork, or it is an earlier question in new clothes. On the last try a question at
+// the wrong level passes, since that beats no question. A check that fails passes too.
+func (e *Engine) screenQuestion(ctx context.Context, cfg EngineConfig, roomID string, q *question.QuestionPayload, level int, interview bool, earlier []string, lastTry bool) string {
+	rating, worth := levelPrompt, busyworkPrompt
+	if interview {
+		rating, worth = interviewLevelPrompt, interviewWorthPrompt
+	}
+	var rated, compared, judged screenReply
 	var wg sync.WaitGroup
 	if !lastTry {
-		wg.Go(func() { rated = e.quickCheck(ctx, cfg, roomID, levelPrompt, disputedQuestionJSON(q)) })
+		wg.Go(func() { rated = e.quickCheck(ctx, cfg, roomID, rating, disputedQuestionJSON(q)) })
 	}
+	wg.Go(func() { judged = e.quickCheck(ctx, cfg, roomID, worth, disputedQuestionJSON(q)) })
 	if len(earlier) > 0 {
 		var u strings.Builder
 		u.WriteString("Earlier questions:\n")
@@ -75,6 +107,9 @@ func (e *Engine) screenQuestion(ctx context.Context, cfg EngineConfig, roomID st
 
 	if n := compared.Repeats; n > 0 && n <= len(earlier) {
 		return "it repeats an earlier question in new clothes: " + truncateChars(earlier[n-1], 200) + " Ask something that needs different steps."
+	}
+	if judged.Verdict == "busywork" {
+		return "busywork: the effort is not in an idea. " + truncateChars(judged.Work, 200) + " Ask something whose answer the learner can use again."
 	}
 	if rated.Level < 1 || rated.Level > 5 {
 		return ""
@@ -93,6 +128,8 @@ type screenReply struct {
 	Route   string `json:"route"`
 	Level   int    `json:"level"`
 	Repeats int    `json:"repeats"`
+	Work    string `json:"work"`
+	Verdict string `json:"verdict"`
 }
 
 // quickCheck asks for a judgement without a thinking phase. A failed call returns the zero reply.

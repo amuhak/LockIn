@@ -197,7 +197,7 @@ func TestSettingsApplyLiveAndPersistAcrossReload(t *testing.T) {
 	mgr.RegisterExistingHub("setup", hub)
 
 	types, diff, secs := []string{"ordering", "single"}, "medium", 90
-	if _, err := mgr.UpdateQuestionSettings("setup", &types, &diff, &secs); err != nil {
+	if _, err := mgr.UpdateQuestionSettings("setup", &types, &diff, &secs, nil); err != nil {
 		t.Fatal(err)
 	}
 	snap := hub.Snapshot("")

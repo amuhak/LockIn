@@ -122,6 +122,7 @@ type roomDTO struct {
 	QuestionTypes []string `json:"question_types"`
 	Difficulty    string   `json:"difficulty"`
 	TimerSec      int      `json:"timer_sec"`
+	Interview     bool     `json:"interview"`
 }
 
 type sourceDTO struct {
@@ -609,6 +610,7 @@ func toRoomDTO(r db.Room, viewerID string) roomDTO {
 		QuestionTypes:      qs.QuestionTypes,
 		Difficulty:         qs.Difficulty,
 		TimerSec:           qs.TimerSec,
+		Interview:          qs.Interview,
 		ID:                 r.ID,
 		Title:              r.Title,
 		OwnerID:            r.OwnerID,
@@ -648,7 +650,7 @@ func (s *Server) handleAgentMD(w http.ResponseWriter, r *http.Request) {
 	// Read the row directly: this endpoint is unauthenticated and must not load Hubs.
 	if meta, err := s.db.GetRoom(roomID); err == nil {
 		qs := room.QuestionSettingsOf(*meta)
-		settings = &agent.RoomSettings{Setup: meta.Setup, QuestionTypes: qs.QuestionTypes, Difficulty: qs.Difficulty, TimerSec: qs.TimerSec}
+		settings = &agent.RoomSettings{Setup: meta.Setup, QuestionTypes: qs.QuestionTypes, Difficulty: qs.Difficulty, TimerSec: qs.TimerSec, Interview: qs.Interview}
 	}
 	md := agent.RenderAgentMDWithSettings(baseURL, roomID, settings)
 	raw := []byte(md)
@@ -924,6 +926,7 @@ func (s *Server) handleCreateRoom(w http.ResponseWriter, r *http.Request) {
 		QuestionTypes      []string `json:"question_types"`
 		Difficulty         string   `json:"difficulty"`
 		TimerSec           *int     `json:"timer_sec"`
+		Interview          bool     `json:"interview"`
 	}
 	if err := decodeJSONBody(r, &req, maxAPIBodyBytes); err != nil {
 		writeErrorJSON(w, r, http.StatusBadRequest, err.Error())
@@ -1021,6 +1024,7 @@ func (s *Server) handleCreateRoom(w http.ResponseWriter, r *http.Request) {
 			QuestionTypes: qTypes,
 			Difficulty:    difficulty,
 			TimerSec:      timerSec,
+			Interview:     req.Interview,
 		})
 		if createErr == nil {
 			hub = h
@@ -1081,6 +1085,7 @@ func (s *Server) handleUpdateRoomSettings(w http.ResponseWriter, r *http.Request
 		QuestionTypes      *[]string `json:"question_types"`
 		Difficulty         *string   `json:"difficulty"`
 		TimerSec           *int      `json:"timer_sec"`
+		Interview          *bool     `json:"interview"`
 	}
 	if err := decodeJSONBody(r, &req, maxAPIBodyBytes); err != nil {
 		writeErrorJSON(w, r, http.StatusBadRequest, err.Error())
@@ -1153,8 +1158,8 @@ func (s *Server) handleUpdateRoomSettings(w http.ResponseWriter, r *http.Request
 		writeRoomErrJSON(w, r, err)
 		return
 	}
-	if cleanTypes != nil || cleanDifficulty != nil || req.TimerSec != nil {
-		updated, err = s.mgr.UpdateQuestionSettings(roomID, cleanTypes, cleanDifficulty, req.TimerSec)
+	if cleanTypes != nil || cleanDifficulty != nil || req.TimerSec != nil || req.Interview != nil {
+		updated, err = s.mgr.UpdateQuestionSettings(roomID, cleanTypes, cleanDifficulty, req.TimerSec, req.Interview)
 		if err != nil {
 			writeRoomErrJSON(w, r, err)
 			return
@@ -1331,6 +1336,7 @@ func (s *Server) handleMeta(w http.ResponseWriter, r *http.Request) {
 		"question_types":        snap.QuestionTypes,
 		"difficulty":            snap.Difficulty,
 		"timer_sec":             snap.TimerSec,
+		"interview":             snap.Interview,
 		"hosted":                s.opts.Hosted,
 		"has_fallback_llm":      s.hasFallbackLLM(),
 		"trust_names":           s.opts.TrustNames,

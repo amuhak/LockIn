@@ -35,6 +35,7 @@ type migration struct {
 var migrations = []migration{
 	{1, "baseline", func(tx *sql.Tx) error { return migrateBaseline(tx) }},
 	{2, "rooms.owner_only_downloads", func(tx *sql.Tx) error { return migrateOwnerOnlyDownloads(tx) }},
+	{3, "rooms.interview", func(tx *sql.Tx) error { return migrateInterview(tx) }},
 }
 
 func latestVersion(ms []migration) int {
@@ -91,6 +92,20 @@ func migrateOwnerOnlyDownloads(x execer) error {
 	if n == 0 {
 		if _, err := x.Exec(`ALTER TABLE rooms ADD COLUMN owner_only_downloads INTEGER NOT NULL DEFAULT 0`); err != nil {
 			return fmt.Errorf("db.Open: add rooms.owner_only_downloads: %w", err)
+		}
+	}
+	return nil
+}
+
+// migrateInterview is migration 3: rooms.interview (default 0 = exam practice, as before).
+func migrateInterview(x execer) error {
+	var n int
+	if err := x.QueryRow(`SELECT COUNT(*) FROM pragma_table_info('rooms') WHERE name = 'interview'`).Scan(&n); err != nil {
+		return fmt.Errorf("db.Open: inspect rooms: %w", err)
+	}
+	if n == 0 {
+		if _, err := x.Exec(`ALTER TABLE rooms ADD COLUMN interview INTEGER NOT NULL DEFAULT 0`); err != nil {
+			return fmt.Errorf("db.Open: add rooms.interview: %w", err)
 		}
 	}
 	return nil

@@ -36,7 +36,8 @@ CREATE TABLE IF NOT EXISTS rooms (
     setup_pending    INTEGER NOT NULL DEFAULT 0, -- 1 until the host presses START (nothing generated/served)
     question_types   TEXT NOT NULL DEFAULT '',   -- comma-separated allow-list; '' = all five types
     difficulty       TEXT NOT NULL DEFAULT 'adaptive', -- 'easy'|'medium'|'hard'|'adaptive'
-    timer_sec        INTEGER NOT NULL DEFAULT 0  -- per-question seconds (30/60/90/120); 0 = AI decides
+    timer_sec        INTEGER NOT NULL DEFAULT 0, -- per-question seconds (30/60/90/120); 0 = AI decides
+    interview        INTEGER NOT NULL DEFAULT 0  -- 1: practice for a spoken interview, so no question may need paper
 );
 
 -- Durable Room Membership (volatile idle/vote/heartbeat lives in memory)
