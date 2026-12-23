@@ -354,6 +354,7 @@
     recentList: $('recent-list'),
     weakZone: $('zone-weak'),
     weakList: $('weak-list'),
+    weakMore: $('weak-more'),
     weakCount: $('weak-count'),
 
     panelBackdrop: $('panel-backdrop'),
@@ -797,11 +798,14 @@
   function renderMathSnippet(expr, displayMode) {
     if (window.katex && typeof window.katex.renderToString === 'function') {
       try {
-        return window.katex.renderToString(expr, {
+        const html = window.katex.renderToString(expr, {
           displayMode: Boolean(displayMode),
           throwOnError: false,
           trust: false
         });
+        // KaTeX breaks lines between terms but never inside a fraction or a bracket pair.
+        const unbreakable = !displayMode && expr.length > 60 && /\\(?:[dt]?frac|sqrt|left|begin|over|under)/.test(expr);
+        return unbreakable ? '<span class="rams-math-wide">' + html + '</span>' : html;
       } catch (_) {
         // Fallback to escaped code
       }
@@ -2790,13 +2794,17 @@
     }
   }
 
+  const WEAK_SHOWN = 3; // topics listed before SHOW ALL
+
   function renderWeakSpots(skills) {
+    app.weakSkills = skills;
     const list = dom.weakList;
     list.textContent = '';
     let active = 0;
-    skills.forEach((sk) => {
+    skills.forEach((sk, idx) => {
       const group = document.createElement('div');
       group.className = 'rams-weak-skill';
+      group.hidden = !app.weakExpanded && idx >= WEAK_SHOWN;
 
       const head = document.createElement('div');
       head.className = 'rams-weak-head';
@@ -2860,6 +2868,9 @@
       list.appendChild(note);
     }
     dom.weakCount.textContent = active + ' ACTIVE';
+    dom.weakMore.hidden = skills.length <= WEAK_SHOWN;
+    dom.weakMore.textContent = app.weakExpanded ? 'SHOW FEWER' : 'SHOW ALL ' + skills.length + ' TOPICS';
+    dom.weakMore.setAttribute('aria-expanded', app.weakExpanded ? 'true' : 'false');
   }
 
   async function dismissWeakSpot(id) {
@@ -3128,6 +3139,7 @@
       dom.actionsActive.hidden = false;
       syncLockInEnabled(q);
       dom.btnChangeAnswer.hidden = !app.lockedIn || phase === 'GRADING';
+      dom.btnReveal.hidden = app.lockedIn; // nothing left to submit; REVEAL FOR ALL does the rest
       const roomPlayers = (state && (state.players || state.members || state.squad)) || [];
       const roomActive = Array.isArray(roomPlayers) ? roomPlayers.filter((p) => !(p.is_idle || p.idle)) : [];
       // Everyone locked: the room is about to auto-reveal, so a manual reveal would 409.
@@ -5073,6 +5085,10 @@
       dom.weakList.addEventListener('click', (e) => {
         const btn = e.target.closest('[data-dismiss-note-id]');
         if (btn) dismissWeakSpot(btn.dataset.dismissNoteId);
+      });
+      dom.weakMore.addEventListener('click', () => {
+        app.weakExpanded = !app.weakExpanded;
+        renderWeakSpots(app.weakSkills || []);
       });
     }
     dom.btnStartRoom.addEventListener('click', startRoom);
