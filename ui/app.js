@@ -1585,11 +1585,11 @@
   function renderGuestCarryOver() {
     const guest = app.globalMeta && !app.globalMeta.user && app.globalMeta.guest;
     $('reg-keep-guest-wrap').hidden = !guest;
-    $('login-guest-note').hidden = !guest;
+    $('login-guest-ask').hidden = true;
     if (!guest) return;
     $('reg-keep-guest-label').textContent = 'KEEP PROGRESS FROM GUEST "' + String(guest.display_name).toUpperCase() + '"';
-    $('login-guest-note').textContent = 'You have progress on this device as the guest "' + guest.display_name +
-      '". Logging in to an existing account leaves it behind.';
+    $('login-guest-question').textContent = 'You have progress on this device as the guest "' + guest.display_name +
+      '". Add it to this account? This can\'t be undone. If you say no, it is left behind.';
   }
 
   function setAuthTab(tab) {
@@ -5290,16 +5290,26 @@
     });
     dom.authTabRegister.addEventListener('click', () => setAuthTab('register'));
 
-    dom.loginForm.addEventListener('submit', async (e) => {
-      e.preventDefault();
+    // mergeGuest is null until a guest has said whether their progress moves to the account.
+    const login = async (mergeGuest) => {
+      if (mergeGuest === null && app.globalMeta && app.globalMeta.guest) {
+        $('login-guest-ask').hidden = false;
+        $('btn-merge-yes').focus();
+        return;
+      }
+      $('login-guest-ask').hidden = true;
       try {
-        await apiGlobal('/auth/login', {
+        const res = await apiGlobal('/auth/login', {
           method: 'POST',
           body: {
             username: dom.loginUsername.value.trim(),
-            password: dom.loginPassword.value
+            password: dom.loginPassword.value,
+            merge_guest: Boolean(mergeGuest)
           }
         });
+        if (res && res.guest_merged) {
+          try { window.sessionStorage.setItem('lockin_flash', 'SIGNED IN. GUEST PROGRESS ADDED.'); } catch (_) { /* private mode */ }
+        }
         dom.loginPassword.value = '';
         if (maybeRedirectNextAfterAuth()) return;
         await fetchGlobalMeta();
@@ -5308,7 +5318,10 @@
       } catch (err) {
         showToast('LOGIN FAILED: ' + friendlyAuthError(err), 'err');
       }
-    });
+    };
+    dom.loginForm.addEventListener('submit', (e) => { e.preventDefault(); login(null); });
+    $('btn-merge-yes').addEventListener('click', () => { if (dom.loginForm.reportValidity()) login(true); });
+    $('btn-merge-no').addEventListener('click', () => { if (dom.loginForm.reportValidity()) login(false); });
 
     dom.registerForm.addEventListener('submit', async (e) => {
       e.preventDefault();

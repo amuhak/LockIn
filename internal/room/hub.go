@@ -1251,6 +1251,51 @@ func (h *Hub) promoteGuest(userID, displayName string) {
 	deliverSSE(msgs)
 }
 
+// mergeGuest replaces a guest with the account that absorbed them (see db.MergeGuest). An answer
+// in progress carries over unless the account already has one. The guest's streams are closed:
+// their browser reconnects as the account.
+func (h *Hub) mergeGuest(guestID string, account *db.User) {
+	h.mu.Lock()
+	g, ok := h.players[guestID]
+	if !ok {
+		h.mu.Unlock()
+		return
+	}
+	delete(h.players, guestID)
+	for c := range h.sseSubs {
+		if c.userID == guestID {
+			delete(h.sseSubs, c)
+			c.close()
+		}
+	}
+	pr, had := h.players[account.ID]
+	if !had {
+		role := g.role
+		if role == "guest" {
+			role = "player"
+		}
+		pr = h.ensurePlayerLocked(account.ID, account.DisplayName, role)
+		pr.blurred = true // present once their own stream connects
+	}
+	if !pr.hasDraft && !pr.isLockedIn {
+		pr.sub, pr.hasDraft, pr.isLockedIn = g.sub, g.hasDraft, g.isLockedIn
+	}
+	pr.votedNext = pr.votedNext || g.votedNext
+	h.bumpNotesRevLocked(account.ID)
+	h.dbCacheValid = false
+	switch h.room.State {
+	case StateActive:
+		if h.activeConnectedCountLocked() == 0 {
+			h.transitionToPausedLocked()
+		}
+	case StateRevealed:
+		h.maybeAdvanceAfterRevealLocked()
+	}
+	msgs := h.buildPerClientStateLocked()
+	h.mu.Unlock()
+	deliverSSE(msgs)
+}
+
 // checkCapacityLocked rejects a join that would add a new member beyond MaxPlayers.
 // user is nil for a brand-new account; existing members may always rejoin.
 func (h *Hub) checkCapacityLocked(user *db.User) error {
