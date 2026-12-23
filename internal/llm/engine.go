@@ -33,8 +33,8 @@ const (
 	// generationMaxTokens leaves room for a reasoning model's thinking (about 1,100 tokens on
 	// qwen) plus the question JSON; at 1,600 the JSON was often cut off mid-object.
 	generationMaxTokens  = 2800
-	maxSourceChunkChars  = 5600
-	maxExamExcerptChars  = 1000
+	maxSourceChunkChars  = 6600
+	maxExamExcerptChars  = 2000
 	maxClarifyChunkChars = 1200
 
 	// engineOfflineAfterFailures is how many consecutive failed LLM tasks mark the brain offline.
@@ -633,7 +633,7 @@ func (e *Engine) buildSourceContext(roomID string, target mastery.TargetRecommen
 		return "", nil
 	}
 
-	// ~1,400 tokens of source text per turn (DESIGN.md §8), with
+	// ~1,650 tokens of source text per turn (DESIGN.md §8), with
 	// maxExamExcerptChars reserved for the practice-exam style excerpt.
 	var b strings.Builder
 	var used []int64
