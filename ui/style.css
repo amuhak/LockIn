@@ -561,6 +561,22 @@ code, pre {
   white-space: pre;
 }
 
+/* A wide formula scrolls on its own line instead of running out of its container. */
+.rams-math-wide {
+  display: inline-block;
+  max-width: 100%;
+  vertical-align: middle;
+}
+
+.katex-display,
+.rams-math-wide {
+  overflow-x: auto;
+  overflow-y: hidden;
+  padding: 4px 0;
+  scrollbar-width: thin;
+  scrollbar-color: var(--fg-mute) var(--bg-recess);
+}
+
 .rams-md-table-wrap {
   margin: 12px 0;
   overflow-x: auto;
@@ -1300,10 +1316,10 @@ code, pre {
   display: flex;
   flex-direction: column;
   gap: 12px;
-  max-height: 320px;
-  overflow-y: auto;
-  overscroll-behavior: contain;
-  padding-right: 6px;
+}
+
+.rams-weak-more {
+  margin-top: 10px;
 }
 
 .rams-weak-head {
@@ -2473,6 +2489,11 @@ a.rams-mini-btn {
     overflow: visible;
     text-overflow: clip;
     overflow-wrap: anywhere;
+  }
+
+  .rams-actions .kbd-hint,
+  .rams-wide-only {
+    display: none;
   }
 
   .rams-act.primary,
