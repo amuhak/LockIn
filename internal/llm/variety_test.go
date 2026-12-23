@@ -194,3 +194,34 @@ func TestPromptListsEarlierQuestionsOnTheSkill(t *testing.T) {
 		t.Fatalf("prompt lacks the earlier question: %s", u)
 	}
 }
+
+func TestGeneratedSkillUsesTheRoomsKey(t *testing.T) {
+	database, _, _ := openTestRoomEnv(t, "agent")
+	if err := database.UpsertRoomSkillsMergeOnly("default", []db.RoomSkillRow{
+		{RoomID: "default", SkillKey: "undefined_behaviour", DisplayName: "Undefined Behaviour"},
+		{RoomID: "default", SkillKey: "cache_geometry", DisplayName: "Cache Geometry: Lines, Sets and Ways"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	eng := NewEngine(database, EngineConfig{})
+	defer eng.CloseAll()
+	for in, want := range map[string]string{
+		"undefined_behaviour":                  "undefined_behaviour",
+		"Undefined Behaviour":                  "undefined_behaviour",
+		"cache geometry: lines, sets and ways": "cache_geometry",
+		"Brand New-Topic":                      "brand_new_topic",
+		"\u6982\u7387":                         "\u6982\u7387",
+	} {
+		raw, _ := json.Marshal(map[string]any{"skill": in, "answer": map[string]any{"value": 0.1}})
+		var got struct {
+			Skill  string
+			Answer struct{ Value float64 }
+		}
+		if err := json.Unmarshal(eng.withSkillKey("default", raw), &got); err != nil || got.Skill != want || got.Answer.Value != 0.1 {
+			t.Errorf("%q -> %+v (err %v), want %q", in, got, err, want)
+		}
+	}
+	if got := eng.withSkillKey("default", []byte("not json")); string(got) != "not json" {
+		t.Errorf("broken JSON changed to %q", got)
+	}
+}
