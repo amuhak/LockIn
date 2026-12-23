@@ -17,6 +17,9 @@ const DefaultTargetPolicy = "shared_then_rotate"
 // ErrConflict indicates a unique-constraint violation (e.g. duplicate username or room ID).
 var ErrConflict = errors.New("db: unique conflict")
 
+// ErrDisplayNameTaken indicates a display name already used by someone else in a shared room.
+var ErrDisplayNameTaken = errors.New("db: display name taken in a shared room")
+
 // Room represents a study room row in SQLite.
 type Room struct {
 	ID                string
@@ -963,6 +966,55 @@ func (d *DB) RenameGuest(userID, displayName string) error {
 		return fmt.Errorf("db.RenameGuest: %w", err)
 	}
 	return nil
+}
+
+// UpgradeGuest turns a guest into a registered account in place, so everything recorded under
+// their user ID stays theirs. Their full sessions end (the caller issues a new one); sessions of
+// devices paired into one room are kept. Returns ErrConflict for a taken username,
+// ErrDisplayNameTaken for a taken display name, sql.ErrNoRows if userID is no longer a guest.
+func (d *DB) UpgradeGuest(userID, username, displayName, passwordHash string) (*User, error) {
+	if strings.TrimSpace(username) == "" || strings.TrimSpace(displayName) == "" || passwordHash == "" {
+		return nil, errors.New("db.UpgradeGuest: username, display name and password hash are required")
+	}
+	err := d.withTx(func(tx *sql.Tx) error {
+		var n int
+		if err := tx.QueryRow(`SELECT COUNT(*) FROM users WHERE username = ? COLLATE NOCASE`, username).Scan(&n); err != nil {
+			return err
+		}
+		if n > 0 {
+			return ErrConflict
+		}
+		taken, err := nameTakenElsewhere(tx, userID, displayName)
+		if err != nil {
+			return err
+		}
+		if taken {
+			return ErrDisplayNameTaken
+		}
+		res, err := tx.Exec(`
+			UPDATE users SET username = ?, display_name = ?, password_hash = ?, is_guest = 0
+			WHERE id = ? AND is_guest = 1`, username, displayName, passwordHash, userID)
+		if err != nil {
+			if isUniqueConstraintErr(err) {
+				return ErrConflict
+			}
+			return err
+		}
+		if n, err := res.RowsAffected(); err != nil {
+			return err
+		} else if n == 0 {
+			return sql.ErrNoRows
+		}
+		if _, err := tx.Exec(`UPDATE room_members SET role = 'player' WHERE user_id = ? AND role = 'guest'`, userID); err != nil {
+			return err
+		}
+		_, err = tx.Exec(`DELETE FROM sessions WHERE user_id = ? AND room_scope = ''`, userID)
+		return err
+	})
+	if err != nil {
+		return nil, fmt.Errorf("db.UpgradeGuest: %w", err)
+	}
+	return d.GetUser(userID)
 }
 
 // CreateSession stores a hashed device or auth session token (full, unscoped).

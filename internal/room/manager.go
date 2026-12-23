@@ -220,6 +220,14 @@ func (m *Manager) RenamePlayer(userID, displayName string) {
 	}
 }
 
+// PromoteGuest updates every loaded room after db.UpgradeGuest, so the new account's
+// permissions apply without a reload.
+func (m *Manager) PromoteGuest(userID, displayName string) {
+	for _, h := range m.loadedHubs() {
+		h.promoteGuest(userID, displayName)
+	}
+}
+
 // DeleteRoom closes and removes any active Hub for roomID, fires OnHubClose, and deletes the room from SQLite.
 func (m *Manager) DeleteRoom(roomID string) error {
 	m.mu.Lock()
