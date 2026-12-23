@@ -3,6 +3,7 @@ package llm
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"log"
 	"regexp"
 	"strings"
@@ -16,7 +17,7 @@ import (
 const disputeTutorRule = ` The learner disputes the answer key: solve the question yourself before replying, and say plainly whether the key is right. Being unhappy with a score or sounding certain is not evidence. After your reply add one last line: "KEY: WRONG" if the keyed answer is wrong, or another option is just as right, or no single answer follows from the question as written; otherwise "KEY: RIGHT".`
 
 // refereePrompt reviews a disputed key. It never sees what the learner wrote, so nobody can talk it
-// round. A plain blind solve is no use here: every served question already passed one.
+// round.
 const refereePrompt = `You are the referee for a disputed quiz answer key. Someone claims the key is wrong; many such claims are mistaken, and some are right. Work the question out from scratch. Then check the official explanation line by line, looking for a false step, a wrong count or arithmetic slip, a misread definition, or a claim that a concrete example disproves. For choice questions test EVERY option on its own, with concrete inputs where possible, including those the key calls wrong: the key is wrong if another option is also right as worded, or if a keyed option contains a false statement. For numeric questions the key is right if your value lies within the tolerance. The key is also wrong if the question as written has no unique answer. A mistake that sits only in the explanation does not make the key wrong. Output ONLY valid JSON: {"why": "one or two sentences with the decisive fact", "key": "right"} or "key": "wrong".`
 
 var keyVerdictRe = regexp.MustCompile(`(?im)^[\s*_` + "`" + `]*KEY:\s*(WRONG|RIGHT)[\s*_.` + "`" + `]*$`)
@@ -65,7 +66,52 @@ func refereeKey(ctx context.Context, client *Client, roomID string, cfg ModelCon
 	if err := json.Unmarshal(raw, &resp); err != nil {
 		return false, "", err
 	}
-	return strings.EqualFold(strings.TrimSpace(resp.Key), "wrong"), truncateChars(strings.TrimSpace(resp.Why), 500), nil
+	why = truncateChars(strings.TrimSpace(resp.Why), 500)
+	switch strings.ToLower(strings.TrimSpace(resp.Key)) {
+	case "wrong":
+		return true, why, nil
+	case "right":
+		return false, why, nil
+	}
+	return false, "", fmt.Errorf("key review gave no verdict (key %q)", resp.Key)
+}
+
+// verifyByReferee has the referee review a new question's key and explanation before it is served.
+func verifyByReferee(ctx context.Context, client *Client, roomID string, cfg ModelConfig, q *question.QuestionPayload) (bool, string, error) {
+	wrong, why, err := refereeKey(ctx, client, roomID, cfg, q)
+	if err != nil || !wrong {
+		return err == nil, "", err
+	}
+	return false, "a reviewer found the key wrong: " + why, nil
+}
+
+// withReferee runs a blind solve and the referee at the same time; both must accept the key. They
+// miss different things: a blind solver often falls for the same trap as the author, while the
+// referee, who reads the explanation, can overlook a slip in it. The first rejection or error ends
+// the other call.
+func withReferee(blind questionVerifier) questionVerifier {
+	return func(ctx context.Context, client *Client, roomID string, cfg ModelConfig, q *question.QuestionPayload) (bool, string, error) {
+		ctx, cancel := context.WithCancel(ctx)
+		defer cancel()
+		type result struct {
+			ok   bool
+			hint string
+			err  error
+		}
+		results := make(chan result, 2)
+		for _, verify := range []questionVerifier{blind, verifyByReferee} {
+			go func() {
+				ok, hint, err := verify(ctx, client, roomID, cfg, q)
+				results <- result{ok, hint, err}
+			}()
+		}
+		for range 2 {
+			if r := <-results; r.err != nil || !r.ok {
+				return false, r.hint, r.err
+			}
+		}
+		return true, "", nil
+	}
 }
 
 // settleDispute cancels a question for everyone when the referee confirms the tutor's finding that

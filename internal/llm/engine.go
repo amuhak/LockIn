@@ -1032,13 +1032,16 @@ func verifyChoiceQuestion(
 
 type questionVerifier func(context.Context, *Client, string, ModelConfig, *question.QuestionPayload) (bool, string, error)
 
-// verifierFor returns the blind check for a question type, or nil when there is none.
+// verifierFor returns the key check for a question type, or nil when there is none (a short answer
+// has no key).
 func verifierFor(qType string) questionVerifier {
 	switch qType {
 	case "single", "multiple":
-		return verifyChoiceQuestion
+		return withReferee(verifyChoiceQuestion)
 	case "numeric":
-		return verifyNumericQuestion
+		return withReferee(verifyNumericQuestion)
+	case "ordering":
+		return verifyByReferee
 	}
 	return nil
 }

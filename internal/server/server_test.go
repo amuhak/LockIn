@@ -1032,6 +1032,8 @@ func TestServerHostedMultiRoomSSEAndFallbackAPI(t *testing.T) {
 		qJSON := `{"title":"LLM Generated Fallback Q","skill":"tcp_flow","difficulty":2,"type":"numeric","timer_sec":60,"explanation":"Window is 64 KB.","answer":{"value":64,"expr":"32*2","tolerance":0.1,"unit":"KB"},"prompt":"Compute 32 * 2 KB."}`
 		if body, _ := io.ReadAll(r.Body); strings.Contains(string(body), "blind answer-key verifier") {
 			qJSON = `{"value":64}`
+		} else if strings.Contains(string(body), "referee for a disputed") {
+			qJSON = `{"why":"checks out","key":"right"}`
 		}
 		resp := map[string]any{
 			"choices": []map[string]any{
