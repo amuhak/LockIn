@@ -156,3 +156,45 @@ func TestIndexSourceReportsBatchFailureAndKeepsOtherBatches(t *testing.T) {
 		t.Fatalf("expected 4 LLM calls, got %d", calls)
 	}
 }
+
+// Boilerplate gets no topic: an empty skill_key leaves the chunk unassigned and adds no skill.
+func TestIndexSourceSkipsUntestableChunks(t *testing.T) {
+	database, _, _ := openTestRoomEnv(t, "api")
+	seedIndexSource(t, database, "src_mix", 2)
+	chunks, err := database.GetSourceChunks("src_mix")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var system string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		req := decodeChatRequest(t, r)
+		system = req.Messages[0].Content
+		body, _ := json.Marshal(map[string]any{
+			"skills": []map[string]any{{"skill_key": "", "display_name": "None"}, {"skill_key": "routing", "display_name": "Routing"}},
+			"assignments": []map[string]any{
+				{"chunk_id": chunks[0].ID, "skill_key": ""},
+				{"chunk_id": chunks[1].ID, "skill_key": "routing"},
+			},
+		})
+		_, _ = w.Write(openaiReply(string(body)))
+	}))
+	defer srv.Close()
+	engine := NewEngine(database, EngineConfig{LLM: ModelConfig{BaseURL: srv.URL, Model: "indexer"}})
+	if err := engine.IndexSource(context.Background(), "default", "src_mix"); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(system, `assign it skill_key ""`) {
+		t.Fatal("prompt does not allow a chunk without a topic")
+	}
+	skills, err := database.ListRoomSkills("default")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(skills) != 1 || skills[0].SkillKey != "routing" {
+		t.Fatalf("skills: %+v, want only routing", skills)
+	}
+	chunks, _ = database.GetSourceChunks("src_mix")
+	if chunks[0].SkillKey != "" || chunks[1].SkillKey != "routing" {
+		t.Fatalf("chunk skills: %q %q", chunks[0].SkillKey, chunks[1].SkillKey)
+	}
+}
