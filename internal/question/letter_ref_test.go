@@ -7,6 +7,8 @@ func TestThinkingAloud(t *testing.T) {
 		"4 is one standard deviation. Wait, recompute carefully with the stated values.": true,
 		"The sum is 9. Let me recompute that.":                                           true,
 		"Wait times are exponential, so the mean is 1/3.":                                false,
+		"That repair would work. Checking directly: after delete_last, head is stale.":   true,
+		"The lock avoids checking directly for contention.":                              false,
 		"Threads wait, then wake. The consumer must wait: it has no data.":               false,
 	} {
 		if got := thinkingAloudRe.MatchString(text); got != want {

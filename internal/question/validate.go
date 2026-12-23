@@ -750,7 +750,7 @@ func isValidItemID(id string) bool {
 }
 
 // thinkingAloudRe matches a model second-guessing itself inside text meant for the learner.
-var thinkingAloudRe = regexp.MustCompile(`(?:^|[.!?:;]\s+)(?:Wait|Hmm|Actually, wait)\b\s*[,.:!-]|(?i:\blet me (?:re-?(?:compute|calculate|check|do|think|consider)|double.check)\b)`)
+var thinkingAloudRe = regexp.MustCompile(`(?:^|[.!?:;]\s+)(?:Wait|Hmm|Actually, wait)\b\s*[,.:!-]|(?i:\blet me (?:re-?(?:compute|calculate|check|do|think|consider)|double.check)\b|\b(?:re-?)?checking (?:this |it )?directly:)`)
 
 // letterRefRe matches prose that names an option by its letter: "option B", "(C)", "D: ...", or a
 // sentence opening with a bare letter ("B must grow"). "A" opens ordinary sentences, so a bare
