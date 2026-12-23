@@ -124,6 +124,19 @@ func (e *Engine) screenQuestion(ctx context.Context, cfg EngineConfig, roomID st
 	return ""
 }
 
+// screenRejection names the kind of rejection screenQuestion gave, for the waiting screen.
+func screenRejection(why string) string {
+	switch {
+	case strings.HasPrefix(why, "too easy"):
+		return "too_easy"
+	case strings.HasPrefix(why, "too hard"):
+		return "too_hard"
+	case strings.HasPrefix(why, "it repeats"):
+		return "repeat"
+	}
+	return "busywork"
+}
+
 type screenReply struct {
 	Route   string `json:"route"`
 	Level   int    `json:"level"`

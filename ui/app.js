@@ -259,6 +259,7 @@
     waitingKicker: $('waiting-kicker'),
     waitingTitle: $('waiting-title'),
     waitingSub: $('waiting-sub'),
+    waitingSteps: $('waiting-steps'),
     waitingAgentBtn: $('waiting-agent-btn'),
     waitingSpacedBtn: $('waiting-spaced-btn'),
 
@@ -2589,6 +2590,33 @@
     dom.clarifyStreaming.hidden = !(state && state.clarify_streaming);
   }
 
+  const BRAIN_STAGES = ['write', 'check', 'solve', 'review'];
+  const DRAFT_REJECTIONS = {
+    too_easy: 'was too easy',
+    too_hard: 'was too hard',
+    repeat: 'was too close to an earlier question',
+    busywork: 'was busywork',
+    wrong_key: 'had an answer that did not check out',
+    invalid: 'was malformed'
+  };
+
+  // Shows what the built-in AI is doing about the next question.
+  function renderWaitingSteps(step) {
+    const at = step ? BRAIN_STAGES.indexOf(step.stage) : -1;
+    dom.waitingSteps.hidden = at < 0;
+    if (at < 0) return;
+    [...dom.waitingSteps.children].forEach((li, i) => {
+      li.firstElementChild.className = 'led' + (i < at ? ' ok' : (i === at ? ' warn' : ''));
+      if (i === at) li.setAttribute('aria-current', 'step'); else li.removeAttribute('aria-current');
+    });
+    const parts = [];
+    if (step.topic) parts.push('Next topic: ' + step.topic + '.');
+    if (step.attempt > 1) {
+      parts.push('Draft ' + step.attempt + ' of ' + step.attempts + ': the last one ' + (DRAFT_REJECTIONS[step.rejected] || 'was rejected') + '.');
+    }
+    if (parts.length) dom.waitingSub.textContent = parts.join(' ');
+  }
+
   function renderRail(state) {
     const meta = app.meta || {};
     const brainMode = String((state && state.brain_mode) || meta.brain_mode || 'agent').toLowerCase();
@@ -2626,6 +2654,7 @@
         ? 'This room\'s questions come from your coding agent. Use COPY AGENT PROMPT and paste it into the agent to start.'
         : 'Waiting for the host\'s coding agent to send the next question.')
       : 'The built-in AI is writing the next question.' + (canUpload() ? ' Upload notes under SOURCES to focus it on your material.' : '');
+    renderWaitingSteps(state && !state.setup ? state.brain_step : null);
 
     const hasFallback = Boolean((meta && meta.has_fallback_llm) || (state && state.has_fallback_llm));
     const canFallback = hasFallback && isRoomHost();

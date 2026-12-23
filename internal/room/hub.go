@@ -182,6 +182,30 @@ type HistoryDetail struct {
 	Revisions    []db.QuestionRevisionRow `json:"revisions,omitempty"`
 }
 
+// BrainStep is what the built-in AI is doing about the next question.
+type BrainStep struct {
+	Stage    string `json:"stage"` // write | check | solve | review
+	Topic    string `json:"topic,omitempty"`
+	Attempt  int    `json:"attempt"` // 1-based
+	Attempts int    `json:"attempts"`
+	// Rejected is why the previous draft was dropped: too_easy | too_hard | repeat | busywork |
+	// wrong_key | invalid. Never the reviewer's own words, which can give answers away.
+	Rejected string `json:"rejected,omitempty"`
+}
+
+// SetBrainStep reports progress on the next question (nil when none is being written). Only a
+// waiting room hears about it: later questions are written while an earlier one is played.
+func (h *Hub) SetBrainStep(step *BrainStep) {
+	h.mu.Lock()
+	h.brainStep = step
+	var msgs []sseDispatch
+	if h.room.State == StateWaitingForQ {
+		msgs = h.buildPerClientStateLocked()
+	}
+	h.mu.Unlock()
+	deliverSSE(msgs)
+}
+
 // DirectiveDTO serializes an active room steering directive cleanly.
 type DirectiveDTO struct {
 	ID         int64  `json:"id"`
@@ -206,13 +230,14 @@ type PublicRoomState struct {
 	// Setup is true until the host presses START; no question is generated or served before.
 	Setup bool `json:"setup"`
 	QuestionSettings
-	TimerRemaining     *int  `json:"timer_remaining"`
-	BufferCount        int   `json:"buffer_count"`
-	SpacedRepDue       int   `json:"spaced_rep_due"`
-	BrainOnline        bool  `json:"brain_online"`
-	LastAgentHeartbeat int64 `json:"last_agent_heartbeat,omitempty"`
-	ClarifyStreaming   bool  `json:"clarify_streaming"`
-	SelfGradeRequired  bool  `json:"self_grade_required,omitempty"`
+	TimerRemaining     *int       `json:"timer_remaining"`
+	BufferCount        int        `json:"buffer_count"`
+	SpacedRepDue       int        `json:"spaced_rep_due"`
+	BrainOnline        bool       `json:"brain_online"`
+	BrainStep          *BrainStep `json:"brain_step,omitempty"` // only in WAITING_FOR_Q
+	LastAgentHeartbeat int64      `json:"last_agent_heartbeat,omitempty"`
+	ClarifyStreaming   bool       `json:"clarify_streaming"`
+	SelfGradeRequired  bool       `json:"self_grade_required,omitempty"`
 	// WeakRev changes whenever this caller's weak-spot notes may have changed (a diagnosis
 	// landed, a note resolved or was dismissed); the client refetches its own notes then. It is
 	// per user (personal state only), so it reveals nothing about other members' notes.
@@ -536,6 +561,7 @@ type Hub struct {
 	lastAgentHB        time.Time
 	brainOnline        bool
 	engineOnline       bool
+	brainStep          *BrainStep // replaced, never modified: snapshots share it
 	closed             bool
 
 	scoredObs  ScoredObserver   // told after learners are scored (see SetScoredObserver)
@@ -3878,6 +3904,10 @@ func (h *Hub) buildSharedBaseLocked() sharedStateBase {
 		Players:            h.buildPlayersWithScoresLocked(h.cachedScores),
 		Directives:         h.cachedDirectives,
 		History:            histPreview,
+	}
+
+	if h.room.State == StateWaitingForQ {
+		st.BrainStep = h.brainStep
 	}
 
 	sb := sharedStateBase{
