@@ -5,6 +5,7 @@ import (
 	"testing"
 
 	"github.com/amuhak/lockin/internal/mastery"
+	"github.com/amuhak/lockin/internal/question"
 	"github.com/amuhak/lockin/internal/room"
 )
 
@@ -49,5 +50,38 @@ func TestGenerationPromptHonoursRoomSettings(t *testing.T) {
 	msgs = buildGenerationMessages(generationPromptInput{})
 	if msgs[0].Content != generationSystemPrompt || strings.Contains(msgs[1].Content, "HOST SETTINGS") {
 		t.Error("zero settings must leave the prompt unconstrained")
+	}
+}
+
+func TestHardRoomsGetTheirOwnRulesAndMoreTime(t *testing.T) {
+	for difficulty, want := range map[string]struct {
+		rules bool
+		timer string
+	}{
+		"hard":     {true, "between 90 and 300"},
+		"medium":   {false, "between 30 and 120"},
+		"adaptive": {false, "between 30 and 120"},
+	} {
+		user := buildGenerationMessages(generationPromptInput{Settings: room.QuestionSettings{QuestionTypes: []string{"numeric"}, Difficulty: difficulty}})[1].Content
+		if strings.Contains(user, "What hard means here") != want.rules || !strings.Contains(user, want.timer) {
+			t.Errorf("%s: want hard rules %v and timer %q:\n%s", difficulty, want.rules, want.timer, user)
+		}
+	}
+	// A host's fixed timer still wins.
+	user := buildGenerationMessages(generationPromptInput{Settings: room.QuestionSettings{QuestionTypes: []string{"numeric"}, Difficulty: "hard", TimerSec: 60}})[1].Content
+	if !strings.Contains(user, `"timer_sec": 60`) || strings.Contains(user, "between 90") {
+		t.Errorf("fixed timer lost:\n%s", user)
+	}
+}
+
+// Hard questions start with a "design" note that gives the trap away; it must not be stored.
+func TestDesignNoteIsDropped(t *testing.T) {
+	norm, errs := question.ValidateAndNormalize([]byte(`{"design":"SECRET trap","title":"Sum","skill":"s","difficulty":4,"type":"numeric","timer_sec":240,
+		"prompt":"What is 40 + 2?","explanation":"Add.","answer":{"value":42,"expr":"40+2","tolerance":0.1}}`), nil, nil)
+	if len(errs) > 0 {
+		t.Fatal(errs)
+	}
+	if strings.Contains(string(norm.CanonicalJSON), "SECRET") {
+		t.Errorf("design note was stored: %s", norm.CanonicalJSON)
 	}
 }
