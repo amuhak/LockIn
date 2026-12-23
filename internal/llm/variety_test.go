@@ -29,6 +29,10 @@ func agreeingSolver(gen http.HandlerFunc) http.Handler {
 		}
 		mu.Lock()
 		defer mu.Unlock()
+		if strings.Contains(string(body), "referee for a disputed") {
+			_, _ = w.Write(openaiReply(`{"why":"checks out","key":"right"}`))
+			return
+		}
 		if strings.Contains(string(body), "blind answer-key verifier") {
 			_, _ = w.Write(openaiReply(`{"value":` + last + `}`))
 			return
@@ -133,6 +137,10 @@ func TestExhaustedSkillRests(t *testing.T) {
 	var asked []string
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		req := decodeChatRequest(t, r)
+		if strings.Contains(req.Messages[0].Content, "referee for a disputed") {
+			_, _ = w.Write(openaiReply(`{"why":"checks out","key":"right"}`))
+			return
+		}
 		if strings.Contains(req.Messages[0].Content, "blind answer-key verifier") {
 			_, _ = w.Write(openaiReply(`{"value":4}`))
 			return

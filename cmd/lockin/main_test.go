@@ -255,7 +255,9 @@ func TestRunBench(t *testing.T) {
 		}
 
 		var content string
-		if strings.Contains(sysPrompt, "blind answer-key verifier") {
+		if strings.Contains(sysPrompt, "referee for a disputed") {
+			content = `{"why":"checks out","key":"right"}`
+		} else if strings.Contains(sysPrompt, "blind answer-key verifier") {
 			// Find which option ID holds the shuffled correct text.
 			correctID := "A"
 			if idx := strings.Index(req.Messages[1].Content, "{"); idx >= 0 {

@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/amuhak/lockin/internal/question"
 	"github.com/amuhak/lockin/internal/room"
 )
 
@@ -88,5 +89,42 @@ func TestDisputeCancelsOnlyWhenBothAgree(t *testing.T) {
 				t.Fatalf("scores = %+v with cancelled=%v", scores, c.cancelled)
 			}
 		})
+	}
+}
+
+func TestNewKeysNeedBothChecks(t *testing.T) {
+	num := numericQuestion(0.01)
+	num.Answer.Value = 42
+	order := &question.QuestionPayload{Title: "Steps", Type: "ordering", Prompt: "Order them.", Explanation: "Because.",
+		Items: []question.Option{{ID: "1", Text: "a"}, {ID: "2", Text: "b"}}, CorrectOrder: []string{"1", "2"}}
+	for _, c := range []struct {
+		name, blind, referee string
+		q                    *question.QuestionPayload
+		ok, fails            bool
+		hint                 string
+	}{
+		{"both accept", `{"value":42}`, `{"why":"","key":"right"}`, num, true, false, ""},
+		{"blind solve disagrees", `{"value":40}`, `{"why":"","key":"right"}`, num, false, false, "solved the question as 40"},
+		{"referee disagrees", `{"value":42}`, `{"why":"It is 41.","key":"wrong"}`, num, false, false, "It is 41."},
+		{"no verdict is not approval", `{"value":42}`, `{"why":"hmm"}`, num, false, true, ""},
+		{"ordering goes to the referee", `{}`, `{"why":"b comes first","key":"wrong"}`, order, false, false, "b comes first"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if strings.Contains(decodeChatRequest(t, r).Messages[0].Content, "referee for a disputed") {
+					_, _ = w.Write(openaiReply(c.referee))
+					return
+				}
+				_, _ = w.Write(openaiReply(c.blind))
+			}))
+			defer srv.Close()
+			ok, hint, err := verifierFor(c.q.Type)(t.Context(), NewClientWithRetryDelay(2, time.Millisecond), "r", ModelConfig{BaseURL: srv.URL, Model: "m"}, c.q)
+			if ok != c.ok || (err != nil) != c.fails || !strings.Contains(hint, c.hint) {
+				t.Fatalf("ok=%v hint=%q err=%v", ok, hint, err)
+			}
+		})
+	}
+	if verifierFor("short_answer") != nil {
+		t.Error("a short answer has no key to check")
 	}
 }

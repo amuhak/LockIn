@@ -456,8 +456,12 @@ func TestHybridModeVerifierGateAndRetry(t *testing.T) {
 	defer genSrv.Close()
 
 	verSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		verCalls.Add(1)
 		req := decodeChatRequest(t, r)
+		if strings.Contains(req.Messages[0].Content, "referee for a disputed") {
+			_, _ = w.Write(openaiReply(`{"why":"checks out","key":"right"}`))
+			return
+		}
+		verCalls.Add(1)
 		userMsg := req.Messages[len(req.Messages)-1].Content
 
 		// Blind verifier MUST NOT receive generator's "correct" or "explanation"!
@@ -729,6 +733,10 @@ func TestRunBench(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		req := decodeChatRequest(t, r)
 		sys := req.Messages[0].Content
+		if strings.Contains(sys, "referee for a disputed") {
+			_, _ = w.Write(openaiReply(`{"why":"checks out","key":"right"}`))
+			return
+		}
 		if strings.Contains(sys, "blind answer-key verifier") {
 			_, _ = w.Write(openaiReply(`{"correct":["A"],"value":42}`))
 			return
