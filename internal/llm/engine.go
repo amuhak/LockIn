@@ -821,6 +821,8 @@ JSON RULES:
    - Never reveal the answer in "title" or "visual.alt".
    - Options and items are shuffled after you write them: in "explanation" name each one by its content ("the push_back at full capacity"), never by letter, number or position.
    - Every wrong option must be the result of a specific, plausible mistake.
+   - Put multi-line code in a triple-backtick fence with its language, in the prompt and in options.
+   - Exactly the keyed options may be right: a version with a harmless extra step, or that only differs in style, is also right.
    - Option text is the final text shown to the learner: no escape tricks, code calls or notes to yourself.
    - A numeric answer may only depend on values given in the prompt. State every constant it uses, including hardware costs, defaults and approximations.
    - Check the given data is possible: probabilities of disjoint cases must not sum to more than 1 (exactly 1 if they cover everything), and code must compile unless that is the point.
@@ -977,7 +979,7 @@ func verifyChoiceQuestion(
 		return false, "", err
 	}
 
-	sysPrompt := `You are an independent blind answer-key verifier. Solve the multiple-choice question strictly from the prompt and options provided. Output ONLY valid JSON: {"correct": ["A"]} (or multiple IDs like ["A","C"] when exact_count > 1). If no option is exactly right, output {"correct": []}; never pick the closest one.`
+	sysPrompt := `You are an independent blind answer-key verifier. Solve the multiple-choice question strictly from the prompt and options provided. Output ONLY valid JSON: {"correct": ["A"]} (or multiple IDs like ["A","C"] when exact_count > 1). Judge every option on its own and list ALL that are right, even when the question asks for one. If no option is exactly right, output {"correct": []}; never pick the closest one.`
 	userPrompt := "Question to solve:\n" + string(blindBytes)
 
 	ctx = usage.With(ctx, usage.Tag{RoomID: roomID, Purpose: usage.PurposeVerify})
