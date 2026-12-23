@@ -506,6 +506,12 @@
         <p class="rams-waiting-sub" id="waiting-sub">
           Connect a coding agent or wait for the adaptive brain to push the next problem into the room queue.
         </p>
+        <ol class="rams-steps" id="waiting-steps" aria-label="What the AI is doing" hidden>
+          <li><span class="led" aria-hidden="true"></span>Write a question</li>
+          <li><span class="led" aria-hidden="true"></span>Check the level, and that it is new and worth asking</li>
+          <li><span class="led" aria-hidden="true"></span>Solve it without seeing the answer</li>
+          <li><span class="led" aria-hidden="true"></span>Second opinion on the answer (can take a minute)</li>
+        </ol>
         <div class="rams-chips">
           <button type="button" class="rams-chip" id="waiting-agent-btn">COPY AGENT PROMPT</button>
           <button type="button" class="rams-chip" id="waiting-spaced-btn" title="Spaced repetition: replays questions due for review. No AI cost." hidden>PLAY SPACED-REP REPLAY</button>

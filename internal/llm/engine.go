@@ -462,10 +462,16 @@ func (e *Engine) generateAndPushQuestion(
 	// genErr records a transport/API failure (after the client's own retries); like exhausted
 	// validation retries it routes to the spaced-replay fallback below instead of returning early.
 	var genErr error
+	rejected := ""
+	defer h.SetBrainStep(nil)
 	for attempt := 0; attempt < maxGenerationAttempts && genErr == nil; attempt++ {
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
+		step := func(stage string) {
+			h.SetBrainStep(&room.BrainStep{Stage: stage, Topic: target.DisplayName, Attempt: attempt + 1, Attempts: maxGenerationAttempts, Rejected: rejected})
+		}
+		step("write")
 
 		rawJSON, _, err := e.client.ChatCompletionJSON(ctx, roomID, cfg.LLM, messages, 0.7, generationMaxTokens)
 		if err != nil {
@@ -477,19 +483,24 @@ func (e *Engine) generateAndPushQuestion(
 		if len(verrs) > 0 {
 			logRejected(roomID, target.SkillKey, attempt, formatValidationErrors(verrs))
 			messages = appendRetryFeedback(messages, string(rawJSON), formatValidationErrors(verrs))
+			rejected = "invalid"
 			continue
 		}
 
+		step("check")
 		lastTry := attempt == maxGenerationAttempts-1
 		if why := e.screenQuestion(ctx, cfg, roomID, norm.Payload, target.Difficulty, settings.Interview, earlier, lastTry); why != "" {
 			logRejected(roomID, target.SkillKey, attempt, why)
 			messages = appendFreshStart(messages, norm.Payload, why)
+			rejected = screenRejection(why)
 			continue
 		}
 
 		if verify := verifierFor(norm.QType); verify != nil {
+			step("solve")
 			verified, hint, vErr := verify(ctx, e.client, roomID, pickVerifierOrLLM(cfg), norm.Payload)
 			if vErr == nil && verified {
+				step("review")
 				if wrong, why := e.codeReviewKey(ctx, cfg, roomID, norm.Payload); wrong {
 					verified, hint = false, "a reviewer who ran code found the key wrong: "+why
 				}
@@ -501,6 +512,7 @@ func (e *Engine) generateAndPushQuestion(
 			if !verified {
 				logRejected(roomID, target.SkillKey, attempt, hint)
 				messages = appendRetryFeedback(messages, string(rawJSON), hint)
+				rejected = "wrong_key"
 				continue
 			}
 		}
@@ -520,6 +532,7 @@ func (e *Engine) generateAndPushQuestion(
 			_, recentDedup = e.loadRecentQuestionContext(roomID, res.RecentTitles)
 			logRejected(roomID, target.SkillKey, attempt, rej.Error())
 			messages = appendRetryFeedback(messages, string(rawJSON), rej.Error())
+			rejected = "invalid"
 			continue
 		}
 		return pushErr
