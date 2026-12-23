@@ -6064,8 +6064,15 @@
         const optBtn = dom.optionsList.children[Number(e.key) - 1];
         if (optBtn && !optBtn.disabled && !app.lockedIn) optBtn.click();
       } else if (e.key === 'Enter' && phase === 'ACTIVE') {
-        if (onControl || e.repeat) return;
+        // A clicked answer keeps the focus, where Enter would press it again. Enter locks in instead
+        // (Space still presses it), except that it picks a single-choice option not yet chosen.
+        const opt = activeEl && activeEl.closest('#options-list .rams-opt');
+        const onAnswer = opt || (activeEl && activeEl.closest('#ordering-list button'));
+        const picksIt = opt && q && String(q.type || q.q_type || 'single').toLowerCase() === 'single' &&
+          opt.getAttribute('aria-pressed') !== 'true';
+        if ((onControl && !onAnswer) || picksIt) return;
         e.preventDefault();
+        if (e.repeat) return;
         lockInCurrent();
       } else if ((e.key === 'n' || e.key === 'N') && phase === 'REVEALED') {
         if (onControl) return;
