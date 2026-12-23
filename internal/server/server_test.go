@@ -1030,6 +1030,9 @@ func TestServerHostedMultiRoomSSEAndFallbackAPI(t *testing.T) {
 	// Mock OpenAI-compatible LLM server
 	mockLLM := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		qJSON := `{"title":"LLM Generated Fallback Q","skill":"tcp_flow","difficulty":2,"type":"numeric","timer_sec":60,"explanation":"Window is 64 KB.","answer":{"value":64,"expr":"32*2","tolerance":0.1,"unit":"KB"},"prompt":"Compute 32 * 2 KB."}`
+		if body, _ := io.ReadAll(r.Body); strings.Contains(string(body), "blind answer-key verifier") {
+			qJSON = `{"value":64}`
+		}
 		resp := map[string]any{
 			"choices": []map[string]any{
 				{"message": map[string]any{"content": qJSON}},

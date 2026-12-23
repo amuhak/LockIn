@@ -299,7 +299,7 @@ func TestFairQueueRoundRobinAndCancel(t *testing.T) {
 
 func TestRetry503AndPushSuccessInAPIMode(t *testing.T) {
 	var attempts atomic.Int32
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	srv := httptest.NewServer(agreeingSolver(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/v1/chat/completions" {
 			http.NotFound(w, r)
 			return
@@ -730,7 +730,7 @@ func TestRunBench(t *testing.T) {
 		req := decodeChatRequest(t, r)
 		sys := req.Messages[0].Content
 		if strings.Contains(sys, "blind answer-key verifier") {
-			_, _ = w.Write(openaiReply(`{"correct":["A"]}`))
+			_, _ = w.Write(openaiReply(`{"correct":["A"],"value":42}`))
 			return
 		}
 
@@ -792,7 +792,7 @@ func TestRunBench(t *testing.T) {
 	if report.ValidationFailures != 1 {
 		t.Fatalf("expected ValidationFailures=1, got %d", report.ValidationFailures)
 	}
-	if report.VerifierPassed != 1 || report.VerifierFailed != 0 {
+	if report.VerifierPassed != 2 || report.VerifierFailed != 0 {
 		t.Fatalf("unexpected verifier stats: %+v", report)
 	}
 	if report.VisualCounts["latex"] != 1 || report.VisualCounts["svg"] != 1 {
@@ -897,7 +897,7 @@ func TestRefreshRoomLifecycle(t *testing.T) {
 	joinOnlinePlayer(t, h, "Eve")
 
 	var calls atomic.Int32
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	srv := httptest.NewServer(agreeingSolver(func(w http.ResponseWriter, r *http.Request) {
 		n := calls.Add(1)
 		q, _ := json.Marshal(map[string]any{
 			"title":       fmt.Sprintf("Refresh Question %d", n),

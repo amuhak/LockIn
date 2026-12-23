@@ -2566,6 +2566,11 @@ a:focus-visible,
   font-weight: 600;
 }
 
+/* Page and panel scrollbars follow the theme instead of the browser's bright default. */
+html {
+  scrollbar-color: var(--fg-mute) var(--bg-recess);
+}
+
 /* Horizontal scrollbar under wide KaTeX output: themed, not the browser's bright default (#64) */
 .rams-latex-scope,
 .rams-scope {

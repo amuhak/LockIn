@@ -723,6 +723,16 @@
     document.querySelectorAll('.rams-latex-scope').forEach(fitLatexScope);
   });
 
+  // BEGIN LATEX FIGURE
+  // KaTeX takes bare TeX, but models often wrap a figure's content in $$, \[ \] or $.
+  function bareLatex(content) {
+    const s = String(content || '').trim();
+    const m = /^\$\$([\s\S]+)\$\$$/.exec(s) || /^\\\[([\s\S]+)\\\]$/.exec(s) || /^\\\(([\s\S]+)\\\)$/.exec(s) || /^\$([\s\S]+)\$$/.exec(s);
+    // An inner $ means several formulas or mixed text: leave that alone.
+    return m && !/(^|[^\\])\$/.test(m[1]) ? m[1].trim() : s;
+  }
+  // END LATEX FIGURE
+
   function renderMathSnippet(expr, displayMode) {
     if (window.katex && typeof window.katex.renderToString === 'function') {
       try {
@@ -1121,7 +1131,7 @@
       div.className = 'rams-latex-scope';
       if (window.katex && typeof window.katex.render === 'function') {
         try {
-          window.katex.render(content, div, {
+          window.katex.render(bareLatex(content), div, {
             displayMode: true,
             throwOnError: false,
             trust: false

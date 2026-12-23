@@ -1,0 +1,116 @@
+package llm
+
+import (
+	"slices"
+	"strings"
+)
+
+const (
+	// failedSkillRest is how many accepted questions a skill sits out after every attempt at a
+	// new question on it was rejected.
+	failedSkillRest = 10
+	// typeWindow is how many recent questions preferredType looks at.
+	typeWindow = 12
+	// maxSkillStems and skillStemChars bound the "already asked on this skill" list.
+	maxSkillStems  = 6
+	skillStemChars = 220
+)
+
+type restingSkill struct {
+	key  string
+	left int // accepted questions it still sits out
+}
+
+// restSkill makes targeting pass over skill in roomID for the next failedSkillRest questions.
+func (e *Engine) restSkill(roomID, skill string) {
+	e.restMu.Lock()
+	defer e.restMu.Unlock()
+	rest := slices.DeleteFunc(e.resting[roomID], func(r restingSkill) bool { return r.key == skill })
+	e.resting[roomID] = append(rest, restingSkill{skill, failedSkillRest})
+}
+
+// restingSkills lists the room's resting skills, longest-resting first.
+func (e *Engine) restingSkills(roomID string) []string {
+	e.restMu.Lock()
+	defer e.restMu.Unlock()
+	out := make([]string, 0, len(e.resting[roomID]))
+	for _, r := range e.resting[roomID] {
+		out = append(out, r.key)
+	}
+	return out
+}
+
+// tickRestingSkills counts one accepted question towards every rest in roomID.
+func (e *Engine) tickRestingSkills(roomID string) {
+	e.restMu.Lock()
+	defer e.restMu.Unlock()
+	rest := e.resting[roomID]
+	for i := range rest {
+		rest[i].left--
+	}
+	e.resting[roomID] = slices.DeleteFunc(rest, func(r restingSkill) bool { return r.left <= 0 })
+}
+
+// recentSkillStems returns the openings of the room's latest questions on skill.
+func (e *Engine) recentSkillStems(roomID, skill string) []string {
+	if e.db == nil {
+		return nil
+	}
+	prompts, err := e.db.ListRecentSkillPrompts(roomID, skill, maxSkillStems)
+	if err != nil {
+		return nil
+	}
+	for i, p := range prompts {
+		prompts[i] = truncateChars(strings.Join(strings.Fields(p), " "), skillStemChars)
+	}
+	return prompts
+}
+
+// preferredType picks the allowed type furthest below its share of the room's recent questions,
+// or "" when only one type is allowed. Left alone, models write almost only single and numeric.
+func (e *Engine) preferredType(roomID string, allowed []string) string {
+	if len(allowed) < 2 || e.db == nil {
+		return ""
+	}
+	rows, err := e.db.ListRecentDedupInfo(roomID, typeWindow)
+	if err != nil {
+		return ""
+	}
+	recent := make([]string, 0, len(rows))
+	for _, r := range rows {
+		recent = append(recent, r.QType)
+	}
+	return pickType(allowed, recent)
+}
+
+// typeShare weights the types that suit most skills twice as high as the rest.
+func typeShare(t string) int {
+	if t == "single" || t == "numeric" {
+		return 2
+	}
+	return 1
+}
+
+func pickType(allowed, recent []string) string {
+	best, bestLoad := "", 0.0
+	for _, t := range allowed {
+		n := 0
+		for _, r := range recent {
+			if r == t {
+				n++
+			}
+		}
+		// A type used most recently waits its turn on ties.
+		load := float64(n) / float64(typeShare(t))
+		if len(recent) > 0 && recent[0] == t {
+			load += 0.01
+		}
+		if best == "" || load < bestLoad {
+			best, bestLoad = t, load
+		}
+	}
+	if !slices.Contains(allowed, best) {
+		return ""
+	}
+	return best
+}
