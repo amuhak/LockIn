@@ -2025,6 +2025,17 @@ func stepUserSkillMasteryTx(tx *sql.Tx, userID, roomID, skillKey string, score f
 		WHERE user_id = ? AND room_id = ? AND skill_key = ?`,
 		userID, roomID, skillKey,
 	).Scan(&st.mastery, &st.difficulty, &st.consecHigh, &st.consecLow, &st.attempts, &prevMissNote)
+	if errors.Is(err, sql.ErrNoRows) {
+		// A first answer counts from the level of the question it answers.
+		err = tx.QueryRow(`
+			SELECT q.difficulty
+			FROM submissions s
+			JOIN questions q ON q.id = s.question_id
+			WHERE s.user_id = ? AND q.room_id = ? AND q.skill_key = ?
+			ORDER BY q.id DESC LIMIT 1`,
+			userID, roomID, skillKey,
+		).Scan(&st.difficulty)
+	}
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return err
 	}
@@ -2102,7 +2113,7 @@ func (d *DB) RebuildUserSkillMastery(userID, roomID, skillKey string) error {
 func rebuildUserSkillMasteryTx(tx *sql.Tx, userID, roomID, skillKey string) error {
 	now := time.Now().Unix()
 	rows, err := tx.Query(`
-			SELECT s.score, COALESCE(q.title, ''), COALESCE(s.feedback, '')
+			SELECT s.score, COALESCE(q.title, ''), COALESCE(s.feedback, ''), q.difficulty
 			FROM submissions s
 			JOIN questions q ON q.id = s.question_id
 			WHERE s.user_id = ?
@@ -2121,11 +2132,12 @@ func rebuildUserSkillMasteryTx(tx *sql.Tx, userID, roomID, skillKey string) erro
 		score    float64
 		title    string
 		feedback string
+		level    int
 	}
 	var subs []scoredSub
 	for rows.Next() {
 		var sub scoredSub
-		if err := rows.Scan(&sub.score, &sub.title, &sub.feedback); err != nil {
+		if err := rows.Scan(&sub.score, &sub.title, &sub.feedback, &sub.level); err != nil {
 			return err
 		}
 		subs = append(subs, sub)
@@ -2144,6 +2156,7 @@ func rebuildUserSkillMasteryTx(tx *sql.Tx, userID, roomID, skillKey string) erro
 	}
 
 	st := initialMasteryState()
+	st.difficulty = subs[0].level // as in stepUserSkillMasteryTx
 	var lastMissNote sql.NullString
 	for _, sub := range subs {
 		sc := clampScore(sub.score)
