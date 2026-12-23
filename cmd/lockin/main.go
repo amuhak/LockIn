@@ -136,6 +136,8 @@ type serveConfig struct {
 	LLMAPIKey          string
 	LLMModel           string
 	VerifierURL        string
+	CodeReviewURL      string
+	CodeReviewModel    string
 	VerifierAPIKey     string
 	VerifierModel      string
 	LLMMaxConcurrency  int
@@ -258,6 +260,8 @@ func parseServeConfig(args []string, getenv func(string) string) (*serveConfig, 
 	fsFlags.StringVar(&cfg.LLMAPIKey, "llm-api-key", envStr(getenv, "LOCKIN_LLM_API_KEY", ""), "Primary LLM API key (env: LOCKIN_LLM_API_KEY)")
 	fsFlags.StringVar(&cfg.LLMModel, "llm-model", envStr(getenv, "LOCKIN_LLM_MODEL", ""), "Primary LLM model name (env: LOCKIN_LLM_MODEL)")
 	fsFlags.StringVar(&cfg.VerifierURL, "verifier-url", envStr(getenv, "LOCKIN_VERIFIER_URL", ""), "Optional secondary verifier/tutor LLM base URL (env: LOCKIN_VERIFIER_URL)")
+	fsFlags.StringVar(&cfg.CodeReviewURL, "code-review-url", envStr(getenv, "LOCKIN_CODE_REVIEW_URL", ""), "Optional LLM base URL whose model can run code; reviews each answer key as an extra check (env: LOCKIN_CODE_REVIEW_URL)")
+	fsFlags.StringVar(&cfg.CodeReviewModel, "code-review-model", envStr(getenv, "LOCKIN_CODE_REVIEW_MODEL", ""), "Model name for --code-review-url (env: LOCKIN_CODE_REVIEW_MODEL)")
 	fsFlags.StringVar(&cfg.VerifierAPIKey, "verifier-api-key", envStr(getenv, "LOCKIN_VERIFIER_API_KEY", ""), "Secondary verifier LLM API key (env: LOCKIN_VERIFIER_API_KEY)")
 	fsFlags.StringVar(&cfg.VerifierModel, "verifier-model", envStr(getenv, "LOCKIN_VERIFIER_MODEL", ""), "Secondary verifier LLM model name (env: LOCKIN_VERIFIER_MODEL)")
 	fsFlags.IntVar(&cfg.LLMMaxConcurrency, "llm-max-concurrency", defLLMConcurrency, "Max concurrent outbound LLM requests across rooms (env: LOCKIN_LLM_MAX_CONCURRENCY)")
@@ -511,6 +515,8 @@ func runServe(args []string) error {
 			APIKey:  cfg.VerifierAPIKey,
 			Model:   cfg.VerifierModel,
 		},
+		// Low effort is enough: the code settles the question, and most reviews then take seconds.
+		CodeReviewer:   llm.ModelConfig{BaseURL: strings.TrimSpace(cfg.CodeReviewURL), Model: strings.TrimSpace(cfg.CodeReviewModel), ReasoningEffort: "low"},
 		MaxConcurrency: cfg.LLMMaxConcurrency,
 		ThinkingTokens: cfg.LLMThinkingTokens,
 	})
@@ -711,6 +717,9 @@ func printServeBanner(cfg *serveConfig, rawToken string, hasLLM bool) {
 	fmt.Printf("  Uploads Dir : %s\n", cfg.UploadsDir)
 	fmt.Printf("  LLM Engine  : %s\n", llmStatus)
 	fmt.Printf("  Verifier    : %s\n", verifierStatus)
+	if cfg.CodeReviewURL != "" {
+		fmt.Printf("  Code review : enabled (%s @ %s)\n", cfg.CodeReviewModel, cfg.CodeReviewURL)
+	}
 	fmt.Printf("  Vision      : %s\n\n", visionStatus)
 
 	if !cfg.Hosted {

@@ -480,6 +480,11 @@ func (e *Engine) generateAndPushQuestion(
 
 		if verify := verifierFor(norm.QType); verify != nil {
 			verified, hint, vErr := verify(ctx, e.client, roomID, pickVerifierOrLLM(cfg), norm.Payload)
+			if vErr == nil && verified {
+				if wrong, why := e.codeReviewKey(ctx, cfg, roomID, norm.Payload); wrong {
+					verified, hint = false, "a reviewer who ran code found the key wrong: "+why
+				}
+			}
 			if vErr != nil {
 				genErr = vErr
 				continue

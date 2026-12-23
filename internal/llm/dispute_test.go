@@ -128,3 +128,40 @@ func TestNewKeysNeedBothChecks(t *testing.T) {
 		t.Error("a short answer has no key to check")
 	}
 }
+
+func TestCodeReviewKey(t *testing.T) {
+	q := numericQuestion(0.01)
+	for name, c := range map[string]struct {
+		status int
+		reply  string
+		wrong  bool
+		why    string
+	}{
+		"wrong, after prose with braces": {200, `Ran $\frac{1}{2}$ and {"x": 1}.` + "\n" + `{"why": "Only \"4\" nodes change.", "key": "wrong"}`, true, `Only "4" nodes change.`},
+		"LaTeX in the reason":            {200, `{"why": "It is $\frac{3}{7}$.", "key": "wrong"}`, true, `It is $\frac{3}{7}$.`},
+		"right":                          {200, `{"why": "ok", "key": "right"}`, false, "ok"},
+		"last verdict counts":            {200, `{"why": "a", "key": "wrong"} no: {"why": "b", "key": "right"}`, false, "b"},
+		"no verdict passes":              {200, `I am not sure.`, false, ""},
+		"server down passes":             {400, `{}`, false, ""},
+	} {
+		t.Run(name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if sys := decodeChatRequest(t, r).Messages[0].Content; !strings.Contains(sys, "You can run Python") {
+					t.Error("the reviewer was not told it can run code")
+				}
+				w.WriteHeader(c.status)
+				_, _ = w.Write(openaiReply(c.reply))
+			}))
+			defer srv.Close()
+			eng := NewEngine(nil, EngineConfig{RetryBaseDelay: time.Millisecond})
+			defer eng.CloseAll()
+			if wrong, _ := eng.codeReviewKey(t.Context(), EngineConfig{}, "r", q); wrong {
+				t.Error("reviewed without a reviewer")
+			}
+			wrong, why := eng.codeReviewKey(t.Context(), EngineConfig{CodeReviewer: ModelConfig{BaseURL: srv.URL, Model: "think"}}, "r", q)
+			if wrong != c.wrong || why != c.why {
+				t.Errorf("wrong=%v why=%q", wrong, why)
+			}
+		})
+	}
+}

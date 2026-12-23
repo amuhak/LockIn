@@ -69,6 +69,7 @@ func (c ModelConfig) ChatCompletionsURL() string {
 type EngineConfig struct {
 	LLM            ModelConfig   `json:"llm"`
 	Verifier       ModelConfig   `json:"verifier"`
+	CodeReviewer   ModelConfig   `json:"code_reviewer"` // optional: a server whose model can run code
 	MaxConcurrency int           `json:"max_concurrency"`
 	ThinkingTokens int           `json:"thinking_tokens"` // see Client.SetThinkingTokens
 	RetryBaseDelay time.Duration `json:"-"`
