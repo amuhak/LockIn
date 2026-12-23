@@ -716,6 +716,50 @@
   }
   // END CODE BLOCKS
 
+  // BEGIN MARKDOWN TABLES
+  // A table row's cells. A | inside `code`, $math$ or after a backslash does not end a cell.
+  function tableCells(line) {
+    const cells = (line.trim().replace(/^\|/, '').match(/(?:\\.|`[^`]*`|\$[^$]*\$|[^|])+|\|/g) || []).reduce((out, tok) => {
+      if (tok === '|') out.push('');
+      else out[out.length - 1] += tok;
+      return out;
+    }, ['']);
+    if (cells.length > 1 && cells[cells.length - 1].trim() === '') cells.pop(); // the closing |
+    return cells.map((c) => c.trim().replace(/\\\|/g, '|'));
+  }
+
+  // Splits text into plain strings and tables ({ head, align, rows }). Code fences stay whole.
+  function splitTables(raw) {
+    const lines = String(raw).split(/\r?\n/);
+    const isRule = (l) => l !== undefined && l.includes('|') && /^\s*\|?\s*:?-+:?\s*(\|\s*:?-+:?\s*)*\|?\s*$/.test(l);
+    const out = [];
+    let text = [];
+    let fenced = false;
+    for (let i = 0; i < lines.length; i++) {
+      if (/^\s*```/.test(lines[i])) fenced = !fenced;
+      const head = !fenced && lines[i].includes('|') && isRule(lines[i + 1]) ? tableCells(lines[i]) : null;
+      const rule = head && tableCells(lines[i + 1]);
+      if (!head || rule.length !== head.length) {
+        text.push(lines[i]);
+        continue;
+      }
+      if (text.join('').trim()) out.push(text.join('\n').replace(/\n+$/, ''));
+      text = [];
+      const align = rule.map((c) => (/^:-+:$/.test(c) ? 'center' : /-:$/.test(c) ? 'right' : 'left'));
+      const rows = [];
+      for (i += 2; i < lines.length && lines[i].includes('|'); i++) {
+        const cells = tableCells(lines[i]);
+        rows.push(head.map((_, k) => cells[k] || ''));
+      }
+      i--;
+      while (i + 1 < lines.length && !lines[i + 1].trim()) i++; // the table has its own margin
+      out.push({ head, align, rows });
+    }
+    if (text.join('').trim()) out.push(text.join('\n'));
+    return out;
+  }
+  // END MARKDOWN TABLES
+
   // Display math cannot wrap: shrink it to fit a narrow scope (floor 75% so it stays
   // readable; below that it scrolls sideways and a visible hint says so).
   function fitLatexScope(div) {
@@ -764,7 +808,7 @@
 
   /**
    * Escapes HTML strictly, renders $$...$$ and $...$ via KaTeX (trust: false),
-   * renders `code` and **bold** safely, and preserves line breaks.
+   * renders `code`, **bold** and Markdown tables safely, and preserves line breaks.
    */
   function renderMathAndText(el, text) {
     if (!el) return;
@@ -773,6 +817,17 @@
       return;
     }
     const raw = String(text);
+    const parts = raw.includes('|') ? splitTables(raw) : [raw];
+    el.innerHTML = parts.map((p) => (typeof p === 'string' ? inlineHtml(p) : tableHtml(p))).join('');
+  }
+
+  function tableHtml(t) {
+    const row = (cells, tag) => '<tr>' + cells.map((c, i) => '<' + tag + ' class="is-' + t.align[i] + '">' + inlineHtml(c) + '</' + tag + '>').join('') + '</tr>';
+    return '<div class="rams-md-table-wrap"><table class="rams-md-table"><thead>' + row(t.head, 'th') + '</thead><tbody>' +
+      t.rows.map((r) => row(r, 'td')).join('') + '</tbody></table></div>';
+  }
+
+  function inlineHtml(raw) {
     // Inline $...$ follows Pandoc's rule so prices stay text ("$6 each ... for $1"): the opening $
     // is followed by a non-space, the closing $ is preceded by a non-space and not followed by a
     // digit. \$ is a literal dollar sign.
@@ -804,7 +859,7 @@
     if (lastIndex < raw.length) {
       out += formatPlainText(raw.slice(lastIndex));
     }
-    el.innerHTML = out;
+    return out;
   }
 
   function utf8ToBase64(str) {

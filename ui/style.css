@@ -561,6 +561,33 @@ code, pre {
   white-space: pre;
 }
 
+.rams-md-table-wrap {
+  margin: 12px 0;
+  overflow-x: auto;
+}
+
+.rams-md-table {
+  border-collapse: collapse;
+  font-size: 0.92em;
+  line-height: 1.4;
+}
+
+.rams-md-table th,
+.rams-md-table td {
+  padding: 6px 12px;
+  border: 1px solid var(--rule);
+  text-align: left;
+  font-variant-numeric: tabular-nums;
+}
+
+.rams-md-table th {
+  background: var(--bg-recess);
+  font-weight: 600;
+}
+
+.rams-md-table .is-right { text-align: right; }
+.rams-md-table .is-center { text-align: center; }
+
 .rams-opt-text .rams-code {
   margin: 0;
 }
