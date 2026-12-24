@@ -63,12 +63,13 @@ It is worthwhile if a candidate who understands the topic can answer by thinking
 First say what the candidate must do in their head after understanding the question. Output ONLY valid JSON: {"work": "one sentence", "verdict": "worthwhile" or "busywork"}`
 
 // earlierQuestions lists the gist of questions already asked, for screenQuestion: the latest in the
-// room, since clones also turn up under another skill's name, and the latest on skill.
-func (e *Engine) earlierQuestions(roomID, skill string) []string {
+// room, since clones also turn up under another skill's name, and the latest on skill. What learner
+// missed and has not made up for is left out: they should get that idea again in other clothes.
+func (e *Engine) earlierQuestions(roomID, skill, learner string) []string {
 	if e.db == nil {
 		return nil
 	}
-	rows, err := e.db.ListEarlierQuestions(roomID, skill, earlierRoomQuestions, earlierSkillQuestions)
+	rows, err := e.db.ListEarlierQuestions(roomID, skill, learner, earlierRoomQuestions, earlierSkillQuestions)
 	if err != nil {
 		log.Printf("lockin: room %s: %v", roomID, err)
 		return nil

@@ -5,6 +5,8 @@ import (
 	"regexp"
 	"slices"
 	"strings"
+
+	"github.com/amuhak/lockin/internal/mastery"
 )
 
 const (
@@ -53,12 +55,21 @@ func (e *Engine) tickRestingSkills(roomID string) {
 	e.resting[roomID] = slices.DeleteFunc(rest, func(r restingSkill) bool { return r.left <= 0 })
 }
 
-// recentSkillStems returns the openings of the room's latest questions on skill.
-func (e *Engine) recentSkillStems(roomID, skill string) []string {
+// drilledLearner is the learner a question is written for, or one of them for a shared weak spot.
+func drilledLearner(t mastery.TargetRecommendation) string {
+	if t.TargetUserID == "" && len(t.TargetUserIDs) > 0 {
+		return t.TargetUserIDs[0]
+	}
+	return t.TargetUserID
+}
+
+// recentSkillStems returns the openings of the room's latest questions on skill, without the ones
+// learner missed and may meet again in another form.
+func (e *Engine) recentSkillStems(roomID, skill, learner string) []string {
 	if e.db == nil {
 		return nil
 	}
-	prompts, err := e.db.ListRecentSkillPrompts(roomID, skill, maxSkillStems)
+	prompts, err := e.db.ListRecentSkillPrompts(roomID, skill, learner, maxSkillStems)
 	if err != nil {
 		return nil
 	}

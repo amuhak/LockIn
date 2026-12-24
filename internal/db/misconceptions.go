@@ -711,16 +711,24 @@ func (d *DB) RecentQuestionSkills(roomID string, n int) ([]string, error) {
 // EarlierQuestion is the gist of a question already asked in a room.
 type EarlierQuestion struct{ Title, Prompt, Explanation string }
 
+// notOpenMiss leaves out the questions (alias q) that learner ? missed and has not made up for since
+// with a right answer on the same skill. Asking for that idea again is the point of drilling it.
+const notOpenMiss = `NOT EXISTS (
+	SELECT 1 FROM submissions m WHERE m.question_id = q.id AND m.user_id = ? AND m.score < 0.5
+	AND NOT EXISTS (SELECT 1 FROM submissions s JOIN questions l ON l.id = s.question_id
+		WHERE s.user_id = m.user_id AND s.score >= 0.9 AND l.room_id = q.room_id AND l.skill_key = q.skill_key
+		AND l.is_spaced_replay = 0 AND l.id > q.id))`
+
 // ListEarlierQuestions returns the room's latest n questions and its latest perSkill questions on
-// skill, newest first, without replays and questions that were never shown.
-func (d *DB) ListEarlierQuestions(roomID, skill string, n, perSkill int) ([]EarlierQuestion, error) {
+// skill, newest first, without replays, questions that were never shown and open misses of learner.
+func (d *DB) ListEarlierQuestions(roomID, skill, learner string, n, perSkill int) ([]EarlierQuestion, error) {
 	rows, err := d.sql.Query(`
-		WITH q AS (SELECT id, title, skill_key, payload_json FROM questions
-			WHERE room_id = ?1 AND is_spaced_replay = 0 AND status != 'flushed')
+		WITH e AS (SELECT q.id, q.title, q.skill_key, q.payload_json FROM questions q
+			WHERE q.room_id = ? AND q.is_spaced_replay = 0 AND q.status != 'flushed' AND `+notOpenMiss+`)
 		SELECT title, COALESCE(json_extract(payload_json, '$.prompt'), ''), COALESCE(json_extract(payload_json, '$.explanation'), '')
-		FROM q WHERE id IN (SELECT id FROM q ORDER BY id DESC LIMIT ?3)
-			OR id IN (SELECT id FROM q WHERE skill_key = ?2 ORDER BY id DESC LIMIT ?4)
-		ORDER BY id DESC`, roomID, skill, n, perSkill)
+		FROM e WHERE id IN (SELECT id FROM e ORDER BY id DESC LIMIT ?)
+			OR id IN (SELECT id FROM e WHERE skill_key = ? ORDER BY id DESC LIMIT ?)
+		ORDER BY id DESC`, roomID, learner, n, skill, perSkill)
 	if err != nil {
 		return nil, fmt.Errorf("db.ListEarlierQuestions: %w", err)
 	}

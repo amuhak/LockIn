@@ -479,7 +479,7 @@ func (e *Engine) generateAndPushQuestion(
 	recentTitles, recentDedup := e.loadRecentQuestionContext(roomID, res.RecentTitles)
 	chunksPrompt, usedChunks := e.buildSourceContext(roomID, target, prof)
 
-	earlier := e.earlierQuestions(roomID, target.SkillKey)
+	earlier := e.earlierQuestions(roomID, target.SkillKey, drilledLearner(target))
 	angles := e.shuffledAngles()
 	messages := buildGenerationMessages(generationPromptInput{
 		RoomTitle:    h.RoomMetaSnapshot().Title,
@@ -490,7 +490,7 @@ func (e *Engine) generateAndPushQuestion(
 		RecentTitles: recentTitles,
 		SourceChunks: chunksPrompt,
 		Settings:     settings,
-		SkillStems:   e.recentSkillStems(roomID, target.SkillKey),
+		SkillStems:   e.recentSkillStems(roomID, target.SkillKey, drilledLearner(target)),
 		PreferType:   e.preferredType(roomID, settings.QuestionTypes),
 		Angle:        angles[0],
 	})

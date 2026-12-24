@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/amuhak/lockin/internal/db"
 	"github.com/amuhak/lockin/internal/question"
 	"github.com/amuhak/lockin/internal/room"
 )
@@ -101,8 +102,31 @@ func TestEarlierQuestionsComeFromTheRoomAndTheSkill(t *testing.T) {
 	defer eng.CloseAll()
 	ann, bo := joinOnlinePlayer(t, h, "Ann"), joinOnlinePlayer(t, h, "Bo")
 	pushAndAnswer(t, h, ann, bo)
-	got := eng.earlierQuestions("default", "whatever")
+	got := eng.earlierQuestions("default", "whatever", "")
 	if len(got) != 1 || !strings.Contains(got[0], "[solution: ") {
 		t.Errorf("earlier questions = %q", got)
+	}
+
+	// Ann missed it, so she may get the idea again; Bo had it right.
+	waitUntil(t, 3*time.Second, "the reveal", func() bool { return h.Snapshot(ann).State == room.StateRevealed })
+	n := func(learner string) (int, int) {
+		return len(eng.earlierQuestions("default", "eig", learner)), len(eng.recentSkillStems("default", "eig", learner))
+	}
+	if a, b := n(ann); a != 0 || b != 0 {
+		t.Errorf("Ann's open miss counts as asked before (%d, %d)", a, b)
+	}
+	if a, b := n(bo); a != 1 || b != 1 {
+		t.Errorf("Bo's right answer does not count as asked before (%d, %d)", a, b)
+	}
+	// Once she gets a later question on the skill right, both count for her too.
+	id, err := database.InsertQuestion(&db.QuestionInput{RoomID: "default", Status: "revealed", SkillKey: "eig", QType: "numeric", Title: "Later", PayloadJSON: `{"prompt":"And 41 + 2?"}`, DedupSignature: "later"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := database.SQL().Exec(`INSERT INTO submissions (question_id, user_id, answer_json, score, submitted_at) VALUES (?, ?, '{}', 1, 0)`, id, ann); err != nil {
+		t.Fatal(err)
+	}
+	if a, b := n(ann); a != 2 || b != 2 {
+		t.Errorf("after a right answer Ann's miss still does not count (%d, %d)", a, b)
 	}
 }

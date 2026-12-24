@@ -1491,14 +1491,14 @@ func (d *DB) ListRecentDedupInfo(roomID string, limit int) ([]DedupInfo, error) 
 }
 
 // ListRecentSkillPrompts returns the prompts of the room's latest questions on skill, newest first,
-// leaving out replays.
-func (d *DB) ListRecentSkillPrompts(roomID, skill string, limit int) ([]string, error) {
+// leaving out replays and open misses of learner.
+func (d *DB) ListRecentSkillPrompts(roomID, skill, learner string, limit int) ([]string, error) {
 	rows, err := d.sql.Query(`
-		SELECT COALESCE(json_extract(payload_json, '$.prompt'), title)
-		FROM questions
-		WHERE room_id = ? AND skill_key = ? AND is_spaced_replay = 0
-		ORDER BY id DESC
-		LIMIT ?`, roomID, skill, limit,
+		SELECT COALESCE(json_extract(q.payload_json, '$.prompt'), q.title)
+		FROM questions q
+		WHERE q.room_id = ? AND q.skill_key = ? AND q.is_spaced_replay = 0 AND `+notOpenMiss+`
+		ORDER BY q.id DESC
+		LIMIT ?`, roomID, skill, learner, limit,
 	)
 	if err != nil {
 		return nil, fmt.Errorf("db.ListRecentSkillPrompts: %w", err)
