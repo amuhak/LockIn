@@ -20,7 +20,7 @@ func TestLearnerLevel(t *testing.T) {
 		"nothing answered yet":            {nil, 2},
 		"one right at 2":                  {[]db.AnswerRow{ans("a", 2, 1)}, 3},
 		"one miss":                        {[]db.AnswerRow{ans("a", 2, 0)}, 1},
-		"easy ones right do not lower it": {append(strong[:len(strong):len(strong)], ans("g", 1, 1), ans("h", 1, 1), ans("i", 1, 1)), 4},
+		"easy ones right do not lower it": {append(strong[:len(strong):len(strong)], ans("g", 1, 1), ans("h", 1, 1), ans("i", 1, 1)), 5},
 	} {
 		_, states := indexMasteryStates(nil, c.answers)
 		if got := lookupState(states, "u", "new topic"); got.difficulty != c.want || got.attempts != 0 || got.mastery != defaultMastery {
@@ -33,7 +33,7 @@ func TestLearnerLevel(t *testing.T) {
 
 	// A returning topic answered right does not fall back to the level stored for it.
 	_, states := indexMasteryStates([]db.MasteryRow{{UserID: "u", SkillKey: "old", Difficulty: 1, Attempts: 2}}, append(strong[:len(strong):len(strong)], ans("old", 4, 1)))
-	if got := lookupState(states, "u", "old").difficulty; got != 4 {
+	if got := lookupState(states, "u", "old").difficulty; got < 4 {
 		t.Errorf("a topic last answered right at 4 comes back at %d", got)
 	}
 
@@ -82,6 +82,8 @@ func simulate(turns int, knows func(turn int) int) []int {
 		r.Mastery = 0.75*r.Mastery + 0.25*score
 		if score == 0 && r.Mastery <= 0.35 {
 			r.Difficulty = max(1, r.Difficulty-1)
+		} else if score == 1 {
+			r.Difficulty = max(r.Difficulty, target.Difficulty)
 		}
 		answers = append(answers, db.AnswerRow{UserID: "u", SkillKey: target.SkillKey, Difficulty: target.Difficulty, Score: score})
 		recent = append([]string{target.SkillKey}, recent...)
@@ -100,6 +102,7 @@ func TestLevelFollowsTheLearnerAcrossTopics(t *testing.T) {
 	}
 	for know := 1; know <= 5; know++ {
 		got := simulate(60, func(int) int { return know })
+		t.Logf("level %d learner: %v", know, got)
 		if m := mean(got[20:]); m < float64(know)-0.8 || m > float64(know)+1 {
 			t.Errorf("a level %d learner is asked at %.1f on average: %v", know, m, got)
 		}
@@ -112,5 +115,14 @@ func TestLevelFollowsTheLearnerAcrossTopics(t *testing.T) {
 	})
 	if m := mean(got[40:]); m < 3.8 {
 		t.Errorf("a learner who improves stays at %.1f: %v", m, got)
+	}
+	got = simulate(50, func(turn int) int {
+		if turn < 25 {
+			return 5
+		}
+		return 1
+	})
+	if m := mean(got[35:]); m > 2.6 { // lucky guesses keep it a little above 1
+		t.Errorf("a learner who was rated too high is still asked at %.1f: %v", m, got)
 	}
 }

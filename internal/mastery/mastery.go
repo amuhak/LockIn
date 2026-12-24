@@ -326,9 +326,13 @@ type userSkillKey struct {
 
 // levelAfter moves a learner's level by one answer at the given difficulty. A right answer raises
 // it only if the question was not below it, and never lowers it: getting an easy question right
-// says nothing against a strong learner. The first answers move it further than later ones.
-func levelAfter(level float64, difficulty int, score float64, nth int) float64 {
-	step := max(0.5, 1/float64(nth))
+// says nothing against a strong learner. The first answer, and one that goes the same way as the
+// answer before it, moves it by a full level.
+func levelAfter(level float64, difficulty int, score float64, streak bool) float64 {
+	step := 0.5
+	if streak {
+		step = 1
+	}
 	d := float64(clampDifficulty(difficulty))
 	switch {
 	case score >= 0.9 && level < d+1:
@@ -351,15 +355,22 @@ type topicAnswer struct{ shown, overall float64 }
 
 func learnerLevels(answers []db.AnswerRow) map[string]*learnerLevel {
 	out := map[string]*learnerLevel{}
-	nth := map[string]int{}
+	last := map[string]int{} // which way each learner's last answer went
 	for _, a := range answers {
 		l := out[a.UserID]
 		if l == nil {
 			l = &learnerLevel{now: defaultDifficulty, topic: map[string]topicAnswer{}}
 			out[a.UserID] = l
 		}
-		nth[a.UserID]++
-		l.now = levelAfter(l.now, a.Difficulty, a.Score, nth[a.UserID])
+		way := 0
+		if a.Score >= 0.9 {
+			way = 1
+		} else if a.Score < 0.5 {
+			way = -1
+		}
+		before, seen := last[a.UserID]
+		l.now = levelAfter(l.now, a.Difficulty, a.Score, !seen || way == before)
+		last[a.UserID] = way
 		shown := float64(clampDifficulty(a.Difficulty))
 		if a.Score < 0.5 {
 			shown--
@@ -370,7 +381,8 @@ func learnerLevels(answers []db.AnswerRow) map[string]*learnerLevel {
 }
 
 // topicLevel lifts the level a topic was left at by as much as the learner has risen since, so a
-// topic missed weeks ago does not come back at the level of a beginner.
+// topic missed weeks ago does not come back at the level of a beginner. It stays within one level
+// above the learner, so a topic rated high does not outlast a losing streak either.
 func (l *learnerLevel) topicLevel(skill string, stored int) int {
 	last, ok := l.topic[skill]
 	if !ok { // answered before the answers looked at
@@ -380,7 +392,8 @@ func (l *learnerLevel) topicLevel(skill string, stored int) int {
 	if rise := l.now - last.overall; rise > 0 {
 		lifted = max(lifted, min(lifted+rise, l.now))
 	}
-	return clampDifficulty(max(stored, int(math.Round(lifted))))
+	level := max(stored, int(math.Round(lifted)))
+	return clampDifficulty(min(level, int(math.Round(l.now))+1))
 }
 
 // indexMasteryStates indexes the rows by learner and skill. The entry with an empty skill key holds
