@@ -768,8 +768,8 @@ func (d *DB) CountQuestionsBySkill(roomID string) (map[string]int, error) {
 func (d *DB) CountQuestionsByFile(roomID string) (map[string]int, error) {
 	rows, err := d.sql.Query(`
 		WITH home AS (
-			SELECT c.skill_key, MIN(c.id) AS id FROM source_chunks c JOIN sources s ON s.id = c.source_id
-			WHERE c.room_id = ? AND s.enabled = 1 AND COALESCE(c.skill_key, '') <> '' GROUP BY c.skill_key
+			SELECT t.skill_key, MIN(c.id) AS id FROM chunk_topics t JOIN source_chunks c ON c.id = t.chunk_id JOIN sources s ON s.id = c.source_id
+			WHERE c.room_id = ? AND s.enabled = 1 GROUP BY t.skill_key
 		), file AS (
 			SELECT home.skill_key, c.source_id FROM home JOIN source_chunks c ON c.id = home.id
 		), asked AS (
@@ -789,6 +789,38 @@ func (d *DB) CountQuestionsByFile(roomID string) (map[string]int, error) {
 			return nil, fmt.Errorf("db.CountQuestionsByFile: %w", err)
 		}
 		out[key] = n
+	}
+	return out, rows.Err()
+}
+
+// FreshPassagesBySkill adds up, for each skill, the passages of enabled sources that teach it. A
+// passage counts 1 while the room has no question on any of its skills, then 1/2, 1/3 and so on:
+// the total says how much of the material a question on the skill would newly cover.
+func (d *DB) FreshPassagesBySkill(roomID string) (map[string]float64, error) {
+	rows, err := d.sql.Query(`
+		WITH asked AS (
+			SELECT skill_key, COUNT(*) AS n FROM questions WHERE room_id = ? AND is_spaced_replay = 0 GROUP BY skill_key
+		), taught AS (
+			SELECT t.chunk_id, t.skill_key, COALESCE(asked.n, 0) AS n
+			FROM chunk_topics t JOIN source_chunks c ON c.id = t.chunk_id JOIN sources s ON s.id = c.source_id
+			LEFT JOIN asked ON asked.skill_key = t.skill_key
+			WHERE c.room_id = ? AND s.enabled = 1
+		), passage AS (
+			SELECT chunk_id, 1.0 / (1 + SUM(n)) AS fresh FROM taught GROUP BY chunk_id
+		)
+		SELECT taught.skill_key, SUM(passage.fresh) FROM taught JOIN passage USING (chunk_id) GROUP BY taught.skill_key`, roomID, roomID)
+	if err != nil {
+		return nil, fmt.Errorf("db.FreshPassagesBySkill: %w", err)
+	}
+	defer rows.Close()
+	out := make(map[string]float64)
+	for rows.Next() {
+		var key string
+		var fresh float64
+		if err := rows.Scan(&key, &fresh); err != nil {
+			return nil, fmt.Errorf("db.FreshPassagesBySkill: %w", err)
+		}
+		out[key] = fresh
 	}
 	return out, rows.Err()
 }

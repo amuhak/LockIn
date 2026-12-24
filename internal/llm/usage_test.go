@@ -205,7 +205,7 @@ func TestUsageTaggedForSkillIndexing(t *testing.T) {
 			for _, c := range m[1] {
 				id = id*10 + int(c-'0')
 			}
-			as = append(as, map[string]any{"chunk_id": id, "skill_key": "routing"})
+			as = append(as, map[string]any{"chunk_id": id, "skill_keys": []string{"routing"}})
 		}
 		b, _ := json.Marshal(map[string]any{
 			"skills": []map[string]string{{"skill_key": "routing", "display_name": "Routing"}}, "assignments": as,

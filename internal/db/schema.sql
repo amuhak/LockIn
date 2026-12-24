@@ -74,6 +74,17 @@ CREATE TABLE IF NOT EXISTS source_chunks (
     content       TEXT NOT NULL
 );
 
+-- The other topics a chunk teaches; its main one is source_chunks.skill_key.
+CREATE TABLE IF NOT EXISTS chunk_skills (
+    chunk_id  INTEGER NOT NULL REFERENCES source_chunks(id) ON DELETE CASCADE,
+    skill_key TEXT NOT NULL,
+    PRIMARY KEY (chunk_id, skill_key)
+) WITHOUT ROWID;
+
+CREATE VIEW IF NOT EXISTS chunk_topics AS
+    SELECT id AS chunk_id, skill_key FROM source_chunks WHERE COALESCE(skill_key, '') <> ''
+    UNION SELECT chunk_id, skill_key FROM chunk_skills;
+
 CREATE VIRTUAL TABLE IF NOT EXISTS source_chunks_fts USING fts5(
     room_id UNINDEXED,
     heading,

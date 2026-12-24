@@ -263,7 +263,7 @@ func TestSourceIndexingRecordsUploaderUsage(t *testing.T) {
 		var as []map[string]any
 		for _, m := range chunkRe.FindAllStringSubmatch(string(body), -1) {
 			id, _ := strconv.Atoi(m[1])
-			as = append(as, map[string]any{"chunk_id": id, "skill_key": "eigen"})
+			as = append(as, map[string]any{"chunk_id": id, "skill_keys": []string{"eigen"}})
 		}
 		content, _ := json.Marshal(map[string]any{
 			"skills":      []map[string]string{{"skill_key": "eigen", "display_name": "Eigen"}},

@@ -871,12 +871,12 @@ func TestSourcesFTS5AndMergeOnlySkills(t *testing.T) {
 	}
 
 	// Assign skill to second chunk in src1.
-	if err := d.AssignChunkSkill(chunks[1].ID, "tcp"); err != nil {
-		t.Fatalf("AssignChunkSkill: %v", err)
+	if err := d.SetChunkSkills(chunks[1].ID, []string{"routing", "tcp"}); err != nil {
+		t.Fatalf("SetChunkSkills: %v", err)
 	}
 	skillChunks, err = d.ListChunksBySkill("r1", "tcp", 10)
 	if err != nil || len(skillChunks) != 2 {
-		t.Fatalf("expected 2 tcp chunks after AssignChunkSkill, got (%+v, %v)", skillChunks, err)
+		t.Fatalf("expected 2 tcp chunks after SetChunkSkills, got (%+v, %v)", skillChunks, err)
 	}
 
 	// Approve src2 -> now visible in tag & FTS queries.

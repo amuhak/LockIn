@@ -111,7 +111,7 @@ func TestExamTopicsComeFirst(t *testing.T) {
 		}
 		rows = append(rows, db.MasteryRow{UserID: "a", SkillKey: key, Mastery: 0.95, Difficulty: 2, Attempts: 1})
 	}
-	want := "1true 1true 2true 2true" + strings.Repeat(" 1false", 8) + " 3true 3true"
+	want := "1true 1true 2true 2true" + strings.Repeat(" 1false", 6) + " 3true 3true 2false 2false" // ten tried: core is in reach
 	if first := strings.Join(got[:14], " "); first != want {
 		t.Fatalf("new topics come as\n%s, want\n%s", first, want)
 	}

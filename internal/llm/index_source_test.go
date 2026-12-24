@@ -49,6 +49,10 @@ func TestIndexSourceBatchesLargeSources(t *testing.T) {
 		req := decodeChatRequest(t, r)
 		userMsg := req.Messages[len(req.Messages)-1].Content
 		matches := chunkIDRe.FindAllStringSubmatch(userMsg, -1)
+		if len(matches) == 0 { // the call that orders the finished topics
+			_, _ = w.Write(openaiReply("{}"))
+			return
+		}
 
 		mu.Lock()
 		call := len(batchSizes)
@@ -60,7 +64,7 @@ func TestIndexSourceBatchesLargeSources(t *testing.T) {
 		var assignments []map[string]any
 		for _, m := range matches {
 			id, _ := strconv.ParseInt(m[1], 10, 64)
-			assignments = append(assignments, map[string]any{"chunk_id": id, "skill_key": key})
+			assignments = append(assignments, map[string]any{"chunk_id": id, "skill_keys": []string{key}})
 		}
 		resp, _ := json.Marshal(map[string]any{
 			"skills":      []map[string]string{{"skill_key": key, "display_name": key}},
@@ -103,6 +107,51 @@ func TestIndexSourceBatchesLargeSources(t *testing.T) {
 	}
 }
 
+// A chunk is read to its end and can teach several topics, each of which then finds it.
+func TestIndexSourceFindsEveryTopicOfAChunk(t *testing.T) {
+	database, _, _ := openTestRoomEnv(t, "api")
+	text := strings.Repeat("Longest prefix matching picks the most specific route. ", 30) + "Poisoned reverse stops small loops."
+	if err := database.CreateSourceWithChunks(&db.SourceRow{
+		ID: "src", RoomID: "default", Filename: "a.md", Tag: "notes", SHA256: "src", ByteSize: 1, StoragePath: "/tmp/a", Enabled: true, Approved: true,
+	}, []db.SourceChunkInput{{Heading: "Routing", Content: text}}); err != nil {
+		t.Fatal(err)
+	}
+	chunks, _ := database.GetSourceChunks("src")
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		req := decodeChatRequest(t, r)
+		if !strings.Contains(req.Messages[1].Content, "Poisoned reverse") {
+			t.Error("the end of the chunk was cut off")
+		}
+		_, _ = w.Write(openaiReply(fmt.Sprintf(`{"skills":[{"skill_key":"lpm","display_name":"Longest Prefix Matching"},{"skill_key":"poisoned_reverse","display_name":"Poisoned Reverse"}],
+			"assignments":[{"chunk_id":%d,"skill_keys":["lpm","poisoned_reverse","lpm"]}]}`, chunks[0].ID)))
+	}))
+	defer srv.Close()
+	eng := NewEngine(database, EngineConfig{LLM: ModelConfig{BaseURL: srv.URL, Model: "indexer"}})
+	for range 2 { // reading a file again changes nothing
+		if err := eng.IndexSource(context.Background(), "default", "src"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if skills, _ := database.ListRoomSkills("default"); len(skills) != 2 {
+		t.Fatalf("topics = %+v, want 2", skills)
+	}
+	for _, key := range []string{"lpm", "poisoned_reverse"} {
+		if got, err := database.ListChunksBySkill("default", key, 5); err != nil || len(got) != 1 {
+			t.Fatalf("chunks teaching %s = %+v, %v", key, got, err)
+		}
+		if got, err := database.RankChunks("default", db.BuildFTSQuery("reverse"), key, "", 5); err != nil || len(got) != 1 {
+			t.Fatalf("ranked chunks teaching %s = %+v, %v", key, got, err)
+		}
+	}
+	if n, err := database.FreshPassagesBySkill("default"); err != nil || n["lpm"] != 1 || n["poisoned_reverse"] != 1 {
+		t.Fatalf("fresh passages per topic = %v, %v, want 1 each", n, err)
+	}
+	files, err := database.CountQuestionsByFile("default")
+	if _, ok := files["poisoned_reverse"]; err != nil || !ok {
+		t.Fatalf("a second topic belongs to no file: %v, %v", files, err)
+	}
+}
+
 // A failed batch is retried as two halves; a half that still fails must be reported,
 // and must not discard the other batches' work.
 func TestIndexSourceReportsBatchFailureAndKeepsOtherBatches(t *testing.T) {
@@ -125,7 +174,7 @@ func TestIndexSourceReportsBatchFailureAndKeepsOtherBatches(t *testing.T) {
 		var assignments []map[string]any
 		for _, m := range chunkIDRe.FindAllStringSubmatch(req.Messages[len(req.Messages)-1].Content, -1) {
 			id, _ := strconv.ParseInt(m[1], 10, 64)
-			assignments = append(assignments, map[string]any{"chunk_id": id, "skill_key": "routing"})
+			assignments = append(assignments, map[string]any{"chunk_id": id, "skill_keys": []string{"routing"}})
 		}
 		resp, _ := json.Marshal(map[string]any{"assignments": assignments})
 		_, _ = w.Write(openaiReply(string(resp)))
@@ -157,7 +206,7 @@ func TestIndexSourceReportsBatchFailureAndKeepsOtherBatches(t *testing.T) {
 	}
 }
 
-// Boilerplate gets no topic: an empty skill_key leaves the chunk unassigned and adds no skill.
+// Boilerplate gets no topic: an empty key leaves the chunk unassigned and adds no skill.
 func TestIndexSourceSkipsUntestableChunks(t *testing.T) {
 	database, _, _ := openTestRoomEnv(t, "api")
 	seedIndexSource(t, database, "src_mix", 2)
@@ -172,8 +221,8 @@ func TestIndexSourceSkipsUntestableChunks(t *testing.T) {
 		body, _ := json.Marshal(map[string]any{
 			"skills": []map[string]any{{"skill_key": "", "display_name": "None"}, {"skill_key": "routing", "display_name": "Routing"}},
 			"assignments": []map[string]any{
-				{"chunk_id": chunks[0].ID, "skill_key": ""},
-				{"chunk_id": chunks[1].ID, "skill_key": "routing"},
+				{"chunk_id": chunks[0].ID, "skill_keys": []string{""}},
+				{"chunk_id": chunks[1].ID, "skill_keys": []string{"routing"}},
 			},
 		})
 		_, _ = w.Write(openaiReply(string(body)))
@@ -183,7 +232,7 @@ func TestIndexSourceSkipsUntestableChunks(t *testing.T) {
 	if err := engine.IndexSource(context.Background(), "default", "src_mix"); err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(system, `assign it skill_key ""`) {
+	if !strings.Contains(system, "gets an empty list") {
 		t.Fatal("prompt does not allow a chunk without a topic")
 	}
 	skills, err := database.ListRoomSkills("default")

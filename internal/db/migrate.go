@@ -38,6 +38,7 @@ var migrations = []migration{
 	{3, "rooms.interview", func(tx *sql.Tx) error { return migrateInterview(tx) }},
 	{4, "room_skills.stage", func(tx *sql.Tx) error { return migrateSkillStage(tx) }},
 	{5, "room_skills.on_exam", func(tx *sql.Tx) error { return migrateSkillOnExam(tx) }},
+	{6, "re-read sources for topics", func(tx *sql.Tx) error { return migrateRereadTopics(tx) }},
 }
 
 func latestVersion(ms []migration) int {
@@ -123,6 +124,16 @@ func migrateSkillStage(x execer) error {
 		if _, err := x.Exec(`ALTER TABLE room_skills ADD COLUMN stage INTEGER NOT NULL DEFAULT 0`); err != nil {
 			return fmt.Errorf("db.Open: add room_skills.stage: %w", err)
 		}
+	}
+	return nil
+}
+
+// migrateRereadTopics is migration 6: topics used to come from the first 600 characters of each
+// chunk, one per chunk. Marking the sources unfinished makes the next start read them again, which
+// only ever adds topics.
+func migrateRereadTopics(x execer) error {
+	if _, err := x.Exec(`UPDATE sources SET index_status = ? WHERE index_status = ?`, SourceIndexProcessing, SourceIndexReady); err != nil {
+		return fmt.Errorf("db.Open: queue sources for topics: %w", err)
 	}
 	return nil
 }
