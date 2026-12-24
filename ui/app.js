@@ -2661,7 +2661,13 @@
         ? 'This room\'s questions come from your coding agent. Use COPY AGENT PROMPT and paste it into the agent to start.'
         : 'Waiting for the host\'s coding agent to send the next question.')
       : 'The built-in AI is writing the next question.' + (canUpload() ? ' Upload notes under SOURCES to focus it on your material.' : '');
-    renderWaitingSteps(state && !state.setup ? state.brain_step : null);
+    renderWaitingSteps(state && !state.setup && brainOnline ? state.brain_step : null);
+    const aiOffline = Boolean(state) && brainMode === 'api' && !brainOnline;
+    dom.waitingTitle.textContent = aiOffline ? 'The AI is offline' : app.waitingDefaults.title;
+    if (aiOffline) {
+      dom.waitingSub.textContent = 'There are no new questions until it is back. This page then continues by itself.' +
+        (spacedDue > 0 ? ' Meanwhile you can replay a question you missed.' : '');
+    }
 
     const hasFallback = Boolean((meta && meta.has_fallback_llm) || (state && state.has_fallback_llm));
     const canFallback = hasFallback && isRoomHost();
@@ -2674,8 +2680,11 @@
       if (neverConnected) {
         dom.brainOfflineMsg.textContent = (isRoomHost() ? 'WAITING FOR YOUR AGENT TO CONNECT.' : 'WAITING FOR THE HOST\'S AGENT TO CONNECT.') +
           (due ? ' ' + due : '');
+      } else if (aiOffline) {
+        const left = bufCount > 0 ? bufCount + (bufCount === 1 ? ' MORE QUESTION IS' : ' MORE QUESTIONS ARE') + ' READY' : 'NO MORE QUESTIONS ARE READY';
+        dom.brainOfflineMsg.textContent = 'AI OFFLINE — ' + left + (due ? '. ' + due : '.');
       } else {
-        dom.brainOfflineMsg.textContent = 'BRAIN OFFLINE — ' + (due || (brainMode === 'api' ? 'THE BUILT-IN AI IS NOT RUNNING.' : 'NO RECENT HEARTBEAT.'));
+        dom.brainOfflineMsg.textContent = 'BRAIN OFFLINE — ' + (due || 'NO RECENT HEARTBEAT.');
       }
       dom.btnPlaySpacedRep.hidden = spacedDue <= 0;
       dom.btnFallbackApi.hidden = !canFallback;

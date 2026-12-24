@@ -519,6 +519,7 @@ func runServe(args []string) error {
 		CodeReviewer:   llm.ModelConfig{BaseURL: strings.TrimSpace(cfg.CodeReviewURL), Model: strings.TrimSpace(cfg.CodeReviewModel), ReasoningEffort: "low"},
 		MaxConcurrency: cfg.LLMMaxConcurrency,
 		ThinkingTokens: cfg.LLMThinkingTokens,
+		HealthEvery:    10 * time.Second,
 	})
 	defer llmEng.CloseAll()
 

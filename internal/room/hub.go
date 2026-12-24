@@ -2071,7 +2071,6 @@ func (h *Hub) SubmitGrades(qID int64, grades []GradeSubmissionInput) error {
 		h.mu.Unlock()
 		return ErrNotFound
 	}
-	h.touchAgentHeartbeatLocked()
 
 	seq := int64(0)
 	if qRow.SeqNum != nil {
@@ -2679,7 +2678,6 @@ func (h *Hub) PostAgentReply(qID int64, senderName, content string) (*db.Clarify
 	}
 
 	h.mu.Lock()
-	h.touchAgentHeartbeatLocked()
 
 	targetQID := qID
 	if targetQID == 0 {
@@ -2868,6 +2866,7 @@ func (h *Hub) buildDirectivesSSELocked() []sseDispatch {
 // PushQuestion validates, checks answer.expr / anti-leak / visuals / dedup, persists the question,
 // and immediately promotes it to ACTIVE if the room was WAITING_FOR_Q.
 func (h *Hub) PushQuestion(rawBody []byte) (*PushResult, error) {
+	h.AgentSeen()
 	return h.PushQuestionFromChunks(rawBody, nil)
 }
 
@@ -2876,7 +2875,6 @@ func (h *Hub) PushQuestion(rawBody []byte) (*PushResult, error) {
 // question was based on. Agent/MCP pushes use PushQuestion and carry no chunks.
 func (h *Hub) PushQuestionFromChunks(rawBody []byte, chunkIDs []int64) (*PushResult, error) {
 	h.mu.Lock()
-	h.touchAgentHeartbeatLocked()
 	if h.room.Setup {
 		h.mu.Unlock()
 		return nil, ErrRoomInSetup
@@ -3263,6 +3261,14 @@ func aggregateAllCorrect(subs []db.SubmissionRow) bool {
 	return true
 }
 
+// AgentSeen records a sign of life from an external coding agent. The built-in engine shares some of
+// the agent's calls and must not count as one, or a room would look online after its LLM stopped.
+func (h *Hub) AgentSeen() {
+	h.mu.Lock()
+	h.touchAgentHeartbeatLocked()
+	h.mu.Unlock()
+}
+
 func (h *Hub) touchAgentHeartbeatLocked() bool {
 	wasOnline := h.brainOnline
 	h.lastAgentHB = h.now()
@@ -3284,8 +3290,9 @@ func (h *Hub) Wait(ctx context.Context, timeout time.Duration) (*WaitResult, err
 }
 
 // WaitForEngineWork polls room work for the built-in LLM engine without claiming an external
-// coding-agent heartbeat (only marking the internal engine online). When includeClarifyAndGrade
-// is false (e.g. hybrid mode), clarify_request and grade_request are left for the external agent.
+// coding-agent heartbeat. Asking for work does not mark the engine online: its LLM may be down, see
+// SetBrainEngineOnline. When includeClarifyAndGrade is false (e.g. hybrid mode), clarify_request
+// and grade_request are left for the external agent.
 func (h *Hub) WaitForEngineWork(ctx context.Context, timeout time.Duration, includeClarifyAndGrade bool) (*WaitResult, error) {
 	return h.waitInternal(ctx, timeout, false, includeClarifyAndGrade, false)
 }
@@ -3321,10 +3328,6 @@ func (h *Hub) waitInternal(
 		if isExternalAgent {
 			wasEffective := h.effectiveBrainOnlineLocked()
 			h.touchAgentHeartbeatLocked()
-			becameOnline = !wasEffective && h.effectiveBrainOnlineLocked()
-		} else {
-			wasEffective := h.effectiveBrainOnlineLocked()
-			h.engineOnline = true
 			becameOnline = !wasEffective && h.effectiveBrainOnlineLocked()
 		}
 

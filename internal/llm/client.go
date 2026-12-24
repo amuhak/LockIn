@@ -75,6 +75,7 @@ type EngineConfig struct {
 	MaxConcurrency int           `json:"max_concurrency"`
 	ThinkingTokens int           `json:"thinking_tokens"` // see Client.SetThinkingTokens
 	RetryBaseDelay time.Duration `json:"-"`
+	HealthEvery    time.Duration `json:"-"` // how often to check that the LLM server runs; 0: never
 }
 
 // ChatMessage represents a single role/content turn in an OpenAI chat request.
