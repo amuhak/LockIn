@@ -323,6 +323,7 @@ func (e *Engine) runRoomWorker(ctx context.Context, done chan struct{}, h *room.
 	defer h.SetBrainEngineOnline(false)
 
 	h.SetBrainEngineOnline(true)
+	go e.stageTopicsOrLog(ctx, cfg, roomID) // rooms indexed before topics had stages
 	consecutiveFailures := 0
 
 	for {
@@ -1438,6 +1439,7 @@ func (e *Engine) IndexSource(ctx context.Context, roomID, sourceID string) error
 			errs = append(errs, fmt.Errorf("llm: index source %s chunks %d-%d of %d: %w", sourceID, r[0]+1, r[1], len(chunks), err))
 		}
 	}
+	e.stageTopicsOrLog(ctx, e.cfg, roomID)
 	return errors.Join(errs...)
 }
 
