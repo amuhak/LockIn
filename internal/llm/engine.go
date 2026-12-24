@@ -541,12 +541,12 @@ func (e *Engine) generateAndPushQuestion(
 
 		e.evenOptions(ctx, cfg, roomID, norm) // before the solve, which then checks the result
 
-		if verify := verifierFor(norm.QType); verify != nil {
+		if verify := verifierFor(norm.QType, chunksPrompt); verify != nil {
 			step("solve")
 			verified, hint, vErr := verify(ctx, e.client, roomID, pickVerifierOrLLM(cfg), norm.Payload)
 			if vErr == nil && verified {
 				step("review")
-				if wrong, why := e.codeReviewKey(ctx, cfg, roomID, norm.Payload); wrong {
+				if wrong, why := e.codeReviewKey(ctx, cfg, roomID, norm.Payload, chunksPrompt); wrong {
 					verified, hint = false, "a reviewer who ran code found the key wrong: "+why
 				}
 			}
@@ -1189,15 +1189,15 @@ func verifyChoiceQuestion(
 type questionVerifier func(context.Context, *Client, string, ModelConfig, *question.QuestionPayload) (bool, string, error)
 
 // verifierFor returns the key check for a question type, or nil when there is none (a short answer
-// has no key).
-func verifierFor(qType string) questionVerifier {
+// has no key). material is the source text the question was written from, or "".
+func verifierFor(qType, material string) questionVerifier {
 	switch qType {
 	case "single", "multiple":
-		return withReferee(verifyChoiceQuestion)
+		return withReferee(verifyChoiceQuestion, material)
 	case "numeric":
-		return withReferee(verifyNumericQuestion)
+		return withReferee(verifyNumericQuestion, material)
 	case "ordering":
-		return verifyByReferee
+		return verifyByReferee(material)
 	}
 	return nil
 }

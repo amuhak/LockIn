@@ -220,6 +220,9 @@ func TestBasedOnNamesThePassagesOnTheTopic(t *testing.T) {
 	if got := ask("heaps", c[1].ID, c[0].ID); len(got) != 2 {
 		t.Errorf("no passage on the topic: based on %+v, want both", got)
 	}
+	if got, err := d.QuestionMaterial(1); err != nil || !reflect.DeepEqual(got, []string{"a", "b"}) {
+		t.Errorf("material = %q, %v; want the passage on the topic first", got, err)
+	}
 	perFile, err := d.CountQuestionsByFile("default")
 	if err != nil || perFile["tries"] != 1 || perFile["bfs"] != 1 {
 		t.Errorf("questions by file = %v, %v; want 1 for both topics of the file", perFile, err)

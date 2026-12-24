@@ -1225,6 +1225,30 @@ func (d *DB) QuestionBasedOn(questionID int64, limit int) ([]BasedOnRef, error) 
 	return out, rows.Err()
 }
 
+// QuestionMaterial returns the text of the passages a question was written from, those on its own
+// topic first. A replay reports its original's.
+func (d *DB) QuestionMaterial(questionID int64) ([]string, error) {
+	rows, err := d.sql.Query(`
+		SELECT c.content FROM question_sources qs
+		JOIN source_chunks c ON c.id = qs.chunk_id
+		JOIN questions q ON q.id = qs.question_id
+		WHERE qs.question_id = (SELECT COALESCE(source_question_id, id) FROM questions WHERE id = ?)
+		ORDER BY c.skill_key IS q.skill_key DESC, qs.rowid`, questionID)
+	if err != nil {
+		return nil, fmt.Errorf("db.QuestionMaterial: %w", err)
+	}
+	defer rows.Close()
+	var out []string
+	for rows.Next() {
+		var s string
+		if err := rows.Scan(&s); err != nil {
+			return nil, fmt.Errorf("db.QuestionMaterial: %w", err)
+		}
+		out = append(out, s)
+	}
+	return out, rows.Err()
+}
+
 // SourceUsageCounts returns, per source in roomID, the number of distinct revealed questions that
 // drew on at least one of its chunks (buffered, flushed or still-active questions don't count).
 // Sources never used are absent.
