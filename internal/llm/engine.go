@@ -977,6 +977,11 @@ const examQuestionRules = `- If the room prepares for an exam, write what its ex
 - The prompt must not name the rule that answers it, and no wrong option may be absurd.
 `
 
+// beginnerRule is for levels 1 and 2. A beginner in the quant rooms met RSS, ODR, delta and skew
+// without ever having seen the words.
+const beginnerRule = `- The learner may be new to the field. Write out every abbreviation once, and add a few words of explanation to any technical term in the prompt or the options that is not the topic itself ("the futex, a lock that sleeps in the kernel only when contended"). The explanation field says in plain words what the topic is and what it is for before it says why the answer is right.
+`
+
 func buildGenerationMessages(in generationPromptInput) []ChatMessage {
 	var u strings.Builder
 	if in.RoomTitle != "" {
@@ -1059,6 +1064,9 @@ func buildGenerationMessages(in generationPromptInput) []ChatMessage {
 			u.WriteString(hardQuestionRules)
 		default:
 			u.WriteString(examQuestionRules)
+		}
+		if level > 0 && level <= 2 {
+			u.WriteString(beginnerRule)
 		}
 		if in.Settings.TimerSec > 0 {
 			fmt.Fprintf(&u, "- Time per question is fixed at %d seconds: set \"timer_sec\": %d.\n", in.Settings.TimerSec, in.Settings.TimerSec)

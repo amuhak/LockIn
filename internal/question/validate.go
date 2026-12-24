@@ -762,8 +762,11 @@ var promptAloudRe = regexp.MustCompile(`\?\s+No\s*[—–:-]\s|(?i:\bscratch tha
 // "A" only counts before a verb-like word. A false match merely skips the shuffle.
 var letterRefRe = regexp.MustCompile(`(?i:\b(?:options?|choices?|answers?)\s+)\(?[A-H]\b|\([A-H]\)|(?:^|[.;:!?]\s+)(?:[B-H](?:\s+[a-z]|\s*[:,)])|A(?:\s+(?:is|does|has|uses|was|can|cannot|fails|omits|ignores|allocates)\b|\s*[:,)]))`)
 
+// ordinalRefRe matches "the first and third statements".
+var ordinalRefRe = regexp.MustCompile(`(?i)\b(?:first|second|third|fourth|fifth|sixth|last)(?:,? (?:and|or) (?:the )?\w+)? (?:options?|statements?|choices?)\b`)
+
 func explanationNamesLetters(explanation string) bool {
-	return letterRefRe.MatchString(explanation)
+	return letterRefRe.MatchString(explanation) || ordinalRefRe.MatchString(explanation)
 }
 
 func shuffleOptionsAndRemap(q *QuestionPayload, rng *rand.Rand) {

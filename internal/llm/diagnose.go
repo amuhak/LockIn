@@ -60,6 +60,8 @@ type diagState struct {
 	cancel context.CancelFunc
 	wg     sync.WaitGroup
 
+	store sync.Mutex // held while a diagnosis is saved, so one answer gives one note
+
 	mu      sync.Mutex
 	pending map[string]int
 	idle    map[string]chan struct{} // closed when a room's pending count returns to 0
@@ -324,6 +326,15 @@ func (e *Engine) applyVerdict(job diagJob, q *db.QuestionRow, userID string, v d
 	}
 	if v.Diagnosis == "" {
 		return false
+	}
+	// Someone who asks why at once has the re-diagnosis running next to the first one. Whichever
+	// ends second finds the other's note here: the one that read the thread refines it.
+	e.diag.store.Lock()
+	defer e.diag.store.Unlock()
+	if current == nil {
+		if current, _ = database.QuestionNote(job.roomID, userID, q.ID); current != nil && !job.thread {
+			return false
+		}
 	}
 	if current != nil {
 		res, err := database.RefineMisconception(current.ID, job.roomID, userID, v.Diagnosis)

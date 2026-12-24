@@ -844,3 +844,30 @@ func TestRecentChunksFreedOnStop(t *testing.T) {
 		t.Fatal("recent chunks survived StopRoom")
 	}
 }
+
+// Asking why right after the reveal starts a second diagnosis of the same answer. Whichever ends
+// first, the learner gets one note, and the wording of the one that read the thread.
+func TestOneWrongAnswerGivesOneNote(t *testing.T) {
+	database, _, h := openTestRoomEnv(t, "agent")
+	eng := NewEngine(database, EngineConfig{})
+	defer eng.CloseAll()
+	ann, bo := joinOnlinePlayer(t, h, "Ann"), joinOnlinePlayer(t, h, "Bo")
+	q, err := database.GetQuestion(pushAndAnswer(t, h, ann, bo))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for user, threadFirst := range map[string]bool{ann: true, bo: false} {
+		for _, thread := range []bool{threadFirst, !threadFirst} {
+			text := "Believes fork copies the file offset"
+			if thread {
+				text = "Believes parent and child have separate offsets after fork"
+			}
+			// Neither saw the other's note when it started.
+			eng.applyVerdict(diagJob{hub: h, roomID: "default", thread: thread}, q, user, diagVerdict{Misconception: true, Diagnosis: text}, diagInput{}, nil)
+		}
+		rows, err := database.ListActiveMisconceptions("default", []string{user}, "")
+		if err != nil || len(rows) != 1 || !strings.Contains(rows[0].Text, "parent and child") {
+			t.Errorf("thread first = %v: notes %+v, %v", threadFirst, rows, err)
+		}
+	}
+}
