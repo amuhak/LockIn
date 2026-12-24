@@ -332,19 +332,23 @@ type userSkillKey struct {
 
 // levelAfter moves a learner's level by one answer at the given difficulty. A right answer raises
 // it only if the question was not below it, and never lowers it: getting an easy question right
-// says nothing against a strong learner. The first answer, and one that goes the same way as the
-// answer before it, moves it by a full level.
-func levelAfter(level float64, difficulty int, score float64, streak bool) float64 {
-	step := 0.5
-	if streak {
-		step = 1
+// says nothing against a strong learner. rightBefore counts the right answers just before this one
+// (-1: this is the first answer of all).
+//
+// A miss costs a full level, a right answer earns half of one until three came before it. With equal
+// steps the level settles where half the answers are wrong, and lucky guesses are among the right
+// ones: a play-tester answering as a beginner stayed at levels 4 and 5.
+func levelAfter(level float64, difficulty int, score float64, rightBefore int) float64 {
+	up := 0.5
+	if rightBefore < 0 || rightBefore >= 3 {
+		up = 1
 	}
 	d := float64(clampDifficulty(difficulty))
 	switch {
 	case score >= 0.9 && level < d+1:
-		level += step
+		level += up
 	case score < 0.5 && level > d-1:
-		level -= step
+		level--
 	}
 	return min(max(level, 1), 5)
 }
@@ -361,22 +365,23 @@ type topicAnswer struct{ shown, overall float64 }
 
 func learnerLevels(answers []db.AnswerRow) map[string]*learnerLevel {
 	out := map[string]*learnerLevel{}
-	last := map[string]int{} // which way each learner's last answer went
+	run := map[string]int{} // right answers in a row, per learner
 	for _, a := range answers {
 		l := out[a.UserID]
 		if l == nil {
 			l = &learnerLevel{now: defaultDifficulty, topic: map[string]topicAnswer{}}
 			out[a.UserID] = l
 		}
-		way := 0
-		if a.Score >= 0.9 {
-			way = 1
-		} else if a.Score < 0.5 {
-			way = -1
+		before, seen := run[a.UserID]
+		if !seen {
+			before = -1
 		}
-		before, seen := last[a.UserID]
-		l.now = levelAfter(l.now, a.Difficulty, a.Score, !seen || way == before)
-		last[a.UserID] = way
+		l.now = levelAfter(l.now, a.Difficulty, a.Score, before)
+		if a.Score >= 0.9 {
+			run[a.UserID]++
+		} else {
+			run[a.UserID] = 0
+		}
 		shown := float64(clampDifficulty(a.Difficulty))
 		if a.Score < 0.5 {
 			shown--
