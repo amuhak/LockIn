@@ -2049,7 +2049,7 @@ func (s *Server) guestMayPostUntrusted(w http.ResponseWriter, r *http.Request, h
 }
 
 // handleWeakSpots returns the caller's own misconception notes (active and recently resolved),
-// grouped by skill with their mastery. Nobody else's notes are ever included.
+// grouped by skill with their mastery, and how much of the room they have covered. Nobody else's notes are ever included.
 func (s *Server) handleWeakSpots(w http.ResponseWriter, r *http.Request) {
 	_, hub, ok := s.resolveHub(w, r)
 	if !ok {
@@ -2064,7 +2064,12 @@ func (s *Server) handleWeakSpots(w http.ResponseWriter, r *http.Request) {
 		writeRoomErrJSON(w, r, err)
 		return
 	}
-	writeJSON(w, r, http.StatusOK, map[string]any{"skills": skills})
+	covered, total, err := hub.TopicsCovered(user.ID)
+	if err != nil {
+		writeRoomErrJSON(w, r, err)
+		return
+	}
+	writeJSON(w, r, http.StatusOK, map[string]any{"skills": skills, "topics_covered": covered, "topics_total": total})
 }
 
 // handleDismissWeakSpot lets a learner dismiss one of their own notes. A note owned by someone

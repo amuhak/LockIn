@@ -189,6 +189,31 @@ func (h *Hub) WeakSpots(userID string) ([]WeakSpotSkill, error) {
 	return out, nil
 }
 
+// TopicsCovered returns how many of the room's topics userID has answered a question on, and how
+// many topics there are.
+func (h *Hub) TopicsCovered(userID string) (covered, total int, err error) {
+	skills, err := h.db.ListRoomSkills(h.cfg.RoomID)
+	if err != nil {
+		return 0, 0, err
+	}
+	rows, err := h.db.ListRoomMastery(h.cfg.RoomID)
+	if err != nil {
+		return 0, 0, err
+	}
+	answered := make(map[string]bool)
+	for _, r := range rows {
+		if r.UserID == userID && r.Attempts > 0 {
+			answered[r.SkillKey] = true
+		}
+	}
+	for _, s := range skills {
+		if answered[s.SkillKey] {
+			covered++
+		}
+	}
+	return covered, len(skills), nil
+}
+
 // DismissWeakSpot dismisses note noteID on behalf of userID. Only the note's owner may; any
 // other caller gets ErrNotFound so note IDs are not probeable.
 func (h *Hub) DismissWeakSpot(userID string, noteID int64) error {

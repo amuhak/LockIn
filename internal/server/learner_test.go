@@ -54,7 +54,9 @@ func newLearnerFixture(t *testing.T) learnerFixture {
 }
 
 type weakSpotsResp struct {
-	Skills []room.WeakSpotSkill `json:"skills"`
+	Skills  []room.WeakSpotSkill `json:"skills"`
+	Covered int                  `json:"topics_covered"`
+	Total   int                  `json:"topics_total"`
 }
 
 func getWeakSpots(t *testing.T, fx learnerFixture, c *http.Client) (int, weakSpotsResp) {
@@ -86,10 +88,20 @@ func TestWeakSpotsAreOwnOnlyAndDismissIsOwnerOnly(t *testing.T) {
 	boNote, _, _ := d.AddMisconception(fx.boID, fx.roomID, "eig", "Bo thinks eigenvalues are always positive", 0)
 	_ = d.UpdateUserSkillMastery(fx.annID, fx.roomID, "eig", 0.0, "")
 
+	if err := d.UpsertRoomSkillsMergeOnly(fx.roomID, []db.RoomSkillRow{{RoomID: fx.roomID, SkillKey: "eig", DisplayName: "Eigenvalues"}, {RoomID: fx.roomID, SkillKey: "svd", DisplayName: "SVD"}}); err != nil {
+		t.Fatal(err)
+	}
+
 	// Each learner sees only their own notes, grouped by skill with mastery.
 	code, aw := getWeakSpots(t, fx, fx.ann)
 	if code != http.StatusOK || len(aw.Skills) != 1 || len(aw.Skills[0].Notes) != 1 || aw.Skills[0].Notes[0].ID != annNote.ID {
 		t.Fatalf("ann sees %+v (status %d)", aw, code)
+	}
+	if aw.Covered != 1 || aw.Total != 2 {
+		t.Fatalf("ann covered %d of %d topics, want 1 of 2", aw.Covered, aw.Total)
+	}
+	if _, bw := getWeakSpots(t, fx, fx.bo); bw.Covered != 0 || bw.Total != 2 {
+		t.Fatalf("bo covered %d of %d topics, want 0 of 2", bw.Covered, bw.Total)
 	}
 	if aw.Skills[0].SkillKey != "eig" || aw.Skills[0].Attempts != 1 || aw.Skills[0].Notes[0].NeedCorrect != 2 {
 		t.Fatalf("skill group = %+v", aw.Skills[0])

@@ -1353,6 +1353,10 @@ code, pre {
   margin-top: 10px;
 }
 
+.rams-covered {
+  margin-bottom: 18px;
+}
+
 .rams-weak-head {
   display: flex;
   justify-content: space-between;
