@@ -2670,7 +2670,7 @@
     }
 
     const hasFallback = Boolean((meta && meta.has_fallback_llm) || (state && state.has_fallback_llm));
-    const canFallback = hasFallback && isRoomHost();
+    const canFallback = hasFallback && isRoomHost() && brainMode !== 'api';
     // the replay action needs a joined device cookie (#48)
     const inSetup = Boolean(state && state.setup);
     if (!inSetup && !brainOnline && getMe() && (!neverConnected || spacedDue > 0 || canFallback)) {
