@@ -37,6 +37,7 @@ var migrations = []migration{
 	{2, "rooms.owner_only_downloads", func(tx *sql.Tx) error { return migrateOwnerOnlyDownloads(tx) }},
 	{3, "rooms.interview", func(tx *sql.Tx) error { return migrateInterview(tx) }},
 	{4, "room_skills.stage", func(tx *sql.Tx) error { return migrateSkillStage(tx) }},
+	{5, "room_skills.on_exam", func(tx *sql.Tx) error { return migrateSkillOnExam(tx) }},
 }
 
 func latestVersion(ms []migration) int {
@@ -121,6 +122,20 @@ func migrateSkillStage(x execer) error {
 	if n == 0 {
 		if _, err := x.Exec(`ALTER TABLE room_skills ADD COLUMN stage INTEGER NOT NULL DEFAULT 0`); err != nil {
 			return fmt.Errorf("db.Open: add room_skills.stage: %w", err)
+		}
+	}
+	return nil
+}
+
+// migrateSkillOnExam is migration 5: room_skills.on_exam (NULL = not compared with an exam yet).
+func migrateSkillOnExam(x execer) error {
+	var n int
+	if err := x.QueryRow(`SELECT COUNT(*) FROM pragma_table_info('room_skills') WHERE name = 'on_exam'`).Scan(&n); err != nil {
+		return fmt.Errorf("db.Open: inspect room_skills: %w", err)
+	}
+	if n == 0 {
+		if _, err := x.Exec(`ALTER TABLE room_skills ADD COLUMN on_exam INTEGER`); err != nil {
+			return fmt.Errorf("db.Open: add room_skills.on_exam: %w", err)
 		}
 	}
 	return nil

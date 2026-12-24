@@ -151,12 +151,18 @@ type candidateSkill struct {
 	key         string
 	displayName string
 	stage       int
+	onExam      bool
 }
 
 // tooEarly is how many stages ahead of the learner's level an untried skill is. Up to level 2
-// only foundations are in reach, at level 3 core skills too, and from level 4 everything is.
+// only foundations are in reach, at level 3 core skills too, and from level 4 everything is. A
+// skill on a practice exam is in reach one stage sooner.
 func (c candidateSkill) tooEarly(level int) int {
-	return max(0, c.stage-max(1, level-1))
+	reach := max(1, level-1)
+	if c.onExam {
+		reach++
+	}
+	return max(0, c.stage-reach)
 }
 
 // SelectTarget chooses the next skill and difficulty to target based on policy
@@ -286,7 +292,7 @@ func RollupUserMastery(rows []db.MasteryRow) []SkillRollup {
 
 func buildCandidateSkills(skills []db.RoomSkillRow, mastery []db.MasteryRow) []candidateSkill {
 	displayByKey := make(map[string]string, len(skills)+len(mastery))
-	stages := make(map[string]int, len(skills))
+	byKey := make(map[string]db.RoomSkillRow, len(skills))
 	for _, s := range skills {
 		key := strings.TrimSpace(s.SkillKey)
 		if key == "" {
@@ -297,7 +303,7 @@ func buildCandidateSkills(skills []db.RoomSkillRow, mastery []db.MasteryRow) []c
 			disp = key
 		}
 		displayByKey[key] = disp
-		stages[key] = s.Stage
+		byKey[key] = s
 	}
 	for _, m := range mastery {
 		key := strings.TrimSpace(m.SkillKey)
@@ -311,7 +317,7 @@ func buildCandidateSkills(skills []db.RoomSkillRow, mastery []db.MasteryRow) []c
 
 	out := make([]candidateSkill, 0, len(displayByKey))
 	for k, d := range displayByKey {
-		out = append(out, candidateSkill{key: k, displayName: d, stage: stages[k]})
+		out = append(out, candidateSkill{key: k, displayName: d, stage: byKey[k].Stage, onExam: byKey[k].OnExam})
 	}
 	sort.Slice(out, func(i, j int) bool {
 		return out[i].key < out[j].key
@@ -576,6 +582,8 @@ func selectSharedThenRotate(
 		if !better && t == chosenTier && st.attempts == 0 && chosenState.attempts == 0 && st.mastery == chosenState.mastery {
 			if a, b := c.tooEarly(st.difficulty), chosen.tooEarly(st.difficulty); a != b {
 				better = a < b
+			} else if c.onExam != chosen.onExam {
+				better = c.onExam
 			} else if a, b := opts.FileAskedCounts[c.key], opts.FileAskedCounts[chosen.key]; a != b {
 				better = a < b
 			} else if a, b := opts.AskedCounts[c.key], opts.AskedCounts[chosen.key]; a != b {
