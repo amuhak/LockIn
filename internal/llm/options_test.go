@@ -11,7 +11,7 @@ import (
 	"github.com/amuhak/lockin/internal/question"
 )
 
-func TestEvenOptions(t *testing.T) {
+func TestShortenRightOption(t *testing.T) {
 	long := "Its predecessor, because the next pointer there must be rewired to the successor"
 	ask := func(right, reply string) (norm *question.NormalizedQuestion, calls int) {
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -31,7 +31,7 @@ func TestEvenOptions(t *testing.T) {
 		cfg := EngineConfig{LLM: ModelConfig{BaseURL: srv.URL, Model: "m"}}
 		eng := NewEngine(nil, cfg)
 		defer eng.CloseAll()
-		eng.evenOptions(context.Background(), cfg, "r", norm)
+		eng.shortenRightOption(context.Background(), cfg, "r", norm)
 		return norm, calls
 	}
 	text := func(n *question.NormalizedQuestion, id string) string {
@@ -43,16 +43,18 @@ func TestEvenOptions(t *testing.T) {
 		return ""
 	}
 
-	const filled = "The tail of the whole list, since removal has to start from the end and walk back to it"
-	norm, _ := ask(long, `{"options":{"B":"`+filled+`","C":"changed too","D":""}}`)
-	if text(norm, "B") != filled || !strings.Contains(string(norm.CanonicalJSON), filled) {
-		t.Errorf("the wrong option was not filled up: %s", norm.CanonicalJSON)
+	const short = "Its predecessor"
+	norm, _ := ask(long, `{"option":" `+short+` "}`)
+	if text(norm, "A") != short || !strings.Contains(string(norm.CanonicalJSON), `"`+short+`"`) || norm.Payload.Correct[0] != "A" {
+		t.Errorf("the right option was not shortened: %s", norm.CanonicalJSON)
 	}
-	if text(norm, "A") != long || text(norm, "C") != "The head" || text(norm, "D") != "Nothing else at all" || norm.Payload.Correct[0] != "A" {
-		t.Errorf("more than the two longest wrong options changed, or one was emptied: %s", norm.CanonicalJSON)
+	if text(norm, "B") != "The tail of the whole list" || text(norm, "C") != "The head" || text(norm, "D") != "Nothing else at all" {
+		t.Errorf("a wrong option changed: %s", norm.CanonicalJSON)
 	}
-	if norm, _ := ask(long, "not json"); text(norm, "B") != "The tail of the whole list" {
-		t.Error("an unusable reply changed the question")
+	for _, reply := range []string{"not json", `{"option":""}`, `{"option":"The head"}`, `{"option":"` + long + ` of the removed node"}`} {
+		if norm, _ := ask(long, reply); text(norm, "A") != long {
+			t.Errorf("reply %s changed the question to %q", reply, text(norm, "A"))
+		}
 	}
 	if _, calls := ask("Its predecessor in the list", "{}"); calls != 0 {
 		t.Error("options of similar length were sent for rewriting")

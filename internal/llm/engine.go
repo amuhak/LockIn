@@ -542,7 +542,7 @@ func (e *Engine) generateAndPushQuestion(
 			continue
 		}
 
-		e.evenOptions(ctx, cfg, roomID, norm) // before the solve, which then checks the result
+		e.shortenRightOption(ctx, cfg, roomID, norm) // before the solve, which then checks the result
 
 		if verify := verifierFor(norm.QType, chunksPrompt); verify != nil {
 			step("solve")
