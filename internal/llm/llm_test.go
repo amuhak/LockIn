@@ -363,7 +363,7 @@ func TestRetry503AndPushSuccessInAPIMode(t *testing.T) {
 		t.Fatalf("expected >=3 attempts (2 retries + success), got %d", attempts.Load())
 	}
 
-	// Wait for BrainOfflineAfter decay (from PushQuestion) and verify shutting down the LLM sets BrainOnline=false.
+	// Shutting down the LLM sets BrainOnline=false.
 	eng.StopRoom("default")
 	srv.Close()
 

@@ -324,7 +324,14 @@ func (e *Engine) runRoomWorker(ctx context.Context, done chan struct{}, h *room.
 	defer close(done)
 	defer h.SetBrainEngineOnline(false)
 
+	ctx, cancel := context.WithCancel(ctx)
+	var watching sync.WaitGroup
+	defer watching.Wait() // or a late check could mark the stopped engine online again
+	defer cancel()
+	watch := &serverWatch{client: e.client, cfg: cfg.LLM, hub: h, roomID: roomID, every: cfg.HealthEvery}
 	h.SetBrainEngineOnline(true)
+	watch.check(ctx)
+	watching.Go(func() { watch.run(ctx) })
 	go func() { // rooms indexed before topics had stages or were compared with the exams
 		e.stageTopicsOrLog(ctx, cfg, roomID)
 		e.markExamTopicsOrLog(ctx, cfg, roomID, "")
@@ -334,6 +341,25 @@ func (e *Engine) runRoomWorker(ctx context.Context, done chan struct{}, h *room.
 	for {
 		if ctx.Err() != nil {
 			return
+		}
+
+		if watch.isDown() {
+			// Nothing can be written, but a question due for review can still be replayed. Ask Why
+			// requests stay queued until the server is back.
+			consecutiveFailures = 0
+			res, err := h.WaitForEngineWork(ctx, offlinePoll, false)
+			if err != nil {
+				return
+			}
+			if res != nil && res.Event != "noop" && !h.IsEnginePaused() {
+				if err := h.EnqueueSpacedReplayFallback(); err != nil && !errors.Is(err, room.ErrNoSpacedRep) {
+					log.Printf("lockin: room %s: replay while the LLM is down: %v", roomID, err)
+				}
+			}
+			if !sleepWithCtx(ctx, offlinePoll) {
+				return
+			}
+			continue
 		}
 
 		// Hybrid leaves Ask Why and short-answer grading to the attached coding agent.
@@ -379,6 +405,7 @@ func (e *Engine) runRoomWorker(ctx context.Context, done chan struct{}, h *room.
 			if taskErr != nil {
 				consecutiveFailures++
 				log.Printf("lockin: room %s: engine %s failed (%d in a row): %v", roomID, res.Event, consecutiveFailures, taskErr)
+				watch.check(ctx)
 				// One rejected generation or slow call is not an outage: only report the brain
 				// offline after several failures in a row, so the UI doesn't flash.
 				if consecutiveFailures >= engineOfflineAfterFailures {
@@ -390,7 +417,7 @@ func (e *Engine) runRoomWorker(ctx context.Context, done chan struct{}, h *room.
 				}
 			} else {
 				consecutiveFailures = 0
-				h.SetBrainEngineOnline(true)
+				watch.worked()
 			}
 		}
 	}

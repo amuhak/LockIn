@@ -3280,6 +3280,7 @@ func (s *Server) handleAgentReply(w http.ResponseWriter, r *http.Request, _ stri
 		writeErrorJSON(w, r, http.StatusBadRequest, err.Error())
 		return
 	}
+	hub.AgentSeen()
 	msg, err := hub.PostAgentReply(req.QuestionID, req.SenderName, req.Content)
 	if err != nil {
 		writeRoomErrJSON(w, r, err)
@@ -3297,6 +3298,7 @@ func (s *Server) handleAgentGrade(w http.ResponseWriter, r *http.Request, _ stri
 		writeErrorJSON(w, r, http.StatusBadRequest, err.Error())
 		return
 	}
+	hub.AgentSeen()
 	if err := hub.SubmitGrades(req.QuestionID, req.Grades); err != nil {
 		writeRoomErrJSON(w, r, err)
 		return
