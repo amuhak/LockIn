@@ -2,6 +2,7 @@ package mastery
 
 import (
 	"fmt"
+	"math"
 	"math/rand/v2"
 	"testing"
 
@@ -124,5 +125,30 @@ func TestLevelFollowsTheLearnerAcrossTopics(t *testing.T) {
 	})
 	if m := mean(got[35:]); m > 2.6 { // lucky guesses keep it a little above 1
 		t.Errorf("a learner who was rated too high is still asked at %.1f: %v", m, got)
+	}
+}
+
+// The answers of a play-tester who was strong for 15 questions and then answered as a beginner,
+// guessing half of them right. The level used to stay at 4 and 5.
+func TestLuckyGuessesDoNotHoldTheLevelUp(t *testing.T) {
+	level, right := 2.0, -1
+	var levels []int
+	for _, c := range "RRRRRRRRRRRRRRR" + "WWRRPWRWRWRRWRW" {
+		levels = append(levels, int(math.Round(level)))
+		score := map[rune]float64{'R': 1, 'P': 0.8, 'W': 0}[c]
+		level = levelAfter(level, levels[len(levels)-1], score, right)
+		if right = max(right, 0); c == 'R' {
+			right++
+		} else {
+			right = 0
+		}
+	}
+	if levels[4] != 5 || levels[14] != 5 {
+		t.Errorf("a strong start does not reach level 5 in four answers and stay: %v", levels)
+	}
+	for i, l := range levels[18:] {
+		if l > 4 || i >= 6 && l > 3 {
+			t.Errorf("level %d on question %d of the weak half: %v", l, i+4, levels[15:])
+		}
 	}
 }
