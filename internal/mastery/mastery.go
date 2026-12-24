@@ -155,14 +155,17 @@ type candidateSkill struct {
 }
 
 // tooEarly is how many stages ahead of the learner's level an untried skill is. Up to level 2
-// only foundations are in reach, at level 3 core skills too, and from level 4 everything is. A
-// skill on a practice exam is in reach one stage sooner.
+// only foundations are in reach, at level 3 core skills too, and from level 4 everything is.
 func (c candidateSkill) tooEarly(level int) int {
-	reach := max(1, level-1)
+	return max(0, c.stage-max(1, level-1))
+}
+
+// examFirst ranks a skill that is early stages too early, lowest first.
+func (c candidateSkill) examFirst(early int) int {
 	if c.onExam {
-		reach++
+		return 2 * early // 0, 2, 4
 	}
-	return max(0, c.stage-reach)
+	return 2*early + 3 // 3, 5, 7
 }
 
 // SelectTarget chooses the next skill and difficulty to target based on policy
@@ -585,10 +588,11 @@ func selectSharedThenRotate(
 		t := tier(c, st)
 		better := i == 0 || t < chosenTier || (t == chosenTier && st.mastery < chosenState.mastery)
 		if !better && t == chosenTier && st.attempts == 0 && chosenState.attempts == 0 && st.mastery == chosenState.mastery {
-			if a, b := c.tooEarly(st.difficulty), chosen.tooEarly(st.difficulty); a != b {
+			// A skill on a practice exam goes before the others, and one stage sooner: the
+			// foundations on the exam, then its core skills, then the other foundations.
+			early, chosenEarly := c.tooEarly(st.difficulty), chosen.tooEarly(st.difficulty)
+			if a, b := c.examFirst(early), chosen.examFirst(chosenEarly); a != b {
 				better = a < b
-			} else if c.onExam != chosen.onExam {
-				better = c.onExam
 			} else if a, b := opts.FileAskedCounts[c.key], opts.FileAskedCounts[chosen.key]; a != b {
 				better = a < b
 			} else if a, b := opts.AskedCounts[c.key], opts.AskedCounts[chosen.key]; a != b {

@@ -2,6 +2,7 @@ package mastery
 
 import (
 	"fmt"
+	"strings"
 	"testing"
 
 	"github.com/amuhak/lockin/internal/db"
@@ -92,8 +93,8 @@ func TestNewTopicsAreSpreadOverFiles(t *testing.T) {
 	}
 }
 
-// What a practice exam tests comes before the rest, and one stage sooner, but a beginner still does
-// not start on advanced topics.
+// What a practice exam tests comes before the rest, foundations first, and a beginner still does not
+// start on advanced topics.
 func TestExamTopicsComeFirst(t *testing.T) {
 	var skills []db.RoomSkillRow
 	for i := range 30 {
@@ -110,9 +111,8 @@ func TestExamTopicsComeFirst(t *testing.T) {
 		}
 		rows = append(rows, db.MasteryRow{UserID: "a", SkillKey: key, Mastery: 0.95, Difficulty: 2, Attempts: 1})
 	}
-	for i, g := range got[:12] {
-		if want := i < 4; want != (g == "1true" || g == "2true") || !want && g != "1false" {
-			t.Fatalf("new topic %d is %s: %v", i+1, g, got)
-		}
+	want := "1true 1true 2true 2true" + strings.Repeat(" 1false", 8) + " 3true 3true"
+	if first := strings.Join(got[:14], " "); first != want {
+		t.Fatalf("new topics come as\n%s, want\n%s", first, want)
 	}
 }
