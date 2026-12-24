@@ -64,13 +64,13 @@ type Options struct {
 	// AskedCounts maps skill key -> questions the room has generated on it. Among skills a learner
 	// has not answered, the least asked goes first, so skipped questions don't recirculate.
 	AskedCounts map[string]int
+	// FreshPassages maps skill key -> passages of the material that teach it, each counting less the
+	// more the room has been asked about it. Of two untried skills the higher goes first, so central
+	// topics lead (they fill the most passages) and one that overlaps an asked topic waits.
+	FreshPassages map[string]float64
 	// FileAskedCounts maps skill key -> questions the room has generated on the file the skill
-	// comes from. It keeps one file from filling the early turns.
+	// comes from. Between equally fresh skills it keeps one file from filling the early turns.
 	FileAskedCounts map[string]int
-	// PassageCounts maps skill key -> passages of the material that teach it. Of two untried skills
-	// from equally asked files, the one taught more goes first: in two courses, 73-85% of the
-	// topics with three or more were central to the course, against 41-51% of those with one.
-	PassageCounts map[string]int
 	// Answers are the room's recent scored answers, oldest first. They set each learner's level.
 	Answers []db.AnswerRow
 	// Avoid lists skills to pass over, longest-avoided first: the brain just failed to write a
@@ -616,12 +616,12 @@ func selectSharedThenRotate(
 			early, chosenEarly := c.tooEarly(st.difficulty, tried), chosen.tooEarly(st.difficulty, tried)
 			if a, b := c.examFirst(early), chosen.examFirst(chosenEarly); a != b {
 				better = a < b
-			} else if a, b := opts.FileAskedCounts[c.key], opts.FileAskedCounts[chosen.key]; a != b {
-				better = a < b
 			} else if a, b := opts.AskedCounts[c.key], opts.AskedCounts[chosen.key]; a != b {
 				better = a < b
-			} else if a, b := opts.PassageCounts[c.key], opts.PassageCounts[chosen.key]; a != b {
+			} else if a, b := opts.FreshPassages[c.key], opts.FreshPassages[chosen.key]; a != b {
 				better = a > b
+			} else if a, b := opts.FileAskedCounts[c.key], opts.FileAskedCounts[chosen.key]; a != b {
+				better = a < b
 			} else {
 				better = skillOrder(focus, c.key) < skillOrder(focus, chosen.key)
 			}

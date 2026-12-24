@@ -227,6 +227,14 @@ func TestBasedOnNamesThePassagesOnTheTopic(t *testing.T) {
 	if err != nil || perFile["tries"] != 1 || perFile["bfs"] != 1 {
 		t.Errorf("questions by file = %v, %v; want 1 for both topics of the file", perFile, err)
 	}
+	// One question on tries: its passage counts half for both topics that share it.
+	if err := d.SetChunkSkills(c[0].ID, []string{"tries", "graphs"}); err != nil {
+		t.Fatal(err)
+	}
+	fresh, err := d.FreshPassagesBySkill("default")
+	if want := map[string]float64{"tries": 0.5, "graphs": 0.5, "bfs": 1}; err != nil || !reflect.DeepEqual(fresh, want) {
+		t.Errorf("fresh passages = %v, %v; want %v", fresh, err, want)
+	}
 }
 
 func TestRecentAnswers(t *testing.T) {

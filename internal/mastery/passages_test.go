@@ -7,25 +7,22 @@ import (
 	"github.com/amuhak/lockin/internal/db"
 )
 
-// Among untried topics the one the material spends most on goes first, but a topic already asked
-// (and skipped) or a busier file still waits.
-func TestMostTaughtTopicGoesFirst(t *testing.T) {
+// Among untried topics the one that would cover the most new material goes first, but one already
+// asked (and skipped) waits, and between equals so does the busier file.
+func TestFreshestTopicGoesFirst(t *testing.T) {
 	var skills []db.RoomSkillRow
 	for _, k := range []string{"a", "b", "c", "d"} {
 		skills = append(skills, db.RoomSkillRow{SkillKey: k, DisplayName: k, Stage: 1})
 	}
 	pick := func(o Options) string {
-		o.PassageCounts = map[string]int{"a": 1, "b": 5, "c": 3, "d": 1}
+		o.FreshPassages = map[string]float64{"a": 1, "b": 5, "c": 2.5, "d": 2.5}
 		return SelectTargetWith(PolicySharedThenRotate, []string{"u"}, skills, nil, 0, o).SkillKey
 	}
 	if got := pick(Options{}); got != "b" {
-		t.Fatalf("picked %s, want b, the most taught", got)
+		t.Fatalf("picked %s, want b, with the most new material", got)
 	}
-	if got := pick(Options{AskedCounts: map[string]int{"b": 1}}); got != "c" {
-		t.Fatalf("picked %s, want c once b was asked", got)
-	}
-	if got := pick(Options{FileAskedCounts: map[string]int{"b": 2, "c": 2}}); got != "a" && got != "d" {
-		t.Fatalf("picked %s, want a topic of the less asked file", got)
+	if got := pick(Options{AskedCounts: map[string]int{"b": 1}, FileAskedCounts: map[string]int{"c": 2}}); got != "d" {
+		t.Fatalf("picked %s, want d, from a less asked file than c", got)
 	}
 }
 
