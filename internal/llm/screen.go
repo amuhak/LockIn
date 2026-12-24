@@ -83,8 +83,9 @@ func (e *Engine) earlierQuestions(roomID, skill, learner string) []string {
 }
 
 // screenQuestion returns why a new question should not be served, or "": it is far from the wanted
-// level, it is busywork, or it is an earlier question in new clothes. On the last try a question at
-// the wrong level passes, since that beats no question. A check that fails passes too.
+// level, it is busywork, or it is an earlier question in new clothes. On the last try the wrong level
+// and a likeness to an earlier question pass: the alternative is a word-for-word replay or no
+// question. A check that fails passes too.
 func (e *Engine) screenQuestion(ctx context.Context, cfg EngineConfig, roomID string, q *question.QuestionPayload, level int, interview bool, earlier []string, lastTry bool) string {
 	rating, worth := levelPrompt, busyworkPrompt
 	if interview {
@@ -96,7 +97,7 @@ func (e *Engine) screenQuestion(ctx context.Context, cfg EngineConfig, roomID st
 		wg.Go(func() { rated = e.quickCheck(ctx, cfg, roomID, rating, disputedQuestionJSON(q)) })
 	}
 	wg.Go(func() { judged = e.quickCheck(ctx, cfg, roomID, worth, disputedQuestionJSON(q)) })
-	if len(earlier) > 0 {
+	if len(earlier) > 0 && !lastTry {
 		var u strings.Builder
 		u.WriteString("Earlier questions:\n")
 		for i, s := range earlier {

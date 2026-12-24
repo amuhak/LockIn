@@ -46,7 +46,8 @@ func TestScreenQuestion(t *testing.T) {
 		{"wrong level on the last try", `{"route":"r","level":1,"repeats":0}`, 4, true, ""},
 		{"busywork, even on the last try", `{"level":4,"repeats":0,"work":"Add ten prices.","verdict":"busywork"}`, 4, true, "Add ten prices."},
 		{"worthwhile", `{"level":4,"repeats":0,"work":"None.","verdict":"worthwhile"}`, 4, false, ""},
-		{"repeat", `{"route":"r","level":4,"repeats":2}`, 4, true, "Old two"},
+		{"repeat", `{"route":"r","level":4,"repeats":2}`, 4, false, "Old two"},
+		{"repeat on the last try", `{"route":"r","level":4,"repeats":2}`, 4, true, ""},
 		{"repeat number out of range", `{"route":"r","level":4,"repeats":9}`, 4, false, ""},
 		{"no usable reply", `sorry`, 4, false, ""},
 	} {
