@@ -75,6 +75,14 @@ func TestInterviewRoomsGetTheirOwnRules(t *testing.T) {
 	if low := buildGenerationMessages(generationPromptInput{Settings: room.QuestionSettings{QuestionTypes: []string{"single"}, Difficulty: "3"}})[1].Content; !strings.Contains(low, examQuestionRules) || strings.Contains(low, hardQuestionRules) {
 		t.Error("an exam room at level 3 needs the exam rules only")
 	}
+	for d, want := range map[string]bool{"1": true, "2": true, "3": false} {
+		for _, iv := range []bool{true, false} {
+			got := buildGenerationMessages(generationPromptInput{Settings: room.QuestionSettings{QuestionTypes: []string{"single"}, Difficulty: d, Interview: iv}})[1].Content
+			if strings.Contains(got, beginnerRule) != want {
+				t.Errorf("level %s, interview %v: explains terms = %v, want %v", d, iv, !want, want)
+			}
+		}
+	}
 	if strings.Contains(interview, hardQuestionRules) || !strings.Contains(interview, interviewQuestionRules) {
 		t.Error("an interview room needs the interview rules only")
 	}
