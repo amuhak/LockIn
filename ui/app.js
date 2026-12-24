@@ -141,6 +141,7 @@
     setupPending: 0,
     weakRev: 0,
     weakLoaded: false,
+    weakRevealed: 0,
     weakBusy: false,
     weakQueued: false,
     weakFails: 0,
@@ -357,6 +358,9 @@
     weakList: $('weak-list'),
     weakMore: $('weak-more'),
     weakCount: $('weak-count'),
+    topicsCovered: $('topics-covered'),
+    topicsCoveredCount: $('topics-covered-count'),
+    topicsCoveredFill: $('topics-covered-fill'),
 
     panelBackdrop: $('panel-backdrop'),
     panelPair: $('panel-pair'),
@@ -2796,6 +2800,12 @@
     dom.weakZone.hidden = !joined;
     if (!joined) return;
     const rev = Number((state && state.weak_rev) || 0);
+    // A reveal changes the topics covered even when no note changes.
+    const revealed = state && state.state === 'REVEALED' && state.question ? state.question.id : app.weakRevealed;
+    if (revealed !== app.weakRevealed) {
+      app.weakRevealed = revealed;
+      app.weakLoaded = false;
+    }
     if (app.weakLoaded && app.weakRev === rev) return;
     if (Date.now() < app.weakRetryAt) return; // backing off after a failed fetch
     refreshWeakSpots(rev);
@@ -2814,6 +2824,7 @@
       app.weakFails = 0;
       app.weakRetryAt = 0;
       renderWeakSpots((res && res.skills) || []);
+      renderTopicsCovered(Number(res && res.topics_covered) || 0, Number(res && res.topics_total) || 0);
     } catch (err) {
       // A failure keeps the last list and backs off (2s, 4s, ... 60s) instead of refetching on
       // every state push.
@@ -2826,6 +2837,12 @@
       app.weakQueued = false;
       if (again) refreshWeakSpots(Number((app.roomState && app.roomState.weak_rev) || 0));
     }
+  }
+
+  function renderTopicsCovered(covered, total) {
+    dom.topicsCovered.hidden = total === 0;
+    dom.topicsCoveredCount.textContent = covered + ' OF ' + total;
+    dom.topicsCoveredFill.style.width = (total ? Math.round(100 * covered / total) : 0) + '%';
   }
 
   const WEAK_SHOWN = 3; // topics listed before SHOW ALL
