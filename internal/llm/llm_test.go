@@ -690,8 +690,8 @@ func TestIndexSourceMergeOnly(t *testing.T) {
 				{"skill_key": "congestion_control", "display_name": "Congestion Control"},
 			},
 			"assignments": []map[string]any{
-				{"chunk_id": chunks[0].ID, "skill_key": "tcp_basics"},
-				{"chunk_id": chunks[1].ID, "skill_key": "congestion_control"},
+				{"chunk_id": chunks[0].ID, "skill_keys": []string{"tcp_basics"}},
+				{"chunk_id": chunks[1].ID, "skill_keys": []string{"congestion_control"}},
 			},
 		})
 		_, _ = w.Write(openaiReply(string(resp)))
@@ -821,14 +821,14 @@ func TestExhaustedRetriesFallbackToSpacedRepAndSourceInjection(t *testing.T) {
 
 	// Seed a missed question enrolled in spaced repetition due immediately.
 	qSeed, _ := json.Marshal(map[string]any{
-		"title":      "Seeded Missed Question",
-		"skill":      "tcp_rtt",
-		"difficulty": 2,
-		"type":       "numeric",
-		"timer_sec":  60,
-		"prompt":     "Compute 10 + 5.",
+		"title":       "Seeded Missed Question",
+		"skill":       "tcp_rtt",
+		"difficulty":  2,
+		"type":        "numeric",
+		"timer_sec":   60,
+		"prompt":      "Compute 10 + 5.",
 		"explanation": "10 + 5 = 15.",
-		"answer":     map[string]any{"value": 15, "expr": "10+5", "tolerance": 0.1},
+		"answer":      map[string]any{"value": 15, "expr": "10+5", "tolerance": 0.1},
 	})
 	pushed, err := h.PushQuestion(qSeed)
 	if err != nil {
@@ -961,4 +961,3 @@ func TestRefreshRoomLifecycle(t *testing.T) {
 		t.Fatalf("expected worker for default to be stopped after switching back to agent mode")
 	}
 }
-

@@ -59,6 +59,9 @@ func ftsStem(tok string) string {
 	return tok
 }
 
+// chunkTeaches matches the chunks (sc) that teach a topic.
+const chunkTeaches = `sc.id IN (SELECT chunk_id FROM chunk_topics WHERE skill_key = ?)`
+
 // RankChunks returns chunks of enabled, approved sources in roomID that match ftsExpr (from
 // BuildFTSQuery), best bm25 first (heading matches weigh 3x content). skillKey and tag, when
 // non-empty, restrict by chunk skill and source tag (a tag starting with "!" excludes that tag).
@@ -82,7 +85,7 @@ func (d *DB) RankChunks(roomID, ftsExpr, skillKey, tag string, limit int) ([]Sou
 		  AND s.approved = 1`
 	args := []any{ftsExpr, roomID}
 	if skillKey != "" {
-		q += ` AND sc.skill_key = ?`
+		q += ` AND ` + chunkTeaches
 		args = append(args, skillKey)
 	}
 	if strings.HasPrefix(tag, "!") {

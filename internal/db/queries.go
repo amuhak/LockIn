@@ -1194,11 +1194,10 @@ func (d *DB) QuestionBasedOn(questionID int64, limit int) ([]BasedOnRef, error) 
 		FROM question_sources qs
 		JOIN sources s ON s.id = qs.source_id
 		JOIN questions q ON q.id = qs.question_id
-		LEFT JOIN source_chunks c ON c.id = qs.chunk_id
 		WHERE qs.question_id = (SELECT COALESCE(source_question_id, id) FROM questions WHERE id = ?)
-		  AND (c.skill_key = q.skill_key OR NOT EXISTS (
-			SELECT 1 FROM question_sources o JOIN source_chunks oc ON oc.id = o.chunk_id
-			WHERE o.question_id = q.id AND oc.skill_key = q.skill_key))
+		  AND ((qs.chunk_id, q.skill_key) IN (SELECT chunk_id, skill_key FROM chunk_topics) OR NOT EXISTS (
+			SELECT 1 FROM question_sources o JOIN chunk_topics t ON t.chunk_id = o.chunk_id
+			WHERE o.question_id = q.id AND t.skill_key = q.skill_key))
 		ORDER BY qs.rowid`, questionID)
 	if err != nil {
 		return nil, fmt.Errorf("db.QuestionBasedOn: %w", err)
@@ -1234,7 +1233,7 @@ func (d *DB) QuestionMaterial(questionID int64) ([]string, error) {
 		JOIN source_chunks c ON c.id = qs.chunk_id
 		JOIN questions q ON q.id = qs.question_id
 		WHERE qs.question_id = (SELECT COALESCE(source_question_id, id) FROM questions WHERE id = ?)
-		ORDER BY c.skill_key IS q.skill_key DESC, qs.rowid`, questionID)
+		ORDER BY (c.id, q.skill_key) IN (SELECT chunk_id, skill_key FROM chunk_topics) DESC, qs.rowid`, questionID)
 	if err != nil {
 		return nil, fmt.Errorf("db.QuestionMaterial: %w", err)
 	}
@@ -2776,7 +2775,7 @@ func (d *DB) ListChunksBySkill(roomID, skillKey string, limit int) ([]SourceChun
 		FROM source_chunks sc
 		JOIN sources s ON s.id = sc.source_id
 		WHERE sc.room_id = ?
-		  AND sc.skill_key = ?
+		  AND `+chunkTeaches+`
 		  AND s.enabled = 1
 		  AND s.approved = 1
 		ORDER BY RANDOM()
@@ -2983,13 +2982,29 @@ func (d *DB) SetSkillStages(roomID string, stages map[string]int) error {
 	return nil
 }
 
-// AssignChunkSkill updates the skill_key associated with a source chunk.
-func (d *DB) AssignChunkSkill(chunkID int64, skillKey string) error {
-	res, err := d.sql.Exec(`UPDATE source_chunks SET skill_key = ? WHERE id = ?`, nullStr(skillKey), chunkID)
-	if err != nil {
-		return fmt.Errorf("db.AssignChunkSkill: %w", err)
+// SetChunkSkills stores the topics a chunk teaches, the main one first.
+func (d *DB) SetChunkSkills(chunkID int64, skillKeys []string) error {
+	if len(skillKeys) == 0 {
+		return nil
 	}
-	return checkRowsAffected(res, "db.AssignChunkSkill")
+	err := d.withTx(func(tx *sql.Tx) error {
+		if _, err := tx.Exec(`UPDATE source_chunks SET skill_key = ? WHERE id = ?`, skillKeys[0], chunkID); err != nil {
+			return err
+		}
+		if _, err := tx.Exec(`DELETE FROM chunk_skills WHERE chunk_id = ?`, chunkID); err != nil {
+			return err
+		}
+		for _, key := range skillKeys[1:] {
+			if _, err := tx.Exec(`INSERT OR IGNORE INTO chunk_skills (chunk_id, skill_key) VALUES (?, ?)`, chunkID, key); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		return fmt.Errorf("db.SetChunkSkills: %w", err)
+	}
+	return nil
 }
 
 // Source index states shown per source in the UI.

@@ -768,8 +768,8 @@ func (d *DB) CountQuestionsBySkill(roomID string) (map[string]int, error) {
 func (d *DB) CountQuestionsByFile(roomID string) (map[string]int, error) {
 	rows, err := d.sql.Query(`
 		WITH home AS (
-			SELECT c.skill_key, MIN(c.id) AS id FROM source_chunks c JOIN sources s ON s.id = c.source_id
-			WHERE c.room_id = ? AND s.enabled = 1 AND COALESCE(c.skill_key, '') <> '' GROUP BY c.skill_key
+			SELECT t.skill_key, MIN(c.id) AS id FROM chunk_topics t JOIN source_chunks c ON c.id = t.chunk_id JOIN sources s ON s.id = c.source_id
+			WHERE c.room_id = ? AND s.enabled = 1 GROUP BY t.skill_key
 		), file AS (
 			SELECT home.skill_key, c.source_id FROM home JOIN source_chunks c ON c.id = home.id
 		), asked AS (

@@ -143,6 +143,27 @@ func TestMemoryDBStampedLatest(t *testing.T) {
 	}
 }
 
+// Sources tagged by the old topic finder are queued to be read again; others keep their status.
+func TestTopicRereadQueuesReadySources(t *testing.T) {
+	d := openTestDB(t)
+	if _, err := d.EnsureDefaultRoom("default", "R", "api", "h"); err != nil {
+		t.Fatal(err)
+	}
+	for id, status := range map[string]string{"a": SourceIndexReady, "b": SourceIndexFailed} {
+		seedSourceWithChunks(t, d, id, id+".md", nil)
+		if err := d.SetSourceIndexStatus(id, status, ""); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := migrateRereadTopics(d.SQL()); err != nil {
+		t.Fatal(err)
+	}
+	st, err := d.SourceIndexStates("default")
+	if err != nil || st["a"].Status != SourceIndexProcessing || st["b"].Status != SourceIndexFailed {
+		t.Fatalf("states = %+v, %v", st, err)
+	}
+}
+
 func TestLegacyDBMigratedWithBackup(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "lockin.db")
