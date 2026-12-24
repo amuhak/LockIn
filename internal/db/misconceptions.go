@@ -793,6 +793,27 @@ func (d *DB) CountQuestionsByFile(roomID string) (map[string]int, error) {
 	return out, rows.Err()
 }
 
+// CountPassagesBySkill maps each skill to the number of passages of enabled sources that teach it.
+func (d *DB) CountPassagesBySkill(roomID string) (map[string]int, error) {
+	rows, err := d.sql.Query(`
+		SELECT t.skill_key, COUNT(*) FROM chunk_topics t JOIN source_chunks c ON c.id = t.chunk_id JOIN sources s ON s.id = c.source_id
+		WHERE c.room_id = ? AND s.enabled = 1 GROUP BY t.skill_key`, roomID)
+	if err != nil {
+		return nil, fmt.Errorf("db.CountPassagesBySkill: %w", err)
+	}
+	defer rows.Close()
+	out := make(map[string]int)
+	for rows.Next() {
+		var key string
+		var n int
+		if err := rows.Scan(&key, &n); err != nil {
+			return nil, fmt.Errorf("db.CountPassagesBySkill: %w", err)
+		}
+		out[key] = n
+	}
+	return out, rows.Err()
+}
+
 // AnswerRow is one scored answer.
 type AnswerRow struct {
 	UserID, SkillKey string

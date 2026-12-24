@@ -143,6 +143,9 @@ func TestIndexSourceFindsEveryTopicOfAChunk(t *testing.T) {
 			t.Fatalf("ranked chunks teaching %s = %+v, %v", key, got, err)
 		}
 	}
+	if n, err := database.CountPassagesBySkill("default"); err != nil || n["lpm"] != 1 || n["poisoned_reverse"] != 1 {
+		t.Fatalf("passages per topic = %v, %v, want 1 each", n, err)
+	}
 	files, err := database.CountQuestionsByFile("default")
 	if _, ok := files["poisoned_reverse"]; err != nil || !ok {
 		t.Fatalf("a second topic belongs to no file: %v, %v", files, err)
