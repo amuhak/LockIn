@@ -158,10 +158,23 @@ type candidateSkill struct {
 	onExam      bool
 }
 
-// tooEarly is how many stages ahead of the learner's level an untried skill is. Up to level 2
-// only foundations are in reach, at level 3 core skills too, and from level 4 everything is.
-func (c candidateSkill) tooEarly(level int) int {
-	return max(0, c.stage-max(1, level-1))
+// Skills a learner has tried before core and advanced ones are in reach whatever their level: a
+// learner who struggles starts on the foundations but still gets to see the whole subject.
+const (
+	triedForCore     = 10
+	triedForAdvanced = 30
+)
+
+// tooEarly is how many stages ahead of the learner an untried skill is. Up to level 2 only
+// foundations are in reach, at level 3 core skills too, and from level 4 everything is.
+func (c candidateSkill) tooEarly(level, tried int) int {
+	reach := max(1, level-1)
+	if tried >= triedForAdvanced {
+		reach = 3
+	} else if tried >= triedForCore {
+		reach = max(2, reach)
+	}
+	return max(0, c.stage-reach)
 }
 
 // examFirst ranks a skill that is early stages too early, lowest first.
@@ -494,7 +507,7 @@ func computeSkillAvgMastery(states map[userSkillKey]userSkillState, users []stri
 // players, each with attempts and mastery below sharedWeakThreshold) before anything else.
 // Otherwise it rotates over the active players: turn N aims at player N mod len(users) and
 // picks their weakest skill, preferring a skill with an active misconception note, except that
-// every second turn of a player introduces a skill they have not tried, foundations first.
+// two of three turns of a player introduce a skill they have not tried, foundations first.
 func selectSharedThenRotate(
 	candidates []candidateSkill,
 	users []string,
@@ -519,10 +532,10 @@ func selectSharedThenRotate(
 	}
 	focus := users[idx]
 
-	// Every second turn of a learner goes to a skill they have not tried, if any is left.
-	// Otherwise a learner who keeps missing would circle the same few weak skills forever.
+	// Two of three turns of a learner go to a skill they have not tried, if any is left. Otherwise a
+	// learner who keeps missing would circle the same few weak skills and never see the rest.
 	explore := false
-	if (turnIndex/len(users))%2 != 0 {
+	if (turnIndex/len(users))%3 != 0 {
 		for _, c := range candidates {
 			if lookupState(states, focus, c.key).attempts == 0 {
 				explore = true
@@ -584,6 +597,12 @@ func selectSharedThenRotate(
 			return 3
 		}
 	}
+	tried := 0
+	for key, st := range states {
+		if key.userID == focus && st.attempts > 0 {
+			tried++
+		}
+	}
 	var chosen candidateSkill
 	var chosenState userSkillState
 	chosenTier := 0
@@ -594,7 +613,7 @@ func selectSharedThenRotate(
 		if !better && t == chosenTier && st.attempts == 0 && chosenState.attempts == 0 && st.mastery == chosenState.mastery {
 			// A skill on a practice exam goes before the others, and one stage sooner: the
 			// foundations on the exam, then its core skills, then the other foundations.
-			early, chosenEarly := c.tooEarly(st.difficulty), chosen.tooEarly(st.difficulty)
+			early, chosenEarly := c.tooEarly(st.difficulty, tried), chosen.tooEarly(st.difficulty, tried)
 			if a, b := c.examFirst(early), chosen.examFirst(chosenEarly); a != b {
 				better = a < b
 			} else if a, b := opts.FileAskedCounts[c.key], opts.FileAskedCounts[chosen.key]; a != b {
