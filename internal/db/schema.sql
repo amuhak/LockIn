@@ -119,6 +119,7 @@ CREATE TABLE IF NOT EXISTS room_skills (
     skill_key     TEXT NOT NULL,
     display_name  TEXT NOT NULL,
     created_at    INTEGER NOT NULL,
+    stage         INTEGER NOT NULL DEFAULT 0, -- 1 foundation, 2 core, 3 advanced, 0 not rated yet
     PRIMARY KEY (room_id, skill_key)
 );
 

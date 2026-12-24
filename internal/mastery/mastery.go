@@ -141,6 +141,13 @@ type userSkillState struct {
 type candidateSkill struct {
 	key         string
 	displayName string
+	stage       int
+}
+
+// tooEarly is how many stages ahead of the learner's level an untried skill is. Up to level 2
+// only foundations are in reach, at level 3 core skills too, and from level 4 everything is.
+func (c candidateSkill) tooEarly(level int) int {
+	return max(0, c.stage-max(1, level-1))
 }
 
 // SelectTarget chooses the next skill and difficulty to target based on policy
@@ -270,6 +277,7 @@ func RollupUserMastery(rows []db.MasteryRow) []SkillRollup {
 
 func buildCandidateSkills(skills []db.RoomSkillRow, mastery []db.MasteryRow) []candidateSkill {
 	displayByKey := make(map[string]string, len(skills)+len(mastery))
+	stages := make(map[string]int, len(skills))
 	for _, s := range skills {
 		key := strings.TrimSpace(s.SkillKey)
 		if key == "" {
@@ -280,6 +288,7 @@ func buildCandidateSkills(skills []db.RoomSkillRow, mastery []db.MasteryRow) []c
 			disp = key
 		}
 		displayByKey[key] = disp
+		stages[key] = s.Stage
 	}
 	for _, m := range mastery {
 		key := strings.TrimSpace(m.SkillKey)
@@ -293,7 +302,7 @@ func buildCandidateSkills(skills []db.RoomSkillRow, mastery []db.MasteryRow) []c
 
 	out := make([]candidateSkill, 0, len(displayByKey))
 	for k, d := range displayByKey {
-		out = append(out, candidateSkill{key: k, displayName: d})
+		out = append(out, candidateSkill{key: k, displayName: d, stage: stages[k]})
 	}
 	sort.Slice(out, func(i, j int) bool {
 		return out[i].key < out[j].key
@@ -407,7 +416,7 @@ func computeSkillAvgMastery(states map[userSkillKey]userSkillState, users []stri
 // players, each with attempts and mastery below sharedWeakThreshold) before anything else.
 // Otherwise it rotates over the active players: turn N aims at player N mod len(users) and
 // picks their weakest skill, preferring a skill with an active misconception note, except that
-// every second turn of a player introduces a skill they have not tried.
+// every second turn of a player introduces a skill they have not tried, foundations first.
 func selectSharedThenRotate(
 	candidates []candidateSkill,
 	users []string,
@@ -505,7 +514,9 @@ func selectSharedThenRotate(
 		t := tier(c, st)
 		better := i == 0 || t < chosenTier || (t == chosenTier && st.mastery < chosenState.mastery)
 		if !better && t == chosenTier && st.attempts == 0 && chosenState.attempts == 0 && st.mastery == chosenState.mastery {
-			if a, b := opts.AskedCounts[c.key], opts.AskedCounts[chosen.key]; a != b {
+			if a, b := c.tooEarly(st.difficulty), chosen.tooEarly(st.difficulty); a != b {
+				better = a < b
+			} else if a, b := opts.AskedCounts[c.key], opts.AskedCounts[chosen.key]; a != b {
 				better = a < b
 			} else {
 				better = skillOrder(focus, c.key) < skillOrder(focus, chosen.key)

@@ -253,6 +253,7 @@ type RoomSkillRow struct {
 	SkillKey    string `json:"skill_key"`
 	DisplayName string `json:"display_name"`
 	CreatedAt   int64  `json:"created_at"`
+	Stage       int    `json:"stage,omitempty"` // 1 foundation, 2 core, 3 advanced, 0 not rated yet
 }
 
 // QuestionRevisionRow represents an audited regrade patch applied to a question.
@@ -2909,7 +2910,7 @@ func (d *DB) SkillDisplayName(roomID, skillKey string) (string, error) {
 // ListRoomSkills returns the room's canonical skill catalog ordered by creation and key.
 func (d *DB) ListRoomSkills(roomID string) ([]RoomSkillRow, error) {
 	rows, err := d.sql.Query(`
-		SELECT room_id, skill_key, display_name, created_at
+		SELECT room_id, skill_key, display_name, created_at, stage
 		FROM room_skills
 		WHERE room_id = ?
 		ORDER BY created_at ASC, skill_key ASC`, roomID,
@@ -2922,7 +2923,7 @@ func (d *DB) ListRoomSkills(roomID string) ([]RoomSkillRow, error) {
 	var out []RoomSkillRow
 	for rows.Next() {
 		var r RoomSkillRow
-		if err := rows.Scan(&r.RoomID, &r.SkillKey, &r.DisplayName, &r.CreatedAt); err != nil {
+		if err := rows.Scan(&r.RoomID, &r.SkillKey, &r.DisplayName, &r.CreatedAt, &r.Stage); err != nil {
 			return nil, fmt.Errorf("db.ListRoomSkills: scan: %w", err)
 		}
 		out = append(out, r)
@@ -2931,6 +2932,22 @@ func (d *DB) ListRoomSkills(roomID string) ([]RoomSkillRow, error) {
 		return nil, fmt.Errorf("db.ListRoomSkills: rows: %w", err)
 	}
 	return out, nil
+}
+
+// SetSkillStages stores the stage of each listed skill (see RoomSkillRow.Stage).
+func (d *DB) SetSkillStages(roomID string, stages map[string]int) error {
+	err := d.withTx(func(tx *sql.Tx) error {
+		for key, stage := range stages {
+			if _, err := tx.Exec(`UPDATE room_skills SET stage = ? WHERE room_id = ? AND skill_key = ?`, stage, roomID, key); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		return fmt.Errorf("db.SetSkillStages: %w", err)
+	}
+	return nil
 }
 
 // AssignChunkSkill updates the skill_key associated with a source chunk.

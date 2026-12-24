@@ -36,6 +36,7 @@ var migrations = []migration{
 	{1, "baseline", func(tx *sql.Tx) error { return migrateBaseline(tx) }},
 	{2, "rooms.owner_only_downloads", func(tx *sql.Tx) error { return migrateOwnerOnlyDownloads(tx) }},
 	{3, "rooms.interview", func(tx *sql.Tx) error { return migrateInterview(tx) }},
+	{4, "room_skills.stage", func(tx *sql.Tx) error { return migrateSkillStage(tx) }},
 }
 
 func latestVersion(ms []migration) int {
@@ -106,6 +107,20 @@ func migrateInterview(x execer) error {
 	if n == 0 {
 		if _, err := x.Exec(`ALTER TABLE rooms ADD COLUMN interview INTEGER NOT NULL DEFAULT 0`); err != nil {
 			return fmt.Errorf("db.Open: add rooms.interview: %w", err)
+		}
+	}
+	return nil
+}
+
+// migrateSkillStage is migration 4: room_skills.stage (0 = not rated yet).
+func migrateSkillStage(x execer) error {
+	var n int
+	if err := x.QueryRow(`SELECT COUNT(*) FROM pragma_table_info('room_skills') WHERE name = 'stage'`).Scan(&n); err != nil {
+		return fmt.Errorf("db.Open: inspect room_skills: %w", err)
+	}
+	if n == 0 {
+		if _, err := x.Exec(`ALTER TABLE room_skills ADD COLUMN stage INTEGER NOT NULL DEFAULT 0`); err != nil {
+			return fmt.Errorf("db.Open: add room_skills.stage: %w", err)
 		}
 	}
 	return nil
