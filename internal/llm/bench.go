@@ -136,7 +136,7 @@ func RunBenchWithClient(ctx context.Context, client *Client, cfg ModelConfig, tu
 			report.VisualCounts[norm.Payload.Visual.Type]++
 		}
 
-		if verify := verifierFor(norm.QType); verify != nil {
+		if verify := verifierFor(norm.QType, ""); verify != nil {
 			verified, hint, vErr := verify(ctx, client, "bench", cfg, norm.Payload)
 			totalTurnDuration += time.Since(turnStart)
 			if vErr != nil {

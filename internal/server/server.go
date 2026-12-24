@@ -2910,7 +2910,20 @@ func (s *Server) serveOriginal(w http.ResponseWriter, r *http.Request, src *db.S
 // built-in indexing trigger: the engine worker never consumes source_added.
 func (s *Server) notifyAndIndexApprovedSource(hub *room.Hub, roomID, brainMode string, src db.SourceRow) {
 	if st, err := s.db.GetSourceIndexState(src.ID); err == nil && st.Status == db.SourceIndexConverting {
-		return // announced and indexed by afterConversion once the Markdown exists
+		// Announced and indexed by afterConversion once the Markdown exists. Page images can take
+		// hours, so a PDF's text layer already gives the room its topics.
+		if chunks, _ := s.db.GetSourceChunks(src.ID); len(chunks) > 0 && s.hasFallbackLLM() && (brainMode == "api" || brainMode == "hybrid") {
+			ctx := context.Background()
+			if src.UploadedBy != nil {
+				ctx = usage.With(ctx, usage.Tag{UserID: *src.UploadedBy})
+			}
+			go func() {
+				if err := s.opts.LLM.IndexSource(ctx, roomID, src.ID); err != nil {
+					log.Printf("lockin: early skill indexing of %s in room %s stopped: %v", src.ID, roomID, err)
+				}
+			}()
+		}
+		return
 	}
 	hub.NotifySourceAdded(src)
 	s.startSourceIndexing(roomID, brainMode, src.ID, src.Filename, s.sourceIsPlaceholderOnly(src.ID))

@@ -5,6 +5,8 @@ import (
 	"regexp"
 	"slices"
 	"strings"
+
+	"github.com/amuhak/lockin/internal/mastery"
 )
 
 const (
@@ -53,12 +55,21 @@ func (e *Engine) tickRestingSkills(roomID string) {
 	e.resting[roomID] = slices.DeleteFunc(rest, func(r restingSkill) bool { return r.left <= 0 })
 }
 
-// recentSkillStems returns the openings of the room's latest questions on skill.
-func (e *Engine) recentSkillStems(roomID, skill string) []string {
+// drilledLearner is the learner a question is written for, or one of them for a shared weak spot.
+func drilledLearner(t mastery.TargetRecommendation) string {
+	if t.TargetUserID == "" && len(t.TargetUserIDs) > 0 {
+		return t.TargetUserIDs[0]
+	}
+	return t.TargetUserID
+}
+
+// recentSkillStems returns the openings of the room's latest questions on skill, without the ones
+// learner missed and may meet again in another form.
+func (e *Engine) recentSkillStems(roomID, skill, learner string) []string {
 	if e.db == nil {
 		return nil
 	}
-	prompts, err := e.db.ListRecentSkillPrompts(roomID, skill, maxSkillStems)
+	prompts, err := e.db.ListRecentSkillPrompts(roomID, skill, learner, maxSkillStems)
 	if err != nil {
 		return nil
 	}
@@ -157,5 +168,26 @@ func (e *Engine) withSkillKey(roomID string, raw []byte) []byte {
 	if err != nil {
 		return raw
 	}
+	return out
+}
+
+// questionAngles are ways to ask about one skill again. Told only to use a different idea, the
+// writer comes back to the one it had.
+var questionAngles = []string{
+	"what goes wrong when it is misused, or when one assumption stops holding",
+	"when to choose it over its closest alternative, and when not to",
+	"a symptom someone observes in practice, asking for the cause",
+	"the difference from the thing it is most often confused with",
+	"why it works: what makes its key property hold",
+	"a short concrete situation, asking what happens next",
+	"what it costs or gives up, and where that cost comes from",
+}
+
+// shuffledAngles returns the angles in random order.
+func (e *Engine) shuffledAngles() []string {
+	out := slices.Clone(questionAngles)
+	e.rngMu.Lock()
+	defer e.rngMu.Unlock()
+	e.rng.Shuffle(len(out), func(i, j int) { out[i], out[j] = out[j], out[i] })
 	return out
 }

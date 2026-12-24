@@ -16,13 +16,16 @@ func TestFoundationsComeFirst(t *testing.T) {
 	}
 	introduced := func(level int) (order []int) {
 		var rows []db.MasteryRow
-		if level > 0 {
-			for i := range startLevelRows {
-				rows = append(rows, db.MasteryRow{UserID: "a", SkillKey: fmt.Sprintf("done%d", i), Mastery: 0.95, Difficulty: level, Attempts: 1})
+		var answers []db.AnswerRow // they put the learner at level (0: nothing answered)
+		for range min(level, 1) * 8 {
+			a := db.AnswerRow{UserID: "a", SkillKey: "done", Difficulty: level - 1, Score: 1}
+			if level == 1 {
+				a.Difficulty, a.Score = 2, 0
 			}
+			answers = append(answers, a)
 		}
 		for turn := 1; len(order) < 30; turn += 2 { // odd turns introduce topics
-			got := SelectTargetWith(PolicySharedThenRotate, []string{"a"}, skills, rows, turn, Options{})
+			got := SelectTargetWith(PolicySharedThenRotate, []string{"a"}, skills, rows, turn, Options{Answers: answers})
 			for _, s := range skills {
 				if s.SkillKey == got.SkillKey {
 					order = append(order, s.Stage)
@@ -45,5 +48,46 @@ func TestFoundationsComeFirst(t *testing.T) {
 		if a, b := upTo(order, 10), upTo(order, 20); a != c.first10 || b != c.first20 {
 			t.Errorf("level %d: highest stage in the first 10 and 20 new topics is %d and %d, want %d and %d: %v", c.level, a, b, c.first10, c.first20, order)
 		}
+	}
+}
+
+// "general" collects questions asked before a room had topics; missing one must not make it a weak spot.
+func TestGeneralIsNotDrilledOnceTopicsExist(t *testing.T) {
+	rows := []db.MasteryRow{{UserID: "a", SkillKey: GeneralSkill, Mastery: 0.1, Difficulty: 1, Attempts: 3}}
+	skills := []db.RoomSkillRow{{SkillKey: "tcp"}, {SkillKey: "udp"}}
+	for turn := range 4 {
+		if got := SelectTargetWith(PolicySharedThenRotate, []string{"a"}, skills, rows, turn, Options{}).SkillKey; got == GeneralSkill {
+			t.Errorf("turn %d drills %q", turn, got)
+		}
+	}
+	if got := SelectTargetWith(PolicySharedThenRotate, []string{"a"}, nil, rows, 0, Options{}).SkillKey; got != GeneralSkill {
+		t.Errorf("a room without topics got %q", got)
+	}
+}
+
+// A learner's new topics come from all files in turn, however many topics each file has.
+func TestNewTopicsAreSpreadOverFiles(t *testing.T) {
+	var skills []db.RoomSkillRow
+	file := map[string]string{}
+	for i := range 40 {
+		key, f := fmt.Sprintf("s%02d", i), "big"
+		if i >= 30 {
+			f = []string{"a", "b"}[i%2]
+		}
+		skills, file[key] = append(skills, db.RoomSkillRow{SkillKey: key}), f
+	}
+	perFile := map[string]int{}
+	var rows []db.MasteryRow
+	for turn := 1; turn < 24; turn += 2 {
+		asked := map[string]int{}
+		for k, f := range file {
+			asked[k] = perFile[f]
+		}
+		got := SelectTargetWith(PolicySharedThenRotate, []string{"u"}, skills, rows, turn, Options{FileAskedCounts: asked}).SkillKey
+		perFile[file[got]]++
+		rows = append(rows, db.MasteryRow{UserID: "u", SkillKey: got, Mastery: 0.9, Attempts: 1})
+	}
+	if perFile["big"] != 4 || perFile["a"] != 4 || perFile["b"] != 4 {
+		t.Errorf("12 new topics came from %v, want 4 of each file", perFile)
 	}
 }

@@ -193,3 +193,62 @@ func TestBasedOnDropsHeadingThatRepeatsFilename(t *testing.T) {
 		t.Fatalf("based_on = %+v, want %+v", got, want)
 	}
 }
+
+// Passages that only filled up the prompt are not named when one on the topic itself was there.
+func TestBasedOnNamesThePassagesOnTheTopic(t *testing.T) {
+	d := openTestDB(t)
+	if _, err := d.EnsureDefaultRoom("default", "R", "api", "h"); err != nil {
+		t.Fatal(err)
+	}
+	c := seedSourceWithChunks(t, d, "s", "n.md", []SourceChunkInput{
+		{Heading: "Tries", Content: "a", SkillKey: "tries"}, {Heading: "BFS", Content: "b", SkillKey: "bfs"}})
+	ask := func(skill string, chunks ...int64) []BasedOnRef {
+		id, err := d.InsertQuestion(&QuestionInput{RoomID: "default", Status: "revealed", QType: "single", Title: skill,
+			SkillKey: skill, DedupSignature: skill, PayloadJSON: `{}`, SourceChunkIDs: chunks})
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, err := d.QuestionBasedOn(id, 3)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return got
+	}
+	if got := ask("tries", c[1].ID, c[0].ID); len(got) != 1 || got[0].Heading != "Tries" {
+		t.Errorf("based on %+v, want only Tries", got)
+	}
+	if got := ask("heaps", c[1].ID, c[0].ID); len(got) != 2 {
+		t.Errorf("no passage on the topic: based on %+v, want both", got)
+	}
+	if got, err := d.QuestionMaterial(1); err != nil || !reflect.DeepEqual(got, []string{"a", "b"}) {
+		t.Errorf("material = %q, %v; want the passage on the topic first", got, err)
+	}
+	perFile, err := d.CountQuestionsByFile("default")
+	if err != nil || perFile["tries"] != 1 || perFile["bfs"] != 1 {
+		t.Errorf("questions by file = %v, %v; want 1 for both topics of the file", perFile, err)
+	}
+}
+
+func TestRecentAnswers(t *testing.T) {
+	d := openTestDB(t)
+	if _, err := d.EnsureDefaultRoom("default", "R", "api", "h"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.sql.Exec(`INSERT INTO users (id, display_name, created_at) VALUES ('u', 'U', 0)`); err != nil {
+		t.Fatal(err)
+	}
+	for i, status := range []string{"revealed", "revealed", "revealed", "revealed", "flushed"} {
+		id := insertLinkedQuestion(t, d, status+string(rune('a'+i)), nil)
+		if _, err := d.sql.Exec(`UPDATE questions SET status=?, seq_num=?, difficulty=?, skill_key='k', is_spaced_replay=? WHERE id=?`, status, i+1, i+1, i == 2, id); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := d.sql.Exec(`INSERT INTO submissions (question_id,user_id,answer_json,score,submitted_at) VALUES (?,'u','{}',1,0)`, id); err != nil {
+			t.Fatal(err)
+		}
+	}
+	got, err := d.RecentAnswers("default", 2)
+	want := []AnswerRow{{"u", "k", 2, 1}, {"u", "k", 4, 1}}
+	if err != nil || !reflect.DeepEqual(got, want) {
+		t.Errorf("RecentAnswers = %+v, %v; want %+v", got, err, want)
+	}
+}

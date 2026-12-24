@@ -28,6 +28,8 @@ import (
 const (
 	engineWaitTimeout     = 20 * time.Second
 	enginePausedSleep     = 500 * time.Millisecond
+	topicsWaitMax         = 2 * time.Minute
+	topicsPoll            = time.Second
 	engineErrorBackoff    = 500 * time.Millisecond
 	maxGenerationAttempts = 3 // 1 initial + 2 retries
 	// generationMaxTokens leaves room for a reasoning model's thinking (about 1,100 tokens on
@@ -402,6 +404,36 @@ func sleepWithCtx(ctx context.Context, d time.Duration) bool {
 	}
 }
 
+// waitForTopics holds the first questions of a room while its uploads are still being read, so
+// they are about the material and not about the room's title. It gives up after topicsWaitMax.
+func (e *Engine) waitForTopics(ctx context.Context, h *room.Hub, roomID string) {
+	if e.db == nil {
+		return
+	}
+	for deadline := time.Now().Add(topicsWaitMax); time.Now().Before(deadline); {
+		if skills, err := e.db.ListRoomSkills(roomID); err != nil || len(skills) > 0 {
+			return
+		}
+		states, err := e.db.SourceIndexStates(roomID)
+		if err != nil {
+			return
+		}
+		reading := 0
+		for _, st := range states {
+			if st.Status == db.SourceIndexProcessing || st.Status == db.SourceIndexConverting {
+				reading++
+			}
+		}
+		if reading == 0 {
+			return
+		}
+		h.SetBrainStep(&room.BrainStep{Stage: "read", Done: len(states) - reading, Total: len(states)})
+		if !sleepWithCtx(ctx, topicsPoll) {
+			return
+		}
+	}
+}
+
 func (e *Engine) generateAndPushQuestion(
 	ctx context.Context,
 	h *room.Hub,
@@ -417,12 +449,13 @@ func (e *Engine) generateAndPushQuestion(
 	if res.BufferCount > 0 {
 		e.waitDiagnoses(ctx, roomID, diagWaitMax)
 	}
+	e.waitForTopics(ctx, h, roomID)
 	target, prof := h.NextTarget(e.restingSkills(roomID)...)
 	if target.SkillKey == "" {
 		target.SkillKey = res.SuggestedSkill
 	}
 	if target.SkillKey == "" {
-		target.SkillKey = "general"
+		target.SkillKey = mastery.GeneralSkill
 	}
 	if target.Difficulty < 1 || target.Difficulty > 5 {
 		target.Difficulty = res.SuggestedDiff
@@ -446,7 +479,8 @@ func (e *Engine) generateAndPushQuestion(
 	recentTitles, recentDedup := e.loadRecentQuestionContext(roomID, res.RecentTitles)
 	chunksPrompt, usedChunks := e.buildSourceContext(roomID, target, prof)
 
-	earlier := e.earlierQuestions(roomID, target.SkillKey)
+	earlier := e.earlierQuestions(roomID, target.SkillKey, drilledLearner(target))
+	angles := e.shuffledAngles()
 	messages := buildGenerationMessages(generationPromptInput{
 		RoomTitle:    h.RoomMetaSnapshot().Title,
 		Target:       target,
@@ -456,8 +490,9 @@ func (e *Engine) generateAndPushQuestion(
 		RecentTitles: recentTitles,
 		SourceChunks: chunksPrompt,
 		Settings:     settings,
-		SkillStems:   e.recentSkillStems(roomID, target.SkillKey),
+		SkillStems:   e.recentSkillStems(roomID, target.SkillKey, drilledLearner(target)),
 		PreferType:   e.preferredType(roomID, settings.QuestionTypes),
+		Angle:        angles[0],
 	})
 
 	// genErr records a transport/API failure (after the client's own retries); like exhausted
@@ -483,6 +518,13 @@ func (e *Engine) generateAndPushQuestion(
 		norm, verrs := question.ValidateAndNormalize(e.withSkillKey(roomID, rawJSON), recentDedup, nil)
 		if len(verrs) > 0 {
 			logRejected(roomID, target.SkillKey, attempt, formatValidationErrors(verrs))
+			if verrs[0].Code == "duplicate_question" {
+				var q question.QuestionPayload
+				_ = json.Unmarshal(rawJSON, &q)
+				messages = appendFreshStart(messages, &q, "it is nearly the same as a recent question", angles[attempt+1])
+				rejected = "repeat"
+				continue
+			}
 			messages = appendRetryFeedback(messages, string(rawJSON), formatValidationErrors(verrs))
 			rejected = "invalid"
 			continue
@@ -492,17 +534,19 @@ func (e *Engine) generateAndPushQuestion(
 		lastTry := attempt == maxGenerationAttempts-1
 		if why := e.screenQuestion(ctx, cfg, roomID, norm.Payload, target.Difficulty, settings.Interview, earlier, lastTry); why != "" {
 			logRejected(roomID, target.SkillKey, attempt, why)
-			messages = appendFreshStart(messages, norm.Payload, why)
+			messages = appendFreshStart(messages, norm.Payload, why, angles[attempt+1])
 			rejected = screenRejection(why)
 			continue
 		}
 
-		if verify := verifierFor(norm.QType); verify != nil {
+		e.evenOptions(ctx, cfg, roomID, norm) // before the solve, which then checks the result
+
+		if verify := verifierFor(norm.QType, chunksPrompt); verify != nil {
 			step("solve")
 			verified, hint, vErr := verify(ctx, e.client, roomID, pickVerifierOrLLM(cfg), norm.Payload)
 			if vErr == nil && verified {
 				step("review")
-				if wrong, why := e.codeReviewKey(ctx, cfg, roomID, norm.Payload); wrong {
+				if wrong, why := e.codeReviewKey(ctx, cfg, roomID, norm.Payload, chunksPrompt); wrong {
 					verified, hint = false, "a reviewer who ran code found the key wrong: "+why
 				}
 			}
@@ -800,6 +844,7 @@ type generationPromptInput struct {
 	// SkillStems are the openings of earlier questions on the same skill, newest first.
 	SkillStems []string
 	// PreferType is the allowed question type the room has seen too little of lately, or "".
+	Angle      string // how to approach a skill that was asked about before
 	PreferType string
 	// Settings are the host's binding question policy (types, difficulty, timer). The zero
 	// value (no types) means unconstrained, matching legacy callers.
@@ -917,6 +962,21 @@ const interviewQuestionRules = `- This room is ` + question.InterviewRule + `
 - Start the JSON object with one extra field, "design": "<what a weak candidate would say> | <what a strong candidate knows>". Learners never see this field. Do not hint at it in the title or the prompt.
 `
 
+// examQuestionRules are for all other rooms below hardLevel. Judged against real midterms, questions
+// from lecture slides had right keys but asked for one-step recall where the exams ask to run,
+// trace or change something.
+const examQuestionRules = `- If the room prepares for an exam, write what its examiner would put on the paper. Learners have pen and paper. Vary the kind:
+  * run: apply a procedure of the course to a small instance written out in full (four processes, a five-node graph, a 3x3 matrix, three packets over two links) and ask for the result, the order, or the state at one moment
+  * compute: a quantity that needs the right formula, or two results linked together
+  * trace: a short piece of code or an exchange of messages; what is the state afterwards, or what went wrong
+  * change: a mechanism from the course with one thing altered; what still holds, what breaks, and why
+  * judge: a claim that is always, sometimes or never true; or whether an object with these properties exists
+  * select all that are true, where each wrong statement is a misunderstanding students really have
+- Prefer what a learner could be asked to do over what they could be asked to recite. Names, lists and survey tables from the slides are for level 1 only.
+- Give the whole instance in the prompt or in "visual": the learner cannot see the slides. Use the notation and conventions of the source excerpts.
+- The prompt must not name the rule that answers it, and no wrong option may be absurd.
+`
+
 func buildGenerationMessages(in generationPromptInput) []ChatMessage {
 	var u strings.Builder
 	if in.RoomTitle != "" {
@@ -958,6 +1018,9 @@ func buildGenerationMessages(in generationPromptInput) []ChatMessage {
 		u.WriteString("Already asked on this skill. Test a DIFFERENT idea, setup or method, not the same problem with new numbers or a new story:\n")
 		u.WriteString(agent.WrapUntrusted("earlier_questions", "- "+strings.Join(in.SkillStems, "\n- ")))
 		u.WriteByte('\n')
+		if in.Angle != "" {
+			fmt.Fprintf(&u, "Angle for this one, unless the skill has no good question of that kind: %s.\n", in.Angle)
+		}
 	}
 	if in.SourceChunks != "" {
 		u.WriteString("Reference source excerpts:\n")
@@ -994,6 +1057,8 @@ func buildGenerationMessages(in generationPromptInput) []ChatMessage {
 			u.WriteString(hardQuestionRules + expertQuestionRules)
 		case level >= hardLevel:
 			u.WriteString(hardQuestionRules)
+		default:
+			u.WriteString(examQuestionRules)
 		}
 		if in.Settings.TimerSec > 0 {
 			fmt.Fprintf(&u, "- Time per question is fixed at %d seconds: set \"timer_sec\": %d.\n", in.Settings.TimerSec, in.Settings.TimerSec)
@@ -1001,6 +1066,8 @@ func buildGenerationMessages(in generationPromptInput) []ChatMessage {
 			lo, hi := 30, 120
 			if level >= hardLevel && !in.Settings.Interview {
 				lo, hi = 90, 300
+			} else if !in.Settings.Interview {
+				hi = 240
 			}
 			fmt.Fprintf(&u, "- Time per question: you decide. Set \"timer_sec\" between %d and %d by how long the question realistically takes.\n", lo, hi)
 		}
@@ -1035,10 +1102,10 @@ func appendRetryFeedback(base []ChatMessage, priorOutput, reason string) []ChatM
 
 // appendFreshStart asks for another question instead of a repair. Shown its draft again, the writer
 // keeps the weak idea and adds steps to it.
-func appendFreshStart(base []ChatMessage, q *question.QuestionPayload, reason string) []ChatMessage {
+func appendFreshStart(base []ChatMessage, q *question.QuestionPayload, reason, angle string) []ChatMessage {
 	return []ChatMessage{base[0], {Role: base[1].Role, Content: base[1].Content + fmt.Sprintf(
-		"\n\nYour last draft was thrown away: %q, which asked: %s\nWhy: %s\nDo not repair it. Write a question on this skill built on a different idea.",
-		truncateChars(q.Title, 100), truncateChars(strings.Join(strings.Fields(q.Prompt), " "), 300), truncateChars(reason, 400))}}
+		"\n\nYour last draft was thrown away: %q, which asked: %s\nWhy: %s\nDo not repair it. Write a question on this skill built on a different idea. Angle for this one, instead of any given above: %s.",
+		truncateChars(q.Title, 100), truncateChars(strings.Join(strings.Fields(q.Prompt), " "), 300), truncateChars(reason, 400), angle)}}
 }
 
 func formatValidationErrors(errs []question.ValidationError) string {
@@ -1122,15 +1189,15 @@ func verifyChoiceQuestion(
 type questionVerifier func(context.Context, *Client, string, ModelConfig, *question.QuestionPayload) (bool, string, error)
 
 // verifierFor returns the key check for a question type, or nil when there is none (a short answer
-// has no key).
-func verifierFor(qType string) questionVerifier {
+// has no key). material is the source text the question was written from, or "".
+func verifierFor(qType, material string) questionVerifier {
 	switch qType {
 	case "single", "multiple":
-		return withReferee(verifyChoiceQuestion)
+		return withReferee(verifyChoiceQuestion, material)
 	case "numeric":
-		return withReferee(verifyNumericQuestion)
+		return withReferee(verifyNumericQuestion, material)
 	case "ordering":
-		return verifyByReferee
+		return verifyByReferee(material)
 	}
 	return nil
 }
@@ -1483,7 +1550,11 @@ RULES:
 5. Output ONLY valid JSON:
 {"skills":[{"skill_key":"snake_case_key","display_name":"Human Name"}],"assignments":[{"chunk_id":123,"skill_key":"snake_case_key"}]}`
 
-	raw, _, err := e.client.ChatCompletionJSON(ctx, roomID, e.cfg.LLM, []ChatMessage{
+	// Without a thinking phase 66 course notes took 4.5 minutes instead of most of an hour, and
+	// gave as good a list of topics.
+	model := e.cfg.LLM
+	model.NoThinking = true
+	raw, _, err := e.client.ChatCompletionJSON(ctx, roomID, model, []ChatMessage{
 		{Role: "system", Content: sys},
 		{Role: "user", Content: u.String()},
 	}, 0.2, indexSourceMaxTokens)

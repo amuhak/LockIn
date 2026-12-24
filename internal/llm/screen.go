@@ -46,14 +46,15 @@ const repeatPrompt = `Compare a new quiz question with the numbered earlier ques
 
 // busyworkPrompt finds questions that cost effort but teach nothing. The level rating misses them:
 // bookkeeping takes long, which looks like difficulty.
-const busyworkPrompt = `Judge whether a quiz question is worth asking. The learner prepares for technical interviews or exams. A good question is short, and the effort goes into why something is so, what happens, what breaks, where the bug is or which option to choose.
+const busyworkPrompt = `Judge whether a quiz question is worth asking. The learner prepares for a written exam or a technical interview and has pen and paper. A good question is short, and the learner keeps something they can use again: how to carry out a method, why something is so, what happens, what breaks, or which option to choose.
 Reject it as busywork if any of these holds:
 - Most of the effort is adding up or comparing totals made from numbers invented for this question (costs, prices, sizes, counts, fills), even when a real concept is involved.
-- The learner must simulate a procedure by hand for many steps, or decode a cost model or rule set that exists only in this question.
-- The interesting idea could be asked in two sentences without the numbers, and the numbers only add work.
-Accept it if the numbers are few and the reasoning that connects them is the point, as in a probability puzzle, an estimate from a formula that must first be found, or reading a short piece of code.
+- It needs a cost model or rule set that exists only in this question.
+- The same step is repeated more than about ten times.
+- It asks for something nobody would need: a cell of a survey table, a slide's wording, a list for its own sake.
+Accept it if the numbers are few and the reasoning that connects them is the point. Accept it if it runs a standard method of the field once on a small example (a scheduling policy on a few processes, a shortest-path step on a small graph, row reduction of a small matrix, packets over two links): exams ask exactly that.
 How hard it is does not matter: a question can be hard and still be busywork.
-First name the idea a learner keeps, then the work left once that idea is seen. Output ONLY valid JSON: {"idea": "one sentence, or none", "work": "one sentence", "verdict": "worthwhile" or "busywork"}`
+First name what a learner keeps, then the work left once that is seen. Output ONLY valid JSON: {"idea": "one sentence, or none", "work": "one sentence", "verdict": "worthwhile" or "busywork"}`
 
 // interviewWorthPrompt is busyworkPrompt for spoken interview practice.
 const interviewWorthPrompt = `A question is about to be asked in a spoken technical interview. The candidate has no paper, no calculator and one to two minutes, and answers aloud. Decide whether it works there.
@@ -62,12 +63,13 @@ It is worthwhile if a candidate who understands the topic can answer by thinking
 First say what the candidate must do in their head after understanding the question. Output ONLY valid JSON: {"work": "one sentence", "verdict": "worthwhile" or "busywork"}`
 
 // earlierQuestions lists the gist of questions already asked, for screenQuestion: the latest in the
-// room, since clones also turn up under another skill's name, and the latest on skill.
-func (e *Engine) earlierQuestions(roomID, skill string) []string {
+// room, since clones also turn up under another skill's name, and the latest on skill. What learner
+// missed and has not made up for is left out: they should get that idea again in other clothes.
+func (e *Engine) earlierQuestions(roomID, skill, learner string) []string {
 	if e.db == nil {
 		return nil
 	}
-	rows, err := e.db.ListEarlierQuestions(roomID, skill, earlierRoomQuestions, earlierSkillQuestions)
+	rows, err := e.db.ListEarlierQuestions(roomID, skill, learner, earlierRoomQuestions, earlierSkillQuestions)
 	if err != nil {
 		log.Printf("lockin: room %s: %v", roomID, err)
 		return nil
@@ -81,8 +83,9 @@ func (e *Engine) earlierQuestions(roomID, skill string) []string {
 }
 
 // screenQuestion returns why a new question should not be served, or "": it is far from the wanted
-// level, it is busywork, or it is an earlier question in new clothes. On the last try a question at
-// the wrong level passes, since that beats no question. A check that fails passes too.
+// level, it is busywork, or it is an earlier question in new clothes. On the last try the wrong level
+// and a likeness to an earlier question pass: the alternative is a word-for-word replay or no
+// question. A check that fails passes too.
 func (e *Engine) screenQuestion(ctx context.Context, cfg EngineConfig, roomID string, q *question.QuestionPayload, level int, interview bool, earlier []string, lastTry bool) string {
 	rating, worth := levelPrompt, busyworkPrompt
 	if interview {
@@ -94,7 +97,7 @@ func (e *Engine) screenQuestion(ctx context.Context, cfg EngineConfig, roomID st
 		wg.Go(func() { rated = e.quickCheck(ctx, cfg, roomID, rating, disputedQuestionJSON(q)) })
 	}
 	wg.Go(func() { judged = e.quickCheck(ctx, cfg, roomID, worth, disputedQuestionJSON(q)) })
-	if len(earlier) > 0 {
+	if len(earlier) > 0 && !lastTry {
 		var u strings.Builder
 		u.WriteString("Earlier questions:\n")
 		for i, s := range earlier {
@@ -147,21 +150,27 @@ type screenReply struct {
 
 // quickCheck asks for a judgement without a thinking phase. A failed call returns the zero reply.
 func (e *Engine) quickCheck(ctx context.Context, cfg EngineConfig, roomID, system, user string) screenReply {
+	var r screenReply
+	if !e.quickJSON(ctx, cfg, roomID, system, user, &r) {
+		return screenReply{}
+	}
+	return r
+}
+
+// quickJSON fills out with the answer to a small request made without a thinking phase, and
+// reports whether that worked.
+func (e *Engine) quickJSON(ctx context.Context, cfg EngineConfig, roomID, system, user string, out any) bool {
 	model := pickVerifierOrLLM(cfg)
 	model.NoThinking = true
 	raw, _, err := e.client.ChatCompletionJSON(usage.With(ctx, usage.Tag{RoomID: roomID, Purpose: usage.PurposeVerify}), roomID, model, []ChatMessage{
 		{Role: "system", Content: system},
 		{Role: "user", Content: user},
 	}, 0.2, 600)
-	var r screenReply
 	if err == nil {
-		err = json.Unmarshal(raw, &r)
+		err = json.Unmarshal(raw, out)
 	}
-	if err != nil {
-		if ctx.Err() == nil {
-			log.Printf("lockin: room %s: quick check of a new question skipped: %v", roomID, err)
-		}
-		return screenReply{}
+	if err != nil && ctx.Err() == nil {
+		log.Printf("lockin: room %s: quick check of a new question skipped: %v", roomID, err)
 	}
-	return r
+	return err == nil
 }

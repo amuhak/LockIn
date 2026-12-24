@@ -1184,14 +1184,20 @@ type BasedOnRef struct {
 }
 
 // QuestionBasedOn returns up to limit distinct passages the question was generated from, in the
-// order the prompt used them. A spaced-repetition replay reports its original's passages. Empty for
-// agent-pushed questions.
+// order the prompt used them. Passages on the question's own topic are the only ones named when there
+// are any: the prompt is filled up with loosely matching ones. A spaced-repetition replay reports its
+// original's passages. Empty for agent-pushed questions.
 func (d *DB) QuestionBasedOn(questionID int64, limit int) ([]BasedOnRef, error) {
 	rows, err := d.sql.Query(`
 		SELECT s.filename, qs.heading, qs.page_ref
 		FROM question_sources qs
 		JOIN sources s ON s.id = qs.source_id
+		JOIN questions q ON q.id = qs.question_id
+		LEFT JOIN source_chunks c ON c.id = qs.chunk_id
 		WHERE qs.question_id = (SELECT COALESCE(source_question_id, id) FROM questions WHERE id = ?)
+		  AND (c.skill_key = q.skill_key OR NOT EXISTS (
+			SELECT 1 FROM question_sources o JOIN source_chunks oc ON oc.id = o.chunk_id
+			WHERE o.question_id = q.id AND oc.skill_key = q.skill_key))
 		ORDER BY qs.rowid`, questionID)
 	if err != nil {
 		return nil, fmt.Errorf("db.QuestionBasedOn: %w", err)
@@ -1215,6 +1221,30 @@ func (d *DB) QuestionBasedOn(questionID int64, limit int) ([]BasedOnRef, error) 
 			break
 		}
 		out = append(out, r)
+	}
+	return out, rows.Err()
+}
+
+// QuestionMaterial returns the text of the passages a question was written from, those on its own
+// topic first. A replay reports its original's.
+func (d *DB) QuestionMaterial(questionID int64) ([]string, error) {
+	rows, err := d.sql.Query(`
+		SELECT c.content FROM question_sources qs
+		JOIN source_chunks c ON c.id = qs.chunk_id
+		JOIN questions q ON q.id = qs.question_id
+		WHERE qs.question_id = (SELECT COALESCE(source_question_id, id) FROM questions WHERE id = ?)
+		ORDER BY c.skill_key IS q.skill_key DESC, qs.rowid`, questionID)
+	if err != nil {
+		return nil, fmt.Errorf("db.QuestionMaterial: %w", err)
+	}
+	defer rows.Close()
+	var out []string
+	for rows.Next() {
+		var s string
+		if err := rows.Scan(&s); err != nil {
+			return nil, fmt.Errorf("db.QuestionMaterial: %w", err)
+		}
+		out = append(out, s)
 	}
 	return out, rows.Err()
 }
@@ -1461,14 +1491,14 @@ func (d *DB) ListRecentDedupInfo(roomID string, limit int) ([]DedupInfo, error) 
 }
 
 // ListRecentSkillPrompts returns the prompts of the room's latest questions on skill, newest first,
-// leaving out replays.
-func (d *DB) ListRecentSkillPrompts(roomID, skill string, limit int) ([]string, error) {
+// leaving out replays and open misses of learner.
+func (d *DB) ListRecentSkillPrompts(roomID, skill, learner string, limit int) ([]string, error) {
 	rows, err := d.sql.Query(`
-		SELECT COALESCE(json_extract(payload_json, '$.prompt'), title)
-		FROM questions
-		WHERE room_id = ? AND skill_key = ? AND is_spaced_replay = 0
-		ORDER BY id DESC
-		LIMIT ?`, roomID, skill, limit,
+		SELECT COALESCE(json_extract(q.payload_json, '$.prompt'), q.title)
+		FROM questions q
+		WHERE q.room_id = ? AND q.skill_key = ? AND q.is_spaced_replay = 0 AND `+notOpenMiss+`
+		ORDER BY q.id DESC
+		LIMIT ?`, roomID, skill, learner, limit,
 	)
 	if err != nil {
 		return nil, fmt.Errorf("db.ListRecentSkillPrompts: %w", err)

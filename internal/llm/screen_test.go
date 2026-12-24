@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/amuhak/lockin/internal/db"
 	"github.com/amuhak/lockin/internal/question"
 	"github.com/amuhak/lockin/internal/room"
 )
@@ -45,7 +46,8 @@ func TestScreenQuestion(t *testing.T) {
 		{"wrong level on the last try", `{"route":"r","level":1,"repeats":0}`, 4, true, ""},
 		{"busywork, even on the last try", `{"level":4,"repeats":0,"work":"Add ten prices.","verdict":"busywork"}`, 4, true, "Add ten prices."},
 		{"worthwhile", `{"level":4,"repeats":0,"work":"None.","verdict":"worthwhile"}`, 4, false, ""},
-		{"repeat", `{"route":"r","level":4,"repeats":2}`, 4, true, "Old two"},
+		{"repeat", `{"route":"r","level":4,"repeats":2}`, 4, false, "Old two"},
+		{"repeat on the last try", `{"route":"r","level":4,"repeats":2}`, 4, true, ""},
 		{"repeat number out of range", `{"route":"r","level":4,"repeats":9}`, 4, false, ""},
 		{"no usable reply", `sorry`, 4, false, ""},
 	} {
@@ -67,6 +69,12 @@ func TestInterviewRoomsGetTheirOwnRules(t *testing.T) {
 	if !strings.Contains(exam, hardQuestionRules) || strings.Contains(exam, interviewQuestionRules) {
 		t.Error("an exam room at level 4 needs the hard rules only")
 	}
+	if strings.Contains(exam, examQuestionRules) || strings.Contains(interview, examQuestionRules) {
+		t.Error("the exam rules are for the lower levels of exam rooms")
+	}
+	if low := buildGenerationMessages(generationPromptInput{Settings: room.QuestionSettings{QuestionTypes: []string{"single"}, Difficulty: "3"}})[1].Content; !strings.Contains(low, examQuestionRules) || strings.Contains(low, hardQuestionRules) {
+		t.Error("an exam room at level 3 needs the exam rules only")
+	}
 	if strings.Contains(interview, hardQuestionRules) || !strings.Contains(interview, interviewQuestionRules) {
 		t.Error("an interview room needs the interview rules only")
 	}
@@ -78,7 +86,7 @@ func TestInterviewRoomsGetTheirOwnRules(t *testing.T) {
 func TestFreshStartDropsTheDraft(t *testing.T) {
 	base := []ChatMessage{{Role: "system", Content: "S"}, {Role: "user", Content: "U"}}
 	q := &question.QuestionPayload{Title: "Sort costs", Prompt: "Add up\n\nthese costs."}
-	got := appendFreshStart(appendRetryFeedback(base, "OLD JSON", "bad key"), q, "busywork")
+	got := appendFreshStart(appendRetryFeedback(base, "OLD JSON", "bad key"), q, "busywork", "the angle")
 	if len(got) != 2 || strings.Contains(got[1].Content, "OLD JSON") {
 		t.Fatalf("the draft is still there: %+v", got)
 	}
@@ -95,8 +103,31 @@ func TestEarlierQuestionsComeFromTheRoomAndTheSkill(t *testing.T) {
 	defer eng.CloseAll()
 	ann, bo := joinOnlinePlayer(t, h, "Ann"), joinOnlinePlayer(t, h, "Bo")
 	pushAndAnswer(t, h, ann, bo)
-	got := eng.earlierQuestions("default", "whatever")
+	got := eng.earlierQuestions("default", "whatever", "")
 	if len(got) != 1 || !strings.Contains(got[0], "[solution: ") {
 		t.Errorf("earlier questions = %q", got)
+	}
+
+	// Ann missed it, so she may get the idea again; Bo had it right.
+	waitUntil(t, 3*time.Second, "the reveal", func() bool { return h.Snapshot(ann).State == room.StateRevealed })
+	n := func(learner string) (int, int) {
+		return len(eng.earlierQuestions("default", "eig", learner)), len(eng.recentSkillStems("default", "eig", learner))
+	}
+	if a, b := n(ann); a != 0 || b != 0 {
+		t.Errorf("Ann's open miss counts as asked before (%d, %d)", a, b)
+	}
+	if a, b := n(bo); a != 1 || b != 1 {
+		t.Errorf("Bo's right answer does not count as asked before (%d, %d)", a, b)
+	}
+	// Once she gets a later question on the skill right, both count for her too.
+	id, err := database.InsertQuestion(&db.QuestionInput{RoomID: "default", Status: "revealed", SkillKey: "eig", QType: "numeric", Title: "Later", PayloadJSON: `{"prompt":"And 41 + 2?"}`, DedupSignature: "later"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := database.SQL().Exec(`INSERT INTO submissions (question_id, user_id, answer_json, score, submitted_at) VALUES (?, ?, '{}', 1, 0)`, id, ann); err != nil {
+		t.Fatal(err)
+	}
+	if a, b := n(ann); a != 2 || b != 2 {
+		t.Errorf("after a right answer Ann's miss still does not count (%d, %d)", a, b)
 	}
 }

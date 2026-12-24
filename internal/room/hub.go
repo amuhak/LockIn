@@ -184,22 +184,26 @@ type HistoryDetail struct {
 
 // BrainStep is what the built-in AI is doing about the next question.
 type BrainStep struct {
-	Stage    string `json:"stage"` // write | check | solve | review
+	Stage    string `json:"stage"` // read | write | check | solve | review
 	Topic    string `json:"topic,omitempty"`
 	Attempt  int    `json:"attempt"` // 1-based
 	Attempts int    `json:"attempts"`
 	// Rejected is why the previous draft was dropped: too_easy | too_hard | repeat | busywork |
 	// wrong_key | invalid. Never the reviewer's own words, which can give answers away.
 	Rejected string `json:"rejected,omitempty"`
+	// Done of Total uploaded files are read (stage read: the room has no topics yet).
+	Done  int `json:"done,omitempty"`
+	Total int `json:"total,omitempty"`
 }
 
 // SetBrainStep reports progress on the next question (nil when none is being written). Only a
 // waiting room hears about it: later questions are written while an earlier one is played.
 func (h *Hub) SetBrainStep(step *BrainStep) {
 	h.mu.Lock()
+	same := step != nil && h.brainStep != nil && *step == *h.brainStep
 	h.brainStep = step
 	var msgs []sseDispatch
-	if h.room.State == StateWaitingForQ {
+	if !same && h.room.State == StateWaitingForQ {
 		msgs = h.buildPerClientStateLocked()
 	}
 	h.mu.Unlock()
@@ -3609,6 +3613,8 @@ func (h *Hub) selectTargetLocked(masteryRows []db.MasteryRow, avoid ...string) m
 	opts := mastery.Options{Avoid: avoid}
 	opts.RecentSkills, _ = h.db.RecentQuestionSkills(h.cfg.RoomID, mastery.MaxSkillRest)
 	opts.AskedCounts, _ = h.db.CountQuestionsBySkill(h.cfg.RoomID)
+	opts.FileAskedCounts, _ = h.db.CountQuestionsByFile(h.cfg.RoomID)
+	opts.Answers, _ = h.db.RecentAnswers(h.cfg.RoomID, 60)
 	turn := h.turnCounter
 	if strings.TrimSpace(h.room.TargetPolicy) == mastery.PolicySharedThenRotate {
 		opts.ActiveNotes, _ = h.db.CountActiveMisconceptions(h.cfg.RoomID)

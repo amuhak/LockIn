@@ -4,6 +4,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -121,13 +122,13 @@ func TestNewKeysNeedBothChecks(t *testing.T) {
 				_, _ = w.Write(openaiReply(c.blind))
 			}))
 			defer srv.Close()
-			ok, hint, err := verifierFor(c.q.Type)(t.Context(), NewClientWithRetryDelay(2, time.Millisecond), "r", ModelConfig{BaseURL: srv.URL, Model: "m"}, c.q)
+			ok, hint, err := verifierFor(c.q.Type, "")(t.Context(), NewClientWithRetryDelay(2, time.Millisecond), "r", ModelConfig{BaseURL: srv.URL, Model: "m"}, c.q)
 			if ok != c.ok || (err != nil) != c.fails || !strings.Contains(hint, c.hint) {
 				t.Fatalf("ok=%v hint=%q err=%v", ok, hint, err)
 			}
 		})
 	}
-	if verifierFor("short_answer") != nil {
+	if verifierFor("short_answer", "") != nil {
 		t.Error("a short answer has no key to check")
 	}
 }
@@ -158,13 +159,40 @@ func TestCodeReviewKey(t *testing.T) {
 			defer srv.Close()
 			eng := NewEngine(nil, EngineConfig{RetryBaseDelay: time.Millisecond})
 			defer eng.CloseAll()
-			if wrong, _ := eng.codeReviewKey(t.Context(), EngineConfig{}, "r", q); wrong {
+			if wrong, _ := eng.codeReviewKey(t.Context(), EngineConfig{}, "r", q, ""); wrong {
 				t.Error("reviewed without a reviewer")
 			}
-			wrong, why := eng.codeReviewKey(t.Context(), EngineConfig{CodeReviewer: ModelConfig{BaseURL: srv.URL, Model: "think"}}, "r", q)
+			wrong, why := eng.codeReviewKey(t.Context(), EngineConfig{CodeReviewer: ModelConfig{BaseURL: srv.URL, Model: "think"}}, "r", q, "")
 			if wrong != c.wrong || why != c.why {
 				t.Errorf("wrong=%v why=%q", wrong, why)
 			}
 		})
+	}
+}
+
+// The referee and the code reviewer read the material the question was written from; the blind solver
+// does not, since it would find the answer there.
+func TestReviewersSeeTheMaterial(t *testing.T) {
+	seen := map[string]bool{}
+	var mu sync.Mutex
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		req := decodeChatRequest(t, r)
+		mu.Lock()
+		defer mu.Unlock()
+		if strings.Contains(req.Messages[0].Content, "referee for a disputed") {
+			seen["referee"] = strings.Contains(req.Messages[1].Content, "THE /20 STAYS")
+			_, _ = w.Write(openaiReply(`{"why":"","key":"right"}`))
+			return
+		}
+		for _, m := range req.Messages {
+			seen["blind"] = seen["blind"] || strings.Contains(m.Content, "THE /20 STAYS")
+		}
+		_, _ = w.Write(openaiReply(`{"value":42}`))
+	}))
+	defer srv.Close()
+	q := &question.QuestionPayload{Title: "Sum", Type: "numeric", Prompt: "How many?", Explanation: "42.", Answer: &question.NumericAnswer{Value: 42}}
+	ok, hint, err := verifierFor("numeric", "THE /20 STAYS")(t.Context(), NewClientWithRetryDelay(2, time.Millisecond), "r", ModelConfig{BaseURL: srv.URL, Model: "m"}, q)
+	if !ok || err != nil || !seen["referee"] || seen["blind"] {
+		t.Errorf("ok=%v hint=%q err=%v, material seen by %v", ok, hint, err, seen)
 	}
 }

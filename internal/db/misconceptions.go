@@ -711,16 +711,24 @@ func (d *DB) RecentQuestionSkills(roomID string, n int) ([]string, error) {
 // EarlierQuestion is the gist of a question already asked in a room.
 type EarlierQuestion struct{ Title, Prompt, Explanation string }
 
+// notOpenMiss leaves out the questions (alias q) that learner ? missed and has not made up for since
+// with a right answer on the same skill. Asking for that idea again is the point of drilling it.
+const notOpenMiss = `NOT EXISTS (
+	SELECT 1 FROM submissions m WHERE m.question_id = q.id AND m.user_id = ? AND m.score < 0.5
+	AND NOT EXISTS (SELECT 1 FROM submissions s JOIN questions l ON l.id = s.question_id
+		WHERE s.user_id = m.user_id AND s.score >= 0.9 AND l.room_id = q.room_id AND l.skill_key = q.skill_key
+		AND l.is_spaced_replay = 0 AND l.id > q.id))`
+
 // ListEarlierQuestions returns the room's latest n questions and its latest perSkill questions on
-// skill, newest first, without replays and questions that were never shown.
-func (d *DB) ListEarlierQuestions(roomID, skill string, n, perSkill int) ([]EarlierQuestion, error) {
+// skill, newest first, without replays, questions that were never shown and open misses of learner.
+func (d *DB) ListEarlierQuestions(roomID, skill, learner string, n, perSkill int) ([]EarlierQuestion, error) {
 	rows, err := d.sql.Query(`
-		WITH q AS (SELECT id, title, skill_key, payload_json FROM questions
-			WHERE room_id = ?1 AND is_spaced_replay = 0 AND status != 'flushed')
+		WITH e AS (SELECT q.id, q.title, q.skill_key, q.payload_json FROM questions q
+			WHERE q.room_id = ? AND q.is_spaced_replay = 0 AND q.status != 'flushed' AND `+notOpenMiss+`)
 		SELECT title, COALESCE(json_extract(payload_json, '$.prompt'), ''), COALESCE(json_extract(payload_json, '$.explanation'), '')
-		FROM q WHERE id IN (SELECT id FROM q ORDER BY id DESC LIMIT ?3)
-			OR id IN (SELECT id FROM q WHERE skill_key = ?2 ORDER BY id DESC LIMIT ?4)
-		ORDER BY id DESC`, roomID, skill, n, perSkill)
+		FROM e WHERE id IN (SELECT id FROM e ORDER BY id DESC LIMIT ?)
+			OR id IN (SELECT id FROM e WHERE skill_key = ? ORDER BY id DESC LIMIT ?)
+		ORDER BY id DESC`, roomID, learner, n, skill, perSkill)
 	if err != nil {
 		return nil, fmt.Errorf("db.ListEarlierQuestions: %w", err)
 	}
@@ -751,6 +759,68 @@ func (d *DB) CountQuestionsBySkill(roomID string) (map[string]int, error) {
 			return nil, fmt.Errorf("db.CountQuestionsBySkill: %w", err)
 		}
 		out[key] = n
+	}
+	return out, rows.Err()
+}
+
+// CountQuestionsByFile maps each skill to the number of non-replay questions generated on any
+// skill of the same source (the first enabled source that teaches it).
+func (d *DB) CountQuestionsByFile(roomID string) (map[string]int, error) {
+	rows, err := d.sql.Query(`
+		WITH home AS (
+			SELECT c.skill_key, MIN(c.id) AS id FROM source_chunks c JOIN sources s ON s.id = c.source_id
+			WHERE c.room_id = ? AND s.enabled = 1 AND COALESCE(c.skill_key, '') <> '' GROUP BY c.skill_key
+		), file AS (
+			SELECT home.skill_key, c.source_id FROM home JOIN source_chunks c ON c.id = home.id
+		), asked AS (
+			SELECT file.source_id, COUNT(*) AS n FROM questions q JOIN file ON file.skill_key = q.skill_key
+			WHERE q.room_id = ? AND q.is_spaced_replay = 0 GROUP BY file.source_id
+		)
+		SELECT file.skill_key, COALESCE(asked.n, 0) FROM file LEFT JOIN asked ON asked.source_id = file.source_id`, roomID, roomID)
+	if err != nil {
+		return nil, fmt.Errorf("db.CountQuestionsByFile: %w", err)
+	}
+	defer rows.Close()
+	out := make(map[string]int)
+	for rows.Next() {
+		var key string
+		var n int
+		if err := rows.Scan(&key, &n); err != nil {
+			return nil, fmt.Errorf("db.CountQuestionsByFile: %w", err)
+		}
+		out[key] = n
+	}
+	return out, rows.Err()
+}
+
+// AnswerRow is one scored answer.
+type AnswerRow struct {
+	UserID, SkillKey string
+	Difficulty       int
+	Score            float64
+}
+
+// RecentAnswers returns each learner's latest scored answers in a room, oldest first. Replays are
+// left out: a question seen before shows memory, not level.
+func (d *DB) RecentAnswers(roomID string, perUser int) ([]AnswerRow, error) {
+	rows, err := d.sql.Query(`
+		SELECT user_id, skill, difficulty, score FROM (
+			SELECT s.user_id, COALESCE(q.skill_key, '') AS skill, COALESCE(q.difficulty, 2) AS difficulty, s.score,
+			       q.seq_num, ROW_NUMBER() OVER (PARTITION BY s.user_id ORDER BY q.seq_num DESC) AS nth
+			FROM submissions s JOIN questions q ON q.id = s.question_id
+			WHERE q.room_id = ? AND q.status = 'revealed' AND q.is_spaced_replay = 0 AND s.score IS NOT NULL)
+		WHERE nth <= ? ORDER BY seq_num`, roomID, perUser)
+	if err != nil {
+		return nil, fmt.Errorf("db.RecentAnswers: %w", err)
+	}
+	defer rows.Close()
+	var out []AnswerRow
+	for rows.Next() {
+		var a AnswerRow
+		if err := rows.Scan(&a.UserID, &a.SkillKey, &a.Difficulty, &a.Score); err != nil {
+			return nil, fmt.Errorf("db.RecentAnswers: %w", err)
+		}
+		out = append(out, a)
 	}
 	return out, rows.Err()
 }
