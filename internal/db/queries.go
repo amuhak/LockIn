@@ -253,7 +253,8 @@ type RoomSkillRow struct {
 	SkillKey    string `json:"skill_key"`
 	DisplayName string `json:"display_name"`
 	CreatedAt   int64  `json:"created_at"`
-	Stage       int    `json:"stage,omitempty"` // 1 foundation, 2 core, 3 advanced, 0 not rated yet
+	Stage       int    `json:"stage,omitempty"`   // 1 foundation, 2 core, 3 advanced, 0 not rated yet
+	OnExam      bool   `json:"on_exam,omitempty"` // one of the room's practice exams tests it
 }
 
 // QuestionRevisionRow represents an audited regrade patch applied to a question.
@@ -2940,7 +2941,9 @@ func (d *DB) SkillDisplayName(roomID, skillKey string) (string, error) {
 // ListRoomSkills returns the room's canonical skill catalog ordered by creation and key.
 func (d *DB) ListRoomSkills(roomID string) ([]RoomSkillRow, error) {
 	rows, err := d.sql.Query(`
-		SELECT room_id, skill_key, display_name, created_at, stage
+		SELECT room_id, skill_key, display_name, created_at, stage,
+		       COALESCE(on_exam, 0) <> 0 AND EXISTS(
+		           SELECT 1 FROM sources s WHERE s.room_id = room_skills.room_id AND `+usablePracticeExam+`)
 		FROM room_skills
 		WHERE room_id = ?
 		ORDER BY created_at ASC, skill_key ASC`, roomID,
@@ -2953,7 +2956,7 @@ func (d *DB) ListRoomSkills(roomID string) ([]RoomSkillRow, error) {
 	var out []RoomSkillRow
 	for rows.Next() {
 		var r RoomSkillRow
-		if err := rows.Scan(&r.RoomID, &r.SkillKey, &r.DisplayName, &r.CreatedAt, &r.Stage); err != nil {
+		if err := rows.Scan(&r.RoomID, &r.SkillKey, &r.DisplayName, &r.CreatedAt, &r.Stage, &r.OnExam); err != nil {
 			return nil, fmt.Errorf("db.ListRoomSkills: scan: %w", err)
 		}
 		out = append(out, r)

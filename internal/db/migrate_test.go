@@ -253,6 +253,34 @@ func TestMigration4AddsSkillStage(t *testing.T) {
 	}
 }
 
+func TestMigration5AddsExamTopics(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "lockin.db")
+	buildLegacyDB(t, path)
+	d, err := openWith(path, Options{}, migrations[:4])
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.SQL().Exec(`INSERT INTO room_skills (room_id, skill_key, display_name, created_at, stage) VALUES ('r1', 'old_topic', 'Old topic', 1, 3)`); err != nil {
+		t.Fatal(err)
+	}
+	d.Close()
+	if d, err = Open(path); err != nil {
+		t.Fatalf("Open v4 -> latest: %v", err)
+	}
+	defer d.Close()
+	if pending, err := d.ExamTopicsPending("r1", ""); err != nil || !pending {
+		t.Fatalf("an old topic has not been compared with an exam yet: %v, %v", pending, err)
+	}
+	rows, err := d.ListRoomSkills("r1")
+	found := false
+	for _, r := range rows {
+		found = found || r.SkillKey == "old_topic" && r.Stage == 3 && !r.OnExam
+	}
+	if err != nil || !found {
+		t.Fatalf("topics after the migration: %+v, %v", rows, err)
+	}
+}
+
 // Migration 2 adds rooms.owner_only_downloads to a v1 database without touching existing rows.
 func TestMigration2AddsOwnerOnlyDownloads(t *testing.T) {
 	dir := t.TempDir()

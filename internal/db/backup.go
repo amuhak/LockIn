@@ -176,11 +176,11 @@ func (d *DB) StartPeriodicBackups(cfg BackupConfig) (stop func()) {
 			name := fmt.Sprintf("%s%s-%s%s", backupPrefix, backupStamp(start), kindPeriodic, backupSuffix)
 			path, err := vacuumInto(ctx, d.sql, cfg.Dir, name)
 			switch {
-			case ctx.Err() != nil:
+			case err != nil && ctx.Err() != nil:
 				return
 			case err != nil:
 				logf("backup failed: %v", err)
-			default:
+			default: // also when stopped just now: the new file still pushes out the oldest
 				var size int64
 				if fi, statErr := os.Stat(path); statErr == nil {
 					size = fi.Size()

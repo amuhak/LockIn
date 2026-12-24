@@ -325,7 +325,10 @@ func (e *Engine) runRoomWorker(ctx context.Context, done chan struct{}, h *room.
 	defer h.SetBrainEngineOnline(false)
 
 	h.SetBrainEngineOnline(true)
-	go e.stageTopicsOrLog(ctx, cfg, roomID) // rooms indexed before topics had stages
+	go func() { // rooms indexed before topics had stages or were compared with the exams
+		e.stageTopicsOrLog(ctx, cfg, roomID)
+		e.markExamTopicsOrLog(ctx, cfg, roomID, "")
+	}()
 	consecutiveFailures := 0
 
 	for {
@@ -1515,6 +1518,12 @@ func (e *Engine) IndexSource(ctx context.Context, roomID, sourceID string) error
 		}
 	}
 	e.stageTopicsOrLog(ctx, e.cfg, roomID)
+	if src, err := e.db.GetSource(roomID, sourceID); err == nil && src != nil && src.Tag == "practice_exam" {
+		if err := e.db.ResetExamTopics(roomID); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	e.markExamTopicsOrLog(ctx, e.cfg, roomID, sourceID)
 	return errors.Join(errs...)
 }
 

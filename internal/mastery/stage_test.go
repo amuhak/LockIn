@@ -91,3 +91,28 @@ func TestNewTopicsAreSpreadOverFiles(t *testing.T) {
 		t.Errorf("12 new topics came from %v, want 4 of each file", perFile)
 	}
 }
+
+// What a practice exam tests comes before the rest, and one stage sooner, but a beginner still does
+// not start on advanced topics.
+func TestExamTopicsComeFirst(t *testing.T) {
+	var skills []db.RoomSkillRow
+	for i := range 30 {
+		skills = append(skills, db.RoomSkillRow{SkillKey: fmt.Sprintf("s%02d", i), Stage: 1 + i%3, OnExam: i%5 == 0}) // 2 per stage
+	}
+	var rows []db.MasteryRow
+	var got []string
+	for turn := 1; turn < 60; turn += 2 {
+		key := SelectTargetWith(PolicySharedThenRotate, []string{"a"}, skills, rows, turn, Options{}).SkillKey
+		for _, s := range skills {
+			if s.SkillKey == key {
+				got = append(got, fmt.Sprintf("%d%v", s.Stage, s.OnExam))
+			}
+		}
+		rows = append(rows, db.MasteryRow{UserID: "a", SkillKey: key, Mastery: 0.95, Difficulty: 2, Attempts: 1})
+	}
+	for i, g := range got[:12] {
+		if want := i < 4; want != (g == "1true" || g == "2true") || !want && g != "1false" {
+			t.Fatalf("new topic %d is %s: %v", i+1, g, got)
+		}
+	}
+}
