@@ -32,6 +32,9 @@ func TestPromptTakesItBack(t *testing.T) {
 
 func TestExplanationNamesLetters(t *testing.T) {
 	for text, want := range map[string]bool{
+		"The first and third statements are correct.":               true,
+		"Only the second option holds.":                             true,
+		"First define the unknown, then split on the first step.":   false,
 		"A uses spare capacity. B must grow beyond capacity.":       true,
 		"Option C uses breadth instead of its square root.":         true,
 		"It fits in the buffer (D), so nothing is allocated.":       true,
