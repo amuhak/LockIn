@@ -2604,6 +2604,9 @@
   function renderWaitingSteps(step) {
     const at = step ? BRAIN_STAGES.indexOf(step.stage) : -1;
     dom.waitingSteps.hidden = at < 0;
+    if (step && step.stage === 'read') {
+      dom.waitingSub.textContent = 'Reading the uploaded files (' + (step.done || 0) + ' of ' + step.total + ' done). The first question comes as soon as the first topics are known.';
+    }
     if (at < 0) return;
     [...dom.waitingSteps.children].forEach((li, i) => {
       li.firstElementChild.className = 'led' + (i < at ? ' ok' : (i === at ? ' warn' : ''));

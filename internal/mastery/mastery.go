@@ -28,6 +28,10 @@ const (
 	// nearly mastered skill never outranks a clearly weaker one.
 	noteSkillMaxMastery = 0.9
 
+	// GeneralSkill stands in while a room has no topics yet. It has no material of its own, so
+	// it is never drilled once real topics exist.
+	GeneralSkill = "general"
+
 	reasonSharedWeakSpot = "shared weak spot"
 	// ReasonDrilling is the reason for a one-learner turn of shared_then_rotate.
 	ReasonDrilling = "drilling one learner"
@@ -60,6 +64,11 @@ type Options struct {
 	// AskedCounts maps skill key -> questions the room has generated on it. Among skills a learner
 	// has not answered, the least asked goes first, so skipped questions don't recirculate.
 	AskedCounts map[string]int
+	// FileAskedCounts maps skill key -> questions the room has generated on the file the skill
+	// comes from. It keeps one file from filling the early turns.
+	FileAskedCounts map[string]int
+	// Answers are the room's recent scored answers, oldest first. They set each learner's level.
+	Answers []db.AnswerRow
 	// Avoid lists skills to pass over, longest-avoided first: the brain just failed to write a
 	// usable new question on them, and would likely fail the same way again.
 	Avoid []string
@@ -175,7 +184,7 @@ func SelectTargetWith(
 	candidates := buildCandidateSkills(skills, mastery)
 	if len(candidates) == 0 {
 		return TargetRecommendation{
-			SkillKey:   "general",
+			SkillKey:   GeneralSkill,
 			Difficulty: defaultDifficulty,
 			Reason:     "default",
 		}
@@ -183,7 +192,7 @@ func SelectTargetWith(
 
 	candidates = restRecentSkills(dropAvoided(candidates, opts.Avoid), opts.RecentSkills)
 
-	userSet, states := indexMasteryStates(mastery)
+	userSet, states := indexMasteryStates(mastery, opts.Answers)
 	users := normalizeUsers(activeUserIDs, userSet)
 
 	switch strings.TrimSpace(policy) {
@@ -292,7 +301,7 @@ func buildCandidateSkills(skills []db.RoomSkillRow, mastery []db.MasteryRow) []c
 	}
 	for _, m := range mastery {
 		key := strings.TrimSpace(m.SkillKey)
-		if key == "" {
+		if key == "" || key == GeneralSkill && len(displayByKey) > 0 {
 			continue
 		}
 		if _, exists := displayByKey[key]; !exists {
@@ -315,32 +324,69 @@ type userSkillKey struct {
 	skillKey string
 }
 
-// startLevelRows is how many of a learner's latest topics decide where a new topic starts.
-const startLevelRows = 4
+// levelAfter moves a learner's level by one answer at the given difficulty. A right answer raises
+// it only if the question was not below it, and never lowers it: getting an easy question right
+// says nothing against a strong learner. The first answers move it further than later ones.
+func levelAfter(level float64, difficulty int, score float64, nth int) float64 {
+	step := max(0.5, 1/float64(nth))
+	d := float64(clampDifficulty(difficulty))
+	switch {
+	case score >= 0.9 && level < d+1:
+		level += step
+	case score < 0.5 && level > d-1:
+		level -= step
+	}
+	return min(max(level, 1), 5)
+}
 
-// startLevel is the difficulty a topic new to a learner starts at: the average level their latest
-// topics ended at, one higher where the last answer was right. In a room with 100 topics a fixed
-// start would ask nearly every question at that level, whoever is playing.
-func startLevel(rows []db.MasteryRow) int {
-	if len(rows) == 0 {
-		return defaultDifficulty
-	}
-	sort.SliceStable(rows, func(i, j int) bool { return rows[i].UpdatedAt > rows[j].UpdatedAt })
-	rows = rows[:min(len(rows), startLevelRows)]
-	sum := 0
-	for _, r := range rows {
-		sum += clampDifficulty(r.Difficulty)
-		if r.ConsecHigh > 0 {
-			sum++
+// learnerLevel is what a learner's recent answers in a room say about them, over all topics.
+type learnerLevel struct {
+	now   float64
+	topic map[string]topicAnswer
+}
+
+// topicAnswer is what a learner's last answer on a topic left: the level they showed on it, and
+// their overall level then.
+type topicAnswer struct{ shown, overall float64 }
+
+func learnerLevels(answers []db.AnswerRow) map[string]*learnerLevel {
+	out := map[string]*learnerLevel{}
+	nth := map[string]int{}
+	for _, a := range answers {
+		l := out[a.UserID]
+		if l == nil {
+			l = &learnerLevel{now: defaultDifficulty, topic: map[string]topicAnswer{}}
+			out[a.UserID] = l
 		}
+		nth[a.UserID]++
+		l.now = levelAfter(l.now, a.Difficulty, a.Score, nth[a.UserID])
+		shown := float64(clampDifficulty(a.Difficulty))
+		if a.Score < 0.5 {
+			shown--
+		}
+		l.topic[a.SkillKey] = topicAnswer{shown, l.now}
 	}
-	return clampDifficulty(int(math.Round(float64(sum) / float64(len(rows)))))
+	return out
+}
+
+// topicLevel lifts the level a topic was left at by as much as the learner has risen since, so a
+// topic missed weeks ago does not come back at the level of a beginner.
+func (l *learnerLevel) topicLevel(skill string, stored int) int {
+	last, ok := l.topic[skill]
+	if !ok { // answered before the answers looked at
+		last = topicAnswer{float64(stored), defaultDifficulty}
+	}
+	lifted := last.shown
+	if rise := l.now - last.overall; rise > 0 {
+		lifted = max(lifted, min(lifted+rise, l.now))
+	}
+	return clampDifficulty(max(stored, int(math.Round(lifted))))
 }
 
 // indexMasteryStates indexes the rows by learner and skill. The entry with an empty skill key holds
 // the learner's state for skills they have not tried.
-func indexMasteryStates(mastery []db.MasteryRow) (map[string]struct{}, map[userSkillKey]userSkillState) {
-	tried := make(map[string][]db.MasteryRow)
+func indexMasteryStates(mastery []db.MasteryRow, answers []db.AnswerRow) (map[string]struct{}, map[userSkillKey]userSkillState) {
+	levels := learnerLevels(answers)
 	userSet := make(map[string]struct{})
 	states := make(map[userSkillKey]userSkillState, len(mastery))
 	for _, m := range mastery {
@@ -350,17 +396,18 @@ func indexMasteryStates(mastery []db.MasteryRow) (map[string]struct{}, map[userS
 			continue
 		}
 		userSet[uid] = struct{}{}
+		difficulty := clampDifficulty(m.Difficulty)
+		if l := levels[uid]; l != nil {
+			difficulty = l.topicLevel(skey, difficulty)
+		}
 		states[userSkillKey{userID: uid, skillKey: skey}] = userSkillState{
 			mastery:    m.Mastery,
-			difficulty: clampDifficulty(m.Difficulty),
+			difficulty: difficulty,
 			attempts:   m.Attempts,
 		}
-		if m.Attempts > 0 {
-			tried[uid] = append(tried[uid], m)
-		}
 	}
-	for uid, rows := range tried {
-		states[userSkillKey{userID: uid}] = userSkillState{mastery: defaultMastery, difficulty: startLevel(rows)}
+	for uid, l := range levels {
+		states[userSkillKey{userID: uid}] = userSkillState{mastery: defaultMastery, difficulty: clampDifficulty(int(math.Round(l.now)))}
 	}
 	return userSet, states
 }
@@ -515,6 +562,8 @@ func selectSharedThenRotate(
 		better := i == 0 || t < chosenTier || (t == chosenTier && st.mastery < chosenState.mastery)
 		if !better && t == chosenTier && st.attempts == 0 && chosenState.attempts == 0 && st.mastery == chosenState.mastery {
 			if a, b := c.tooEarly(st.difficulty), chosen.tooEarly(st.difficulty); a != b {
+				better = a < b
+			} else if a, b := opts.FileAskedCounts[c.key], opts.FileAskedCounts[chosen.key]; a != b {
 				better = a < b
 			} else if a, b := opts.AskedCounts[c.key], opts.AskedCounts[chosen.key]; a != b {
 				better = a < b

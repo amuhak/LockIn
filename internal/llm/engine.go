@@ -28,6 +28,8 @@ import (
 const (
 	engineWaitTimeout     = 20 * time.Second
 	enginePausedSleep     = 500 * time.Millisecond
+	topicsWaitMax         = 2 * time.Minute
+	topicsPoll            = time.Second
 	engineErrorBackoff    = 500 * time.Millisecond
 	maxGenerationAttempts = 3 // 1 initial + 2 retries
 	// generationMaxTokens leaves room for a reasoning model's thinking (about 1,100 tokens on
@@ -402,6 +404,36 @@ func sleepWithCtx(ctx context.Context, d time.Duration) bool {
 	}
 }
 
+// waitForTopics holds the first questions of a room while its uploads are still being read, so
+// they are about the material and not about the room's title. It gives up after topicsWaitMax.
+func (e *Engine) waitForTopics(ctx context.Context, h *room.Hub, roomID string) {
+	if e.db == nil {
+		return
+	}
+	for deadline := time.Now().Add(topicsWaitMax); time.Now().Before(deadline); {
+		if skills, err := e.db.ListRoomSkills(roomID); err != nil || len(skills) > 0 {
+			return
+		}
+		states, err := e.db.SourceIndexStates(roomID)
+		if err != nil {
+			return
+		}
+		reading := 0
+		for _, st := range states {
+			if st.Status == db.SourceIndexProcessing || st.Status == db.SourceIndexConverting {
+				reading++
+			}
+		}
+		if reading == 0 {
+			return
+		}
+		h.SetBrainStep(&room.BrainStep{Stage: "read", Done: len(states) - reading, Total: len(states)})
+		if !sleepWithCtx(ctx, topicsPoll) {
+			return
+		}
+	}
+}
+
 func (e *Engine) generateAndPushQuestion(
 	ctx context.Context,
 	h *room.Hub,
@@ -417,12 +449,13 @@ func (e *Engine) generateAndPushQuestion(
 	if res.BufferCount > 0 {
 		e.waitDiagnoses(ctx, roomID, diagWaitMax)
 	}
+	e.waitForTopics(ctx, h, roomID)
 	target, prof := h.NextTarget(e.restingSkills(roomID)...)
 	if target.SkillKey == "" {
 		target.SkillKey = res.SuggestedSkill
 	}
 	if target.SkillKey == "" {
-		target.SkillKey = "general"
+		target.SkillKey = mastery.GeneralSkill
 	}
 	if target.Difficulty < 1 || target.Difficulty > 5 {
 		target.Difficulty = res.SuggestedDiff
@@ -447,6 +480,7 @@ func (e *Engine) generateAndPushQuestion(
 	chunksPrompt, usedChunks := e.buildSourceContext(roomID, target, prof)
 
 	earlier := e.earlierQuestions(roomID, target.SkillKey)
+	angles := e.shuffledAngles()
 	messages := buildGenerationMessages(generationPromptInput{
 		RoomTitle:    h.RoomMetaSnapshot().Title,
 		Target:       target,
@@ -458,6 +492,7 @@ func (e *Engine) generateAndPushQuestion(
 		Settings:     settings,
 		SkillStems:   e.recentSkillStems(roomID, target.SkillKey),
 		PreferType:   e.preferredType(roomID, settings.QuestionTypes),
+		Angle:        angles[0],
 	})
 
 	// genErr records a transport/API failure (after the client's own retries); like exhausted
@@ -492,7 +527,7 @@ func (e *Engine) generateAndPushQuestion(
 		lastTry := attempt == maxGenerationAttempts-1
 		if why := e.screenQuestion(ctx, cfg, roomID, norm.Payload, target.Difficulty, settings.Interview, earlier, lastTry); why != "" {
 			logRejected(roomID, target.SkillKey, attempt, why)
-			messages = appendFreshStart(messages, norm.Payload, why)
+			messages = appendFreshStart(messages, norm.Payload, why, angles[attempt+1])
 			rejected = screenRejection(why)
 			continue
 		}
@@ -800,6 +835,7 @@ type generationPromptInput struct {
 	// SkillStems are the openings of earlier questions on the same skill, newest first.
 	SkillStems []string
 	// PreferType is the allowed question type the room has seen too little of lately, or "".
+	Angle      string // how to approach a skill that was asked about before
 	PreferType string
 	// Settings are the host's binding question policy (types, difficulty, timer). The zero
 	// value (no types) means unconstrained, matching legacy callers.
@@ -958,6 +994,9 @@ func buildGenerationMessages(in generationPromptInput) []ChatMessage {
 		u.WriteString("Already asked on this skill. Test a DIFFERENT idea, setup or method, not the same problem with new numbers or a new story:\n")
 		u.WriteString(agent.WrapUntrusted("earlier_questions", "- "+strings.Join(in.SkillStems, "\n- ")))
 		u.WriteByte('\n')
+		if in.Angle != "" {
+			fmt.Fprintf(&u, "Angle for this one, unless the skill has no good question of that kind: %s.\n", in.Angle)
+		}
 	}
 	if in.SourceChunks != "" {
 		u.WriteString("Reference source excerpts:\n")
@@ -1035,10 +1074,10 @@ func appendRetryFeedback(base []ChatMessage, priorOutput, reason string) []ChatM
 
 // appendFreshStart asks for another question instead of a repair. Shown its draft again, the writer
 // keeps the weak idea and adds steps to it.
-func appendFreshStart(base []ChatMessage, q *question.QuestionPayload, reason string) []ChatMessage {
+func appendFreshStart(base []ChatMessage, q *question.QuestionPayload, reason, angle string) []ChatMessage {
 	return []ChatMessage{base[0], {Role: base[1].Role, Content: base[1].Content + fmt.Sprintf(
-		"\n\nYour last draft was thrown away: %q, which asked: %s\nWhy: %s\nDo not repair it. Write a question on this skill built on a different idea.",
-		truncateChars(q.Title, 100), truncateChars(strings.Join(strings.Fields(q.Prompt), " "), 300), truncateChars(reason, 400))}}
+		"\n\nYour last draft was thrown away: %q, which asked: %s\nWhy: %s\nDo not repair it. Write a question on this skill built on a different idea. Angle for this one, instead of any given above: %s.",
+		truncateChars(q.Title, 100), truncateChars(strings.Join(strings.Fields(q.Prompt), " "), 300), truncateChars(reason, 400), angle)}}
 }
 
 func formatValidationErrors(errs []question.ValidationError) string {

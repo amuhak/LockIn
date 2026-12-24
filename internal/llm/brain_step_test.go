@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/amuhak/lockin/internal/db"
 	"github.com/amuhak/lockin/internal/room"
 )
 
@@ -62,5 +63,46 @@ func TestWaitingRoomSeesTheAIsSteps(t *testing.T) {
 	}
 	if st := h.Snapshot(uid); st.BrainStep != nil {
 		t.Errorf("a room that is playing still shows %+v", st.BrainStep)
+	}
+}
+
+// Questions wait for the uploads to give the room its first topics.
+func TestFirstQuestionWaitsForTheUploads(t *testing.T) {
+	database, _, h := openTestRoomEnv(t, "api")
+	uid := joinOnlinePlayer(t, h, "Alice")
+	prompts := make(chan string, 20)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		req := decodeChatRequest(t, r)
+		prompts <- req.Messages[len(req.Messages)-1].Content
+		_, _ = w.Write(openaiReply("{}"))
+	}))
+	defer srv.Close()
+	src := &db.SourceRow{ID: "s1", RoomID: "default", Filename: "a.md", Tag: "notes", SHA256: "x", ByteSize: 1, Enabled: true, Approved: true}
+	if err := database.CreateSourceWithChunks(src, []db.SourceChunkInput{{Content: "TCP uses a handshake."}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := database.SetSourceIndexStatus("s1", db.SourceIndexProcessing, ""); err != nil {
+		t.Fatal(err)
+	}
+	eng := NewEngine(database, EngineConfig{LLM: ModelConfig{BaseURL: srv.URL, Model: "m"}, RetryBaseDelay: time.Millisecond})
+	defer eng.CloseAll()
+	eng.StartRoom(h)
+	waitUntil(t, 3*time.Second, "the reading step", func() bool {
+		st := h.Snapshot(uid).BrainStep
+		return st != nil && *st == (room.BrainStep{Stage: "read", Total: 1})
+	})
+	if len(prompts) != 0 {
+		t.Fatal("a question was written before any topic was known")
+	}
+	if err := database.UpsertRoomSkillsMergeOnly("default", []db.RoomSkillRow{{SkillKey: "tcp_handshake", DisplayName: "TCP handshake"}}); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case p := <-prompts:
+		if !strings.Contains(p, "Target skill_key: tcp_handshake") {
+			t.Errorf("the first question is not about the new topic:\n%s", p)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("no question was written once topics existed")
 	}
 }

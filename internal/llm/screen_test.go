@@ -78,7 +78,7 @@ func TestInterviewRoomsGetTheirOwnRules(t *testing.T) {
 func TestFreshStartDropsTheDraft(t *testing.T) {
 	base := []ChatMessage{{Role: "system", Content: "S"}, {Role: "user", Content: "U"}}
 	q := &question.QuestionPayload{Title: "Sort costs", Prompt: "Add up\n\nthese costs."}
-	got := appendFreshStart(appendRetryFeedback(base, "OLD JSON", "bad key"), q, "busywork")
+	got := appendFreshStart(appendRetryFeedback(base, "OLD JSON", "bad key"), q, "busywork", "the angle")
 	if len(got) != 2 || strings.Contains(got[1].Content, "OLD JSON") {
 		t.Fatalf("the draft is still there: %+v", got)
 	}
