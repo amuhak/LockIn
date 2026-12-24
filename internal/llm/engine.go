@@ -1550,7 +1550,11 @@ RULES:
 5. Output ONLY valid JSON:
 {"skills":[{"skill_key":"snake_case_key","display_name":"Human Name"}],"assignments":[{"chunk_id":123,"skill_key":"snake_case_key"}]}`
 
-	raw, _, err := e.client.ChatCompletionJSON(ctx, roomID, e.cfg.LLM, []ChatMessage{
+	// Without a thinking phase 66 course notes took 4.5 minutes instead of most of an hour, and
+	// gave as good a list of topics.
+	model := e.cfg.LLM
+	model.NoThinking = true
+	raw, _, err := e.client.ChatCompletionJSON(ctx, roomID, model, []ChatMessage{
 		{Role: "system", Content: sys},
 		{Role: "user", Content: u.String()},
 	}, 0.2, indexSourceMaxTokens)
