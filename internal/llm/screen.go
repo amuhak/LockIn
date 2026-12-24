@@ -147,21 +147,27 @@ type screenReply struct {
 
 // quickCheck asks for a judgement without a thinking phase. A failed call returns the zero reply.
 func (e *Engine) quickCheck(ctx context.Context, cfg EngineConfig, roomID, system, user string) screenReply {
+	var r screenReply
+	if !e.quickJSON(ctx, cfg, roomID, system, user, &r) {
+		return screenReply{}
+	}
+	return r
+}
+
+// quickJSON fills out with the answer to a small request made without a thinking phase, and
+// reports whether that worked.
+func (e *Engine) quickJSON(ctx context.Context, cfg EngineConfig, roomID, system, user string, out any) bool {
 	model := pickVerifierOrLLM(cfg)
 	model.NoThinking = true
 	raw, _, err := e.client.ChatCompletionJSON(usage.With(ctx, usage.Tag{RoomID: roomID, Purpose: usage.PurposeVerify}), roomID, model, []ChatMessage{
 		{Role: "system", Content: system},
 		{Role: "user", Content: user},
 	}, 0.2, 600)
-	var r screenReply
 	if err == nil {
-		err = json.Unmarshal(raw, &r)
+		err = json.Unmarshal(raw, out)
 	}
-	if err != nil {
-		if ctx.Err() == nil {
-			log.Printf("lockin: room %s: quick check of a new question skipped: %v", roomID, err)
-		}
-		return screenReply{}
+	if err != nil && ctx.Err() == nil {
+		log.Printf("lockin: room %s: quick check of a new question skipped: %v", roomID, err)
 	}
-	return r
+	return err == nil
 }

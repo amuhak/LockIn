@@ -518,6 +518,13 @@ func (e *Engine) generateAndPushQuestion(
 		norm, verrs := question.ValidateAndNormalize(e.withSkillKey(roomID, rawJSON), recentDedup, nil)
 		if len(verrs) > 0 {
 			logRejected(roomID, target.SkillKey, attempt, formatValidationErrors(verrs))
+			if verrs[0].Code == "duplicate_question" {
+				var q question.QuestionPayload
+				_ = json.Unmarshal(rawJSON, &q)
+				messages = appendFreshStart(messages, &q, "it is nearly the same as a recent question", angles[attempt+1])
+				rejected = "repeat"
+				continue
+			}
 			messages = appendRetryFeedback(messages, string(rawJSON), formatValidationErrors(verrs))
 			rejected = "invalid"
 			continue
@@ -531,6 +538,8 @@ func (e *Engine) generateAndPushQuestion(
 			rejected = screenRejection(why)
 			continue
 		}
+
+		e.evenOptions(ctx, cfg, roomID, norm) // before the solve, which then checks the result
 
 		if verify := verifierFor(norm.QType); verify != nil {
 			step("solve")
