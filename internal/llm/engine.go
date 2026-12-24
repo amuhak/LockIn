@@ -962,6 +962,21 @@ const interviewQuestionRules = `- This room is ` + question.InterviewRule + `
 - Start the JSON object with one extra field, "design": "<what a weak candidate would say> | <what a strong candidate knows>". Learners never see this field. Do not hint at it in the title or the prompt.
 `
 
+// examQuestionRules are for all other rooms below hardLevel. Judged against real midterms, questions
+// from lecture slides had right keys but asked for one-step recall where the exams ask to run,
+// trace or change something.
+const examQuestionRules = `- If the room prepares for an exam, write what its examiner would put on the paper. Learners have pen and paper. Vary the kind:
+  * run: apply a procedure of the course to a small instance written out in full (four processes, a five-node graph, a 3x3 matrix, three packets over two links) and ask for the result, the order, or the state at one moment
+  * compute: a quantity that needs the right formula, or two results linked together
+  * trace: a short piece of code or an exchange of messages; what is the state afterwards, or what went wrong
+  * change: a mechanism from the course with one thing altered; what still holds, what breaks, and why
+  * judge: a claim that is always, sometimes or never true; or whether an object with these properties exists
+  * select all that are true, where each wrong statement is a misunderstanding students really have
+- Prefer what a learner could be asked to do over what they could be asked to recite. Names, lists and survey tables from the slides are for level 1 only.
+- Give the whole instance in the prompt or in "visual": the learner cannot see the slides. Use the notation and conventions of the source excerpts.
+- The prompt must not name the rule that answers it, and no wrong option may be absurd.
+`
+
 func buildGenerationMessages(in generationPromptInput) []ChatMessage {
 	var u strings.Builder
 	if in.RoomTitle != "" {
@@ -1042,6 +1057,8 @@ func buildGenerationMessages(in generationPromptInput) []ChatMessage {
 			u.WriteString(hardQuestionRules + expertQuestionRules)
 		case level >= hardLevel:
 			u.WriteString(hardQuestionRules)
+		default:
+			u.WriteString(examQuestionRules)
 		}
 		if in.Settings.TimerSec > 0 {
 			fmt.Fprintf(&u, "- Time per question is fixed at %d seconds: set \"timer_sec\": %d.\n", in.Settings.TimerSec, in.Settings.TimerSec)
@@ -1049,6 +1066,8 @@ func buildGenerationMessages(in generationPromptInput) []ChatMessage {
 			lo, hi := 30, 120
 			if level >= hardLevel && !in.Settings.Interview {
 				lo, hi = 90, 300
+			} else if !in.Settings.Interview {
+				hi = 240
 			}
 			fmt.Fprintf(&u, "- Time per question: you decide. Set \"timer_sec\" between %d and %d by how long the question realistically takes.\n", lo, hi)
 		}

@@ -46,14 +46,15 @@ const repeatPrompt = `Compare a new quiz question with the numbered earlier ques
 
 // busyworkPrompt finds questions that cost effort but teach nothing. The level rating misses them:
 // bookkeeping takes long, which looks like difficulty.
-const busyworkPrompt = `Judge whether a quiz question is worth asking. The learner prepares for technical interviews or exams. A good question is short, and the effort goes into why something is so, what happens, what breaks, where the bug is or which option to choose.
+const busyworkPrompt = `Judge whether a quiz question is worth asking. The learner prepares for a written exam or a technical interview and has pen and paper. A good question is short, and the learner keeps something they can use again: how to carry out a method, why something is so, what happens, what breaks, or which option to choose.
 Reject it as busywork if any of these holds:
 - Most of the effort is adding up or comparing totals made from numbers invented for this question (costs, prices, sizes, counts, fills), even when a real concept is involved.
-- The learner must simulate a procedure by hand for many steps, or decode a cost model or rule set that exists only in this question.
-- The interesting idea could be asked in two sentences without the numbers, and the numbers only add work.
-Accept it if the numbers are few and the reasoning that connects them is the point, as in a probability puzzle, an estimate from a formula that must first be found, or reading a short piece of code.
+- It needs a cost model or rule set that exists only in this question.
+- The same step is repeated more than about ten times.
+- It asks for something nobody would need: a cell of a survey table, a slide's wording, a list for its own sake.
+Accept it if the numbers are few and the reasoning that connects them is the point. Accept it if it runs a standard method of the field once on a small example (a scheduling policy on a few processes, a shortest-path step on a small graph, row reduction of a small matrix, packets over two links): exams ask exactly that.
 How hard it is does not matter: a question can be hard and still be busywork.
-First name the idea a learner keeps, then the work left once that idea is seen. Output ONLY valid JSON: {"idea": "one sentence, or none", "work": "one sentence", "verdict": "worthwhile" or "busywork"}`
+First name what a learner keeps, then the work left once that is seen. Output ONLY valid JSON: {"idea": "one sentence, or none", "work": "one sentence", "verdict": "worthwhile" or "busywork"}`
 
 // interviewWorthPrompt is busyworkPrompt for spoken interview practice.
 const interviewWorthPrompt = `A question is about to be asked in a spoken technical interview. The candidate has no paper, no calculator and one to two minutes, and answers aloud. Decide whether it works there.

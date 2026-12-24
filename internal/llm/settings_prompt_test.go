@@ -59,11 +59,11 @@ func TestHardRoomsGetTheirOwnRulesAndMoreTime(t *testing.T) {
 		timer string
 	}{
 		"hard":     {true, "between 90 and 300"},
-		"medium":   {false, "between 30 and 120"},
-		"3":        {false, "between 30 and 120"},
+		"medium":   {false, "between 30 and 240"},
+		"3":        {false, "between 30 and 240"},
 		"4":        {true, "between 90 and 300"},
 		"5":        {true, "Level 5 goes beyond the examples above"},
-		"adaptive": {false, "between 30 and 120"},
+		"adaptive": {false, "between 30 and 240"},
 	} {
 		user := buildGenerationMessages(generationPromptInput{Settings: room.QuestionSettings{QuestionTypes: []string{"numeric"}, Difficulty: difficulty}})[1].Content
 		if strings.Contains(user, "What hard means here") != want.rules || !strings.Contains(user, want.timer) {
